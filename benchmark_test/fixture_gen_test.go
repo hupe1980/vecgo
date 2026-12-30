@@ -4,7 +4,7 @@
 //
 //	go test -tags=genfixtures -run=TestGenerateFixtures -v ./benchmark_test/...
 //
-// Fixtures are stored in testdata/fixtures/ and reused across benchmark runs.
+// Fixtures are stored in testdata/fixtures-v4/ and reused across benchmark runs.
 package benchmark_test
 
 import (
@@ -101,6 +101,9 @@ func TestListFixtures(t *testing.T) {
 
 // TestCleanFixtures removes all fixtures.
 func TestCleanFixtures(t *testing.T) {
+	if os.Getenv("VECGO_CLEAN_FIXTURES") != "1" {
+		t.Skip("set VECGO_CLEAN_FIXTURES=1 to enable fixture removal")
+	}
 	if err := os.RemoveAll(fixtureBaseDir); err != nil {
 		t.Fatalf("remove fixtures: %v", err)
 	}

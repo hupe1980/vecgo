@@ -8,6 +8,9 @@ import (
 // MatchesBinary checks if the provided binary encoded metadata matches all filters in the set.
 // This avoids full unmarshalling of the metadata document.
 func (fs *FilterSet) MatchesBinary(data []byte) (bool, error) {
+	if len(fs.Filters) == 0 {
+		return true, nil
+	}
 	if len(data) == 0 {
 		return false, errors.New("empty data")
 	}
@@ -17,30 +20,6 @@ func (fs *FilterSet) MatchesBinary(data []byte) (bool, error) {
 		return false, errors.New("invalid metadata length")
 	}
 	data = data[n:]
-
-	// Track which filters have been matched.
-	// Since all filters in FilterSet are ANDed, and must exist, we need to find N filters.
-	// For small N (typical case), a simple bitmask or counter is fine.
-	// But FilterSet stores filters as slice.
-
-	// Use cached filterMap for O(1) lookup (avoids allocation on each call).
-	// Optimization: If FilterSet has 1 filter, avoid map.
-	var singleFilter *Filter
-	var filterMap map[string]*Filter
-
-	if len(fs.Filters) == 1 {
-		singleFilter = &fs.Filters[0]
-	} else {
-		// Lazy-initialize cached filterMap
-		if fs.filterMap == nil {
-			fs.filterMap = make(map[string]*Filter, len(fs.Filters))
-			for i := range fs.Filters {
-				fs.filterMap[fs.Filters[i].Key] = &fs.Filters[i]
-			}
-		}
-		filterMap = fs.filterMap
-	}
-
 	matchedCount := 0
 	targetCount := len(fs.Filters)
 
@@ -66,30 +45,28 @@ func (fs *FilterSet) MatchesBinary(data []byte) (bool, error) {
 		data = data[kLen:]
 
 		// Check against filters
-		var f *Filter
-		if singleFilter != nil {
-			if string(keyBytes) == singleFilter.Key {
-				f = singleFilter
+		var value Value
+		var read int
+		for j := range fs.Filters {
+			f := &fs.Filters[j]
+			if string(keyBytes) != f.Key {
+				continue
 			}
-		} else {
-			f = filterMap[string(keyBytes)]
-		}
-
-		if f != nil {
-			// Key matches a filter.
-			// Decode Value and check match.
-			val, bytesRead, err := parseValueN(data)
-			if err != nil {
-				return false, err
+			if read == 0 {
+				var err error
+				value, read, err = parseValueN(data)
+				if err != nil {
+					return false, err
+				}
 			}
-			data = data[bytesRead:]
-
-			if !f.MatchesValue(val) {
-				return false, nil // Short circuit: AND condition failed
+			if !f.MatchesValue(value) {
+				return false, nil
 			}
 			matchedCount++
+		}
+		if read > 0 {
+			data = data[read:]
 		} else {
-			// Skip Value
 			remaining, err := skipValue(data)
 			if err != nil {
 				return false, err

@@ -165,7 +165,6 @@ func TestClone(t *testing.T) {
 }
 
 func TestAdapter(t *testing.T) {
-	// FromMap (replaces DocumentFromAny which I guessed previously)
 	input := map[string]interface{}{
 		"i": 123, // int
 		"f": 3.14,

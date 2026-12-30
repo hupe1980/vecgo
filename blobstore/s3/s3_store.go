@@ -3,12 +3,13 @@ package s3
 import (
 	"bytes"
 	"context"
-	"path"
+	"io"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/hupe1980/vecgo/blobstore"
+	"github.com/hupe1980/vecgo/blobstore/internal/remote"
 )
 
 // Store implements blobstore.BlobStore for S3.
@@ -25,7 +26,7 @@ type Store struct {
 	bucket   string
 	prefix   string
 	config   UploadConfig
-	uploader *uploaderPool
+	uploader *transfermanager.Client
 }
 
 // StoreOption configures a Store.
@@ -44,7 +45,7 @@ func NewStore(client Client, bucket, rootPrefix string, opts ...StoreOption) *St
 	s := &Store{
 		client: client,
 		bucket: bucket,
-		prefix: rootPrefix,
+		prefix: remote.Prefix(rootPrefix),
 		config: DefaultUploadConfig(),
 	}
 
@@ -52,13 +53,13 @@ func NewStore(client Client, bucket, rootPrefix string, opts ...StoreOption) *St
 		opt(s)
 	}
 
-	s.uploader = newUploaderPool(client, s.config)
+	s.uploader = newUploader(client, s.config)
 
 	return s
 }
 
 func (s *Store) key(name string) string {
-	return path.Join(s.prefix, name)
+	return s.prefix + name
 }
 
 func (s *Store) Open(ctx context.Context, name string) (blobstore.Blob, error) {
@@ -90,16 +91,12 @@ func (s *Store) Put(ctx context.Context, name string, data []byte) error {
 // The upload is automatically aborted if it fails.
 func (s *Store) Create(ctx context.Context, name string) (blobstore.WritableBlob, error) {
 	key := s.key(name)
-	uploader := s.uploader.get()
-
-	return newStreamingWritableBlob(
-		ctx,
-		s.client,
-		uploader,
-		s.bucket,
-		key,
-		s.config.EnableChecksum,
-	), nil
+	return remote.Upload(ctx, func(body io.Reader) error {
+		_, err := s.uploader.UploadObject(ctx, &transfermanager.UploadObjectInput{
+			Bucket: aws.String(s.bucket), Key: aws.String(key), Body: body,
+		})
+		return err
+	})
 }
 
 func (s *Store) Delete(ctx context.Context, name string) error {
@@ -112,21 +109,11 @@ func (s *Store) Delete(ctx context.Context, name string) error {
 }
 
 func (s *Store) List(ctx context.Context, prefix string) ([]string, error) {
-	return listObjects(ctx, s.client, s.bucket, s.key(prefix), s.prefix)
+	return s.list(ctx, s.key(prefix), prefix)
 }
 
-// AbortIncompleteUploads cleans up orphaned multipart uploads.
-// Call this periodically (e.g., on startup or via cron) to reclaim storage.
-//
-// Alternatively, configure an S3 lifecycle rule to auto-abort incomplete uploads:
-//
-//	{
-//	  "Rules": [{
-//	    "ID": "AbortIncompleteMultipartUploads",
-//	    "Status": "Enabled",
-//	    "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 1 }
-//	  }]
-//	}
+// AbortIncompleteUploads aborts every pending upload under this prefix.
+// Call only after all writers have stopped.
 func (s *Store) AbortIncompleteUploads(ctx context.Context) error {
 	paginator := s3.NewListMultipartUploadsPaginator(s.client, &s3.ListMultipartUploadsInput{
 		Bucket: aws.String(s.bucket),
@@ -146,32 +133,10 @@ func (s *Store) AbortIncompleteUploads(ctx context.Context) error {
 				UploadId: upload.UploadId,
 			})
 			if err != nil {
-				// Log but continue - best effort cleanup
-				continue
+				return err
 			}
 		}
 	}
 
 	return nil
-}
-
-// uploaderPool manages a pool of uploaders for concurrent uploads.
-// This avoids creating a new uploader per upload while maintaining
-// isolation for concurrent operations.
-type uploaderPool struct {
-	client Client
-	config UploadConfig
-}
-
-func newUploaderPool(client Client, config UploadConfig) *uploaderPool {
-	return &uploaderPool{
-		client: client,
-		config: config,
-	}
-}
-
-func (p *uploaderPool) get() *manager.Uploader {
-	// Create a fresh uploader per upload to avoid any state sharing issues
-	// The uploader is lightweight - the expensive part is the actual upload
-	return newUploader(p.client, p.config)
 }

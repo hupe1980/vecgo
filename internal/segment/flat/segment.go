@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 	"unsafe"
 
@@ -14,7 +13,6 @@ import (
 	"github.com/hupe1980/vecgo/internal/cache"
 	"github.com/hupe1980/vecgo/internal/hash"
 	"github.com/hupe1980/vecgo/internal/kmeans"
-	imetadata "github.com/hupe1980/vecgo/internal/metadata"
 	"github.com/hupe1980/vecgo/internal/quantization"
 	"github.com/hupe1980/vecgo/internal/searcher"
 	"github.com/hupe1980/vecgo/internal/segment"
@@ -45,7 +43,7 @@ type Segment struct {
 	// Metadata
 	metadataOffsets []uint32
 	metadataBlob    []byte
-	metadataIndex   *imetadata.UnifiedIndex // Inverted index for fast filtering
+	metadataIndex   scalarIndex
 
 	// Payload
 	payloadBlob    blobstore.Blob
@@ -321,8 +319,8 @@ func Open(ctx context.Context, blob blobstore.Blob, opts ...Option) (*Segment, e
 	if header.MetadataOffset > 0 && header.RowCount > 0 {
 		mdStart := header.MetadataOffset
 		// Offsets: (RowCount + 1) * 4
-		offsetBytes := uint64(header.RowCount+1) * 4
-		if uint64(len(data)) < mdStart+offsetBytes {
+		offsetBytes := (uint64(header.RowCount) + 1) * 4
+		if mdStart > uint64(len(data)) || offsetBytes > uint64(len(data))-mdStart {
 			blob.Close()
 			return nil, errors.New("file too short for metadata offsets")
 		}
@@ -330,7 +328,13 @@ func Open(ctx context.Context, blob blobstore.Blob, opts ...Option) (*Segment, e
 		offsetData := data[mdStart : mdStart+offsetBytes]
 		s.metadataOffsets = unsafe.Slice((*uint32)(unsafe.Pointer(&offsetData[0])), len(offsetData)/4)
 
-		// Data blob
+		for i, end := range s.metadataOffsets[1:] {
+			if end < s.metadataOffsets[i] {
+				_ = blob.Close()
+				return nil, errors.New("metadata offsets out of order")
+			}
+		}
+
 		blobStart := mdStart + offsetBytes
 		blobSize := s.metadataOffsets[header.RowCount] // Last offset is total size
 
@@ -379,23 +383,37 @@ func Open(ctx context.Context, blob blobstore.Blob, opts ...Option) (*Segment, e
 
 	// Build metadata inverted index if enabled
 	if s.indexMetadata && len(s.metadataOffsets) > 0 {
-		s.metadataIndex = imetadata.NewUnifiedIndex()
+		s.metadataIndex = make(scalarIndex)
 		for i := 0; i < int(s.header.RowCount); i++ {
 			start := s.metadataOffsets[i]
 			end := s.metadataOffsets[i+1]
 			if start < end {
 				mdBytes := s.metadataBlob[start:end]
 				var md metadata.Document
-				if err := md.UnmarshalBinary(mdBytes); err == nil && md != nil {
-					s.metadataIndex.AddInvertedIndex(model.RowID(i), md)
+				if err := md.UnmarshalBinary(mdBytes); err != nil {
+					_ = blob.Close()
+					return nil, err
+				}
+				if md != nil {
+					s.metadataIndex.add(uint32(i), md)
 				}
 			}
 		}
 		// Seal the numeric index to enable sorted binary search
-		s.metadataIndex.SealNumericIndex()
+		s.metadataIndex.seal()
 	}
 
 	return s, nil
+}
+
+func (s *Segment) MatchesMetadata(_ context.Context, row uint32, filter *metadata.FilterSet) (bool, error) {
+	if row >= s.header.RowCount {
+		return false, errors.New("metadata row out of bounds")
+	}
+	if len(s.metadataOffsets) == 0 || s.metadataOffsets[row] == s.metadataOffsets[row+1] {
+		return len(filter.Filters) == 0, nil
+	}
+	return filter.MatchesBinary(s.metadataBlob[s.metadataOffsets[row]:s.metadataOffsets[row+1]])
 }
 
 // Size returns the size of the segment in bytes.
@@ -431,19 +449,28 @@ func (s *Segment) RowCount() uint32 {
 	return s.header.RowCount
 }
 
+func (s *Segment) Dimension() int { return int(s.header.Dim) }
+
+func (s *Segment) Encoding() string {
+	switch s.QuantizationType() {
+	case QuantizationSQ8:
+		return "SQ8"
+	case QuantizationPQ:
+		return "PQ"
+	default:
+		return "None"
+	}
+}
+
 func (s *Segment) Metric() distance.Metric {
 	return distance.Metric(s.header.Metric)
 }
 
-// HasGraphIndex returns false for flat segments.
-// Flat segments use brute-force scan, not graph traversal.
-// This signals to the engine that cursor-based search should always be used
-// for filtered queries (avoids expensive per-row MatchesBinary calls).
 func (s *Segment) HasGraphIndex() bool {
 	return false
 }
 
-// Search performs an exact scan.
+// Search scans the requested partitions or evaluates a predicate at full precision.
 func (s *Segment) Search(ctx context.Context, q []float32, k int, filter segment.Filter, opts model.SearchOptions, searcherCtx *searcher.Searcher) error {
 	searchStart := time.Now()
 	descending := s.Metric() != distance.MetricL2
@@ -455,11 +482,6 @@ func (s *Segment) Search(ctx context.Context, q []float32, k int, filter segment
 		stats = &searcherCtx.FilterGateStats
 		// Track that this is a brute-force segment search
 		stats.BruteForceSegments++
-		// Do NOT reset if we are accumulating results from multiple segments
-		// But wait, engine.Search calls Reset() before loop.
-		// If we are in a loop, we want to KEEP existing items.
-		// So we should NOT Reset here if searcherCtx is provided.
-		// But if searcherCtx is nil (legacy/test), we need a new heap.
 	} else {
 		h = searcher.NewCandidateHeap(k, descending)
 	}
@@ -471,6 +493,56 @@ func (s *Segment) Search(ctx context.Context, q []float32, k int, filter segment
 	}()
 
 	dim := int(s.header.Dim)
+
+	if opts.Exact || opts.Filter != nil || filter != nil || (descending && s.pq != nil) {
+		score, err := distance.Provider(s.Metric())
+		if err != nil {
+			return err
+		}
+		var selected selection
+		var indexed bool
+		checkDocument := opts.Filter != nil && len(opts.Filter.Filters) > 0
+		count := int(s.header.RowCount)
+		if checkDocument && s.metadataIndex != nil {
+			var complete bool
+			selected, indexed, complete = s.metadataIndex.narrowest(opts.Filter.Filters)
+			if indexed {
+				count = selected.count()
+				checkDocument = !complete
+			}
+		}
+		for i := range count {
+			if i&255 == 0 && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			row := i
+			if indexed {
+				row = int(selected.row(i))
+			}
+			if stats != nil {
+				stats.NodesVisited++
+			}
+			if filter != nil && !filter.Matches(uint32(row)) {
+				continue
+			}
+			if checkDocument {
+				match, err := s.MatchesMetadata(ctx, uint32(row), opts.Filter)
+				if err != nil {
+					return err
+				}
+				if !match {
+					continue
+				}
+			}
+			if stats != nil {
+				stats.NodesPassedFilter++
+				stats.DistanceComputations++
+				stats.CandidatesEvaluated++
+			}
+			h.TryPushBounded(searcher.InternalCandidate{SegmentID: uint32(s.ID()), RowID: uint32(row), Score: score(q, s.vectors[row*dim:(row+1)*dim])}, k)
+		}
+		return nil
+	}
 
 	// Precompute PQ table if needed
 	var pqTable []float32
@@ -496,230 +568,47 @@ func (s *Segment) Search(ctx context.Context, q []float32, k int, filter segment
 		}
 	}
 
+	// This path is unfiltered. For quantized vectors the engine reranks
+	// candidates against the full-precision values.
 	scan := func(start, end int) error {
-		// Check context cancellation periodically (every ~1000 iterations)
-		checkInterval := 1024
-		lastCheck := start
-
-		// Helper to check context
-		checkCtx := func(i int) error {
-			if i-lastCheck >= checkInterval {
-				lastCheck = i
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				default:
-				}
-			}
-			return nil
-		}
-
-		// Optimization for SQ8 L2
-		if s.sq != nil && s.Metric() == distance.MetricL2 {
-			for i := start; i < end; {
-				// Periodic context check
-				if err := checkCtx(i); err != nil {
-					return err
-				}
-				// Block skipping
-				if i%BlockSize == 0 && i+BlockSize <= end {
-					blockIdx := i / BlockSize
-					if blockIdx < len(s.blockStats) {
-						stats := s.blockStats[blockIdx].Fields
-						if filter != nil && !filter.MatchesBlock(stats) {
-							i += BlockSize
-							continue
-						}
-						if opts.Filter != nil {
-							fs := opts.Filter
-							if !matchesFilterSet(fs, stats) {
-								i += BlockSize
-								continue
-							}
-						}
-					}
-				}
-
-				limit := i + batchSize
-				if limit > end {
-					limit = end
-				}
-				count := limit - i
-
-				batchCodes := s.codes[i*dim : limit*dim]
-				if err := s.sq.L2DistanceBatch(q, batchCodes, count, batchScores[:count]); err != nil {
-					return err
-				}
-				if stats != nil {
-					stats.DistanceComputations += count
-				}
-
-				for j := 0; j < count; j++ {
-					idx := i + j
-					if filter != nil && !filter.Matches(uint32(idx)) {
-						continue
-					}
-
-					if opts.Filter != nil {
-						if len(s.metadataOffsets) > 0 {
-							startOffset := s.metadataOffsets[idx]
-							endOffset := s.metadataOffsets[idx+1]
-							if startOffset < endOffset {
-								mdBytes := s.metadataBlob[startOffset:endOffset]
-								match, err := opts.Filter.MatchesBinary(mdBytes)
-								if err != nil {
-									continue
-								}
-								if !match {
-									continue
-								}
-							} else {
-								continue
-							}
-						}
-					}
-
-					cand := searcher.InternalCandidate{
-						SegmentID: uint32(s.ID()),
-						RowID:     uint32(idx),
-						Score:     batchScores[j],
-						Approx:    true,
-					}
-
-					if stats != nil {
-						stats.CandidatesEvaluated++
-					}
-					if h.Len() < k {
-						h.Push(cand)
-					} else {
-						top := h.Candidates[0]
-						if searcher.InternalCandidateBetter(cand, top, descending) {
-							h.ReplaceTop(cand)
-						}
-					}
-				}
-				i += count
-			}
-			return nil
-		}
-
 		for i := start; i < end; {
-			// Periodic context check
-			if err := checkCtx(i); err != nil {
-				return err
+			if (i-start)&255 == 0 && ctx.Err() != nil {
+				return ctx.Err()
 			}
-
-			// Block skipping
-			if i%BlockSize == 0 && i+BlockSize <= end {
-				blockIdx := i / BlockSize
-				if blockIdx < len(s.blockStats) {
-					stats := s.blockStats[blockIdx].Fields
-					if filter != nil && !filter.MatchesBlock(stats) {
-						i += BlockSize
-						continue
-					}
-					if opts.Filter != nil {
-						fs := opts.Filter
-						if !matchesFilterSet(fs, stats) {
-							i += BlockSize
-							continue
-						}
-					}
+			if s.sq != nil && !descending {
+				limit := min(i+batchSize, end)
+				count := limit - i
+				if err := s.sq.L2DistanceBatch(q, s.codes[i*dim:limit*dim], count, batchScores[:count]); err != nil {
+					return err
 				}
-			}
-
-			// Check filter
-			if filter != nil && !filter.Matches(uint32(i)) {
-				i++
+				for j, d := range batchScores[:count] {
+					h.TryPushBounded(searcher.InternalCandidate{SegmentID: uint32(s.ID()), RowID: uint32(i + j), Score: d, Approx: true}, k)
+				}
+				i = limit
 				continue
 			}
-
-			if opts.Filter != nil {
-				if len(s.metadataOffsets) > 0 {
-					startOffset := s.metadataOffsets[i]
-					endOffset := s.metadataOffsets[i+1]
-					if startOffset < endOffset {
-						mdBytes := s.metadataBlob[startOffset:endOffset]
-						match, err := opts.Filter.MatchesBinary(mdBytes)
-						if err != nil {
-							i++
-							continue
-						}
-						if !match {
-							i++
-							continue
-						}
-					} else {
-						i++
-						continue
-					}
-				}
-			}
-
-			var dist float32
-			var approx bool
-
-			if s.sq != nil {
-				// Use codes
-				code := s.codes[i*dim : (i+1)*dim]
-				var err error
-				if s.Metric() == distance.MetricL2 {
-					dist, err = s.sq.L2Distance(q, code)
-				} else {
-					dist, err = s.sq.DotProduct(q, code)
-				}
-				if err != nil {
-					return err
-				}
-				if stats != nil {
-					stats.DistanceComputations++
-				}
-				approx = true
-			} else if s.pq != nil {
+			var d float32
+			var err error
+			switch {
+			case s.sq != nil:
+				d, err = s.sq.DotProduct(q, s.codes[i*dim:(i+1)*dim])
+			case s.pq != nil:
 				m := s.pq.NumSubvectors()
-				code := s.codes[i*m : (i+1)*m]
-				var err error
-				dist, err = s.pq.AdcDistance(pqTable, code)
-				if err != nil {
-					return err
-				}
-				if stats != nil {
-					stats.DistanceComputations++
-				}
-				approx = true
-			} else {
-				// Use vectors
-				vec := s.vectors[i*dim : (i+1)*dim]
-				if s.Metric() == distance.MetricL2 {
-					dist = distance.SquaredL2(q, vec)
-				} else {
-					dist = distance.Dot(q, vec)
-				}
-				if stats != nil {
-					stats.DistanceComputations++
-				}
-				approx = false
+				d, err = s.pq.AdcDistance(pqTable, s.codes[i*m:(i+1)*m])
+			case descending:
+				d = distance.Dot(q, s.vectors[i*dim:(i+1)*dim])
+			default:
+				d = distance.SquaredL2(q, s.vectors[i*dim:(i+1)*dim])
 			}
-
-			cand := searcher.InternalCandidate{
-				SegmentID: uint32(s.ID()),
-				RowID:     uint32(i),
-				Score:     dist,
-				Approx:    approx,
+			if err != nil {
+				return err
 			}
-
-			if stats != nil {
-				stats.CandidatesEvaluated++
-			}
-			if h.Len() < k {
-				h.Push(cand)
-			} else {
-				top := h.Candidates[0]
-				if searcher.InternalCandidateBetter(cand, top, descending) {
-					h.ReplaceTop(cand)
-				}
-			}
+			h.TryPushBounded(searcher.InternalCandidate{SegmentID: uint32(s.ID()), RowID: uint32(i), Score: d, Approx: s.sq != nil || s.pq != nil}, k)
 			i++
+		}
+		if stats != nil {
+			stats.DistanceComputations += end - start
+			stats.CandidatesEvaluated += end - start
 		}
 		return nil
 	}
@@ -1072,330 +961,7 @@ func (s *Segment) Iterate(ctx context.Context, fn func(rowID uint32, id model.ID
 	return nil
 }
 
-// EvaluateFilter returns a bitmap of rows matching the filter.
-func (s *Segment) EvaluateFilter(ctx context.Context, filter *metadata.FilterSet) (segment.Bitmap, error) {
-	if filter == nil || len(filter.Filters) == 0 {
-		return nil, nil // All matches
-	}
-
-	// Fast path: use inverted index if available
-	if s.metadataIndex != nil {
-		return s.metadataIndex.EvaluateFilter(filter), nil
-	}
-
-	// Check context before expensive scan
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	// Slow path: scan all documents (fallback when index not built)
-	result := imetadata.GetPooledBitmap() // Use pooled bitmap
-
-	// Periodic cancellation check interval
-	const checkInterval = 1024
-	lastCheck := 0
-
-	for i := 0; i < int(s.header.RowCount); i++ {
-		// Periodic context check
-		if i-lastCheck >= checkInterval {
-			lastCheck = i
-			select {
-			case <-ctx.Done():
-				imetadata.PutPooledBitmap(result)
-				return nil, ctx.Err()
-			default:
-			}
-		}
-
-		var md metadata.Document
-		if len(s.metadataOffsets) > 0 {
-			start := s.metadataOffsets[i]
-			end := s.metadataOffsets[i+1]
-			if start < end {
-				mdBytes := s.metadataBlob[start:end]
-				if err := md.UnmarshalBinary(mdBytes); err != nil {
-					imetadata.PutPooledBitmap(result)
-					return nil, err
-				}
-			}
-		} else {
-			continue // No metadata, cannot match (unless checking for missing)
-		}
-
-		if filter.Matches(md) {
-			result.Add(uint32(i))
-		}
-	}
-
-	return result, nil
-}
-
-// EvaluateFilterResult returns filter results using the zero-alloc FilterResult type.
-// Uses QueryScratch for scratch space (zero allocations in steady state).
-func (s *Segment) EvaluateFilterResult(ctx context.Context, filter *metadata.FilterSet, qs *imetadata.QueryScratch) (imetadata.FilterResult, error) {
-	if filter == nil || len(filter.Filters) == 0 {
-		return imetadata.AllResult(), nil // No filter = match all
-	}
-
-	// Fast path: use inverted index if available
-	if s.metadataIndex != nil {
-		return s.metadataIndex.EvaluateFilterResult(filter, qs), nil
-	}
-
-	// Check context before expensive scan
-	if err := ctx.Err(); err != nil {
-		return imetadata.EmptyResult(), err
-	}
-
-	// Slow path: scan all documents with zero-alloc accumulator
-	out := qs.TmpRowIDs[:0]
-
-	const checkInterval = 1024
-	lastCheck := 0
-
-	for i := 0; i < int(s.header.RowCount); i++ {
-		if i-lastCheck >= checkInterval {
-			lastCheck = i
-			select {
-			case <-ctx.Done():
-				qs.TmpRowIDs = out[:0]
-				return imetadata.EmptyResult(), ctx.Err()
-			default:
-			}
-		}
-
-		var md metadata.Document
-		if len(s.metadataOffsets) > 0 {
-			start := s.metadataOffsets[i]
-			end := s.metadataOffsets[i+1]
-			if start < end {
-				mdBytes := s.metadataBlob[start:end]
-				if err := md.UnmarshalBinary(mdBytes); err != nil {
-					qs.TmpRowIDs = out[:0]
-					return imetadata.EmptyResult(), err
-				}
-			}
-		} else {
-			continue
-		}
-
-		if filter.Matches(md) {
-			out = append(out, uint32(i))
-		}
-	}
-
-	qs.TmpRowIDs = out
-	return imetadata.RowsResult(out), nil
-}
-
-// flatSegmentCursorPool pools flatSegmentCursor to avoid allocations per search.
-var flatSegmentCursorPool = sync.Pool{
-	New: func() any {
-		return &flatSegmentCursor{}
-	},
-}
-
-// FilterCursor returns a push-based cursor for filtered iteration.
-// This is the zero-allocation hot path that avoids Roaring bitmap operations.
-//
-// Architecture:
-//   - If metadataIndex exists: delegates to UnifiedIndex.FilterCursorWithMatcher (zero-alloc)
-//   - Otherwise: falls back to document scanning with lazy filter evaluation
-//
-// The cursor is valid until the segment is closed.
-// IMPORTANT: Call imetadata.ReleaseFilterCursor(cursor) when done.
-func (s *Segment) FilterCursor(filter *metadata.FilterSet) imetadata.FilterCursor {
-	if filter == nil || len(filter.Filters) == 0 {
-		return imetadata.NewAllCursor(s.header.RowCount)
-	}
-
-	// Fast path: use inverted index if available
-	if s.metadataIndex != nil {
-		// Get cursor from pool
-		c := flatSegmentCursorPool.Get().(*flatSegmentCursor)
-		c.index = s.metadataIndex
-		c.segment = s
-		c.filter = filter
-		c.rowCount = s.header.RowCount
-		c.initialized = false
-		c.inner = nil
-		c.scratch = nil
-		return c
-	}
-
-	// Slow path: scan metadata blobs with lazy evaluation
-	return &flatScanCursor{
-		segment: s,
-		filter:  filter,
-	}
-}
-
-// flatSegmentCursor wraps UnifiedIndex cursor with lazy lock management.
-// Uses FilterCursorWithMatcher for zero-allocation filter evaluation.
-// The inner cursor is created on first use and cached for subsequent calls.
-// Lock is acquired per-method to avoid deadlock when cursor is inspected
-// but ForEach is not called.
-//
-// This struct is pooled - use Release() to return it to the pool.
-type flatSegmentCursor struct {
-	index    *imetadata.UnifiedIndex
-	segment  *Segment
-	filter   *metadata.FilterSet
-	rowCount uint32
-
-	// Cached inner cursor (created on first use)
-	inner       *imetadata.MatcherCursor
-	scratch     *imetadata.MatcherScratch
-	initialized bool // replaces sync.Once for pooling
-	mu          sync.Mutex
-}
-
-// ensureInner creates the inner cursor under lock on first call.
-// Thread-safe: uses mutex instead of sync.Once to allow pooling.
-func (c *flatSegmentCursor) ensureInner() {
-	c.mu.Lock()
-	if c.initialized {
-		c.mu.Unlock()
-		return
-	}
-
-	// Get scratch from pool (will be released with cursor)
-	c.scratch = imetadata.GetMatcherScratch()
-
-	c.index.RLock()
-	c.inner = c.index.FilterCursorWithMatcher(c.filter, c.rowCount, c.scratch)
-	c.index.RUnlock()
-
-	c.initialized = true
-	c.mu.Unlock()
-}
-
-func (c *flatSegmentCursor) ForEach(fn func(rowID uint32) bool) {
-	c.ensureInner()
-	c.inner.ForEach(fn)
-}
-
-func (c *flatSegmentCursor) EstimateCardinality() int {
-	c.ensureInner()
-	return c.inner.EstimateCardinality()
-}
-
-func (c *flatSegmentCursor) IsEmpty() bool {
-	c.ensureInner()
-	return c.inner.IsEmpty()
-}
-
-func (c *flatSegmentCursor) IsAll() bool {
-	c.ensureInner()
-	return c.inner.IsAll()
-}
-
-// Release returns the cursor and its resources to pools.
-// Safe to call multiple times. Should be called when done with the cursor.
-func (c *flatSegmentCursor) Release() {
-	if c.inner != nil {
-		c.inner.Release()
-		c.inner = nil
-	}
-	if c.scratch != nil {
-		imetadata.PutMatcherScratch(c.scratch)
-		c.scratch = nil
-	}
-	// Clear references to allow GC
-	c.index = nil
-	c.segment = nil
-	c.filter = nil
-	c.initialized = false
-	// Return to pool
-	flatSegmentCursorPool.Put(c)
-}
-
-// flatScanCursor implements lazy document scanning when no index is available.
-type flatScanCursor struct {
-	segment *Segment
-	filter  *metadata.FilterSet
-}
-
-func (c *flatScanCursor) ForEach(fn func(rowID uint32) bool) {
-	s := c.segment
-	if len(s.metadataOffsets) == 0 {
-		return // No metadata, no matches
-	}
-
-	for i := uint32(0); i < s.header.RowCount; i++ {
-		start := s.metadataOffsets[i]
-		end := s.metadataOffsets[i+1]
-		if start >= end {
-			continue // No metadata for this row
-		}
-
-		mdBytes := s.metadataBlob[start:end]
-		var md metadata.Document
-		if err := md.UnmarshalBinary(mdBytes); err != nil {
-			continue // Skip corrupted metadata
-		}
-
-		if c.filter.Matches(md) {
-			if !fn(i) {
-				return
-			}
-		}
-	}
-}
-
-func (c *flatScanCursor) EstimateCardinality() int {
-	// Conservative estimate: assume 10% selectivity
-	return int(c.segment.header.RowCount) / 10
-}
-
-func (c *flatScanCursor) IsEmpty() bool { return c.segment.header.RowCount == 0 }
-func (c *flatScanCursor) IsAll() bool   { return false }
-
 // Advise hints the kernel about access patterns.
 func (s *Segment) Advise(pattern segment.AccessPattern) error {
 	return nil
-}
-
-func matchesFilterSet(fs *metadata.FilterSet, stats map[string]segment.FieldStats) bool {
-	if fs == nil {
-		return true
-	}
-	for _, f := range fs.Filters {
-		s, ok := stats[f.Key]
-		if !ok {
-			if f.Value.Kind == metadata.KindInt || f.Value.Kind == metadata.KindFloat {
-				return false
-			}
-			continue
-		}
-
-		val := f.Value.F64
-		if f.Value.Kind == metadata.KindInt {
-			val = float64(f.Value.I64)
-		}
-
-		switch f.Operator {
-		case metadata.OpEqual:
-			if val < s.Min || val > s.Max {
-				return false
-			}
-		case metadata.OpGreaterThan:
-			if s.Max <= val {
-				return false
-			}
-		case metadata.OpGreaterEqual:
-			if s.Max < val {
-				return false
-			}
-		case metadata.OpLessThan:
-			if s.Min >= val {
-				return false
-			}
-		case metadata.OpLessEqual:
-			if s.Min > val {
-				return false
-			}
-		}
-	}
-	return true
 }

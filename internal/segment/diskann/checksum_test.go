@@ -9,7 +9,6 @@ import (
 	"github.com/hupe1980/vecgo/blobstore"
 	"github.com/hupe1980/vecgo/distance"
 	"github.com/hupe1980/vecgo/model"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -18,7 +17,6 @@ func TestChecksum(t *testing.T) {
 	path := filepath.Join(dir, "checksum.bin")
 	st := blobstore.NewLocalStore(dir)
 
-	// 1. Write valid segment
 	f, err := os.Create(path)
 	require.NoError(t, err)
 
@@ -32,39 +30,31 @@ func TestChecksum(t *testing.T) {
 	require.NoError(t, err)
 	f.Close()
 
-	// 2. Open with verification (should pass)
-	blob, err := st.Open(context.Background(), "checksum.bin")
-	require.NoError(t, err)
-	seg, err := Open(context.Background(), blob, WithVerifyChecksum(true))
-	require.NoError(t, err)
-	seg.Close()
-
-	// 3. Corrupt the file
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
-
-	// Flip a bit in the body (e.g. in the vector data)
-	// Header is first ~100 bytes.
-	// We have 1 vector (8 bytes).
-	// Corrupt byte at HeaderSize + 1
-	if len(data) > HeaderSize+1 {
-		data[HeaderSize+1] ^= 0xFF
-	} else {
-		t.Fatal("File too small to corrupt body")
+	remote := blobstore.NewMemoryStore()
+	ctx := t.Context()
+	for _, damaged := range []bool{false, true} {
+		if damaged {
+			data[HeaderSize+1] ^= 0xff
+			require.NoError(t, os.WriteFile(path, data, 0600))
+		}
+		require.NoError(t, remote.Put(ctx, "checksum.bin", data))
+		for _, store := range []blobstore.BlobStore{st, remote} {
+			blob, err := store.Open(ctx, "checksum.bin")
+			require.NoError(t, err)
+			seg, err := Open(ctx, blob, WithVerifyChecksum(true))
+			if damaged {
+				require.ErrorContains(t, err, "checksum mismatch")
+			} else {
+				require.NoError(t, err)
+				require.NoError(t, seg.Close())
+			}
+		}
 	}
 
-	err = os.WriteFile(path, data, 0644)
-	require.NoError(t, err)
-
-	// 4. Open with verification (should fail)
-	blob, err = st.Open(context.Background(), "checksum.bin")
-	require.NoError(t, err)
-	_, err = Open(context.Background(), blob, WithVerifyChecksum(true))
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "checksum mismatch")
-
-	// 5. Open without verification (should pass, but might have bad data)
-	blob, err = st.Open(context.Background(), "checksum.bin")
+	// Verification is optional.
+	blob, err := st.Open(context.Background(), "checksum.bin")
 	require.NoError(t, err)
 	seg2, err := Open(context.Background(), blob, WithVerifyChecksum(false))
 	require.NoError(t, err)

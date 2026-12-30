@@ -112,7 +112,7 @@ func BenchmarkFastSearch(b *testing.B) {
 						numSamples := min(20, len(queries))
 						for qi := 0; qi < numSamples; qi++ {
 							results, _ := db.Search(ctx, queries[qi], k, vecgo.WithFilter(filter), vecgo.WithoutData())
-							sumRecall += recallAtKWithIDs(results, truth[qi])
+							sumRecall += recallAtK(results, truth[qi])
 						}
 						b.ReportMetric(sumRecall/float64(numSamples), "recall@10")
 					}
@@ -423,4 +423,4 @@ func BenchmarkFastDimensions(b *testing.B) {
 // Helper Functions
 // ============================================================================
 
-// Note: recallAtKWithIDs is defined in bench_methodology_test.go
+// Note: recallAtK is defined in bench_methodology_test.go

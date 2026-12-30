@@ -2,11 +2,11 @@ package metadata
 
 import (
 	"fmt"
+	"math"
 )
 
 // FromAny converts a Go value into a typed Value.
-//
-// This exists as an adapter layer for user input and legacy APIs.
+// Unsigned integers must fit in an int64. Arrays can mix supported types.
 func FromAny(v any) (Value, error) {
 	switch x := v.(type) {
 	case nil:
@@ -21,17 +21,6 @@ func FromAny(v any) (Value, error) {
 		return Float(x), nil
 	case float32:
 		return Float(float64(x)), nil
-	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
-		return fromInt(x)
-	case []Value, []any, []string, []int, []float64:
-		return fromSlice(x)
-	default:
-		return Value{}, fmt.Errorf("unsupported metadata value type %T", v)
-	}
-}
-
-func fromInt(v any) (Value, error) {
-	switch x := v.(type) {
 	case int:
 		return Int(int64(x)), nil
 	case int8:
@@ -43,7 +32,7 @@ func fromInt(v any) (Value, error) {
 	case int64:
 		return Int(x), nil
 	case uint:
-		return Int(int64(x)), nil
+		return unsigned(uint64(x))
 	case uint8:
 		return Int(int64(x)), nil
 	case uint16:
@@ -51,18 +40,7 @@ func fromInt(v any) (Value, error) {
 	case uint32:
 		return Int(int64(x)), nil
 	case uint64:
-		if x > uint64(^uint32(0)) {
-			// Avoid silently truncating large values.
-			return Value{}, fmt.Errorf("metadata uint64 out of range: %d", x)
-		}
-		return Int(int64(x)), nil
-	default:
-		return Value{}, fmt.Errorf("unsupported integer type %T", v)
-	}
-}
-
-func fromSlice(v any) (Value, error) {
-	switch x := v.(type) {
+		return unsigned(x)
 	case []Value:
 		return Array(x), nil
 	case []any:
@@ -76,37 +54,35 @@ func fromSlice(v any) (Value, error) {
 		}
 		return Array(arr), nil
 	case []string:
-		arr := make([]Value, len(x))
-		for i := range x {
-			arr[i] = String(x[i])
-		}
-		return Array(arr), nil
+		return Strings(x), nil
 	case []int:
-		arr := make([]Value, len(x))
-		for i := range x {
-			arr[i] = Int(int64(x[i]))
-		}
-		return Array(arr), nil
+		return Ints(x), nil
 	case []float64:
-		arr := make([]Value, len(x))
-		for i := range x {
-			arr[i] = Float(x[i])
-		}
-		return Array(arr), nil
+		return Floats(x), nil
 	default:
-		return Value{}, fmt.Errorf("unsupported slice type %T", v)
+		return Value{}, fmt.Errorf("unsupported metadata value type %T", v)
 	}
 }
 
-// DocumentFromAny converts a legacy map[string]any document to a typed Document.
-func DocumentFromAny(m map[string]any) (Document, error) {
-	d := make(Document, len(m))
-	for k, v := range m {
-		vv, err := FromAny(v)
-		if err != nil {
-			return nil, err
-		}
-		d[k] = vv
+func unsigned(x uint64) (Value, error) {
+	if x > math.MaxInt64 {
+		return Value{}, fmt.Errorf("metadata integer out of range: %d", x)
 	}
-	return d, nil
+	return Int(int64(x)), nil
+}
+
+// FromMap converts a map[string]any to a Document.
+func FromMap(m map[string]any) (Document, error) {
+	if m == nil {
+		return nil, nil
+	}
+	doc := make(Document, len(m))
+	for k, v := range m {
+		val, err := FromAny(v)
+		if err != nil {
+			return nil, fmt.Errorf("metadata key %q: %w", k, err)
+		}
+		doc[k] = val
+	}
+	return doc, nil
 }

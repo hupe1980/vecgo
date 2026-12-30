@@ -1,3 +1,4 @@
+// Run with go run ./examples/basic
 package main
 
 import (
@@ -5,62 +6,47 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"time"
 
 	"github.com/hupe1980/vecgo"
+	"github.com/hupe1980/vecgo/metadata"
 )
 
 func main() {
-	dir := "./data-basic"
-	os.RemoveAll(dir) // Start fresh
+	if err := run(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run(ctx context.Context) error {
+	dir, err := os.MkdirTemp("", "vecgo-basic-*")
+	if err != nil {
+		return err
+	}
 	defer os.RemoveAll(dir)
 
-	// 1. Open the engine
-	// Unified API: Open(ctx, backend, opts...)
-	// Use Local() for filesystem, Remote() for cloud storage
-	ctx := context.Background()
-	eng, err := vecgo.Open(ctx, vecgo.Local(dir), vecgo.Create(4, vecgo.MetricL2))
+	db, err := vecgo.Open(ctx, vecgo.Local(dir), vecgo.Create(2, vecgo.MetricL2))
 	if err != nil {
-		log.Fatalf("Failed to open engine: %v", err)
+		return err
 	}
-	defer eng.Close()
+	defer db.Close()
 
-	// 2. Insert vectors
-	vectors := [][]float32{
-		{1.0, 0.0, 0.0, 0.0},
-		{0.0, 1.0, 0.0, 0.0},
-		{0.0, 0.0, 1.0, 0.0},
-		{0.0, 0.0, 0.0, 1.0},
-		{0.5, 0.5, 0.0, 0.0},
-	}
-
-	fmt.Println("Inserting vectors...")
-	for _, v := range vectors {
-		if _, err := eng.Insert(ctx, v, nil, nil); err != nil {
-			log.Fatalf("Insert failed: %v", err)
-		}
-	}
-
-	// 3. Search
-	query := []float32{1.0, 0.1, 0.0, 0.0}
-	k := 3
-	fmt.Printf("Searching for %v (k=%d)...\n", query, k)
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-
-	results, err := eng.Search(ctx, query, k)
+	red := metadata.String("red")
+	id, err := db.Insert(ctx, []float32{1, 0}, metadata.Document{"color": red}, []byte("shoe"))
 	if err != nil {
-		log.Fatalf("Search failed: %v", err)
+		return err
+	}
+	if err := db.Commit(ctx); err != nil {
+		return err
 	}
 
-	for i, res := range results {
-		fmt.Printf("%d. ID: %v, Score: %.4f\n", i+1, res.ID, res.Score)
+	filter := metadata.NewFilterSet(metadata.Filter{Key: "color", Operator: metadata.OpEqual, Value: red})
+	hits, err := db.Search(ctx, []float32{1, 0}, 1, vecgo.WithFilter(filter))
+	if err != nil {
+		return err
+	}
+	for _, hit := range hits {
+		fmt.Printf("original=%t score=%.2f payload=%s\n", id == hit.ID, hit.Score, hit.Payload)
 	}
 
-	// 4. Commit (force persistence)
-	if err := eng.Commit(context.Background()); err != nil {
-		log.Fatalf("Commit failed: %v", err)
-	}
-	fmt.Println("Committed to disk.")
+	return nil
 }

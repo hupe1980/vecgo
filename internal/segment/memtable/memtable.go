@@ -6,14 +6,15 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unique"
 
 	"github.com/hupe1980/vecgo/distance"
 	"github.com/hupe1980/vecgo/internal/arena"
-	imetadata "github.com/hupe1980/vecgo/internal/metadata"
 	"github.com/hupe1980/vecgo/internal/searcher"
 	"github.com/hupe1980/vecgo/internal/segment"
 	"github.com/hupe1980/vecgo/metadata"
 	"github.com/hupe1980/vecgo/model"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -50,9 +51,10 @@ var fetchShardReqPool = sync.Pool{
 }
 
 type MemTable struct {
-	id     model.SegmentID // This L0 segment ID
-	shards []*shard
-	refs   int64
+	deferred atomic.Bool
+	id       model.SegmentID // This L0 segment ID
+	shards   []*shard
+	refs     int64
 }
 
 // Close releases resources held by the memtable.
@@ -158,181 +160,74 @@ func (m *MemTable) InsertWithPayload(ctx context.Context, id model.ID, vec []flo
 // and processing each shard in parallel. This minimizes lock contention and amortizes
 // overhead compared to individual inserts.
 func (m *MemTable) BatchInsertWithPayload(ctx context.Context, ids []model.ID, vectors [][]float32, mds []metadata.Document, payloads [][]byte) ([]model.RowID, error) {
-	n := len(ids)
-	if n == 0 {
-		return nil, nil
-	}
+	return m.InsertBatch(ctx, ids, vectors, mds, payloads, false)
+}
 
-	// Pre-allocate result slice
-	rowIDs := make([]model.RowID, n)
-
-	// Partition by shard
-	type shardItem struct {
-		origIdx int
-		id      model.ID
-		vec     []float32
-		md      metadata.Document
-		payload []byte
+// InsertBatch returns completed row locations even on failure, so the engine
+// can hide rows already inserted by other shards.
+func (m *MemTable) InsertBatch(ctx context.Context, ids []model.ID, vectors [][]float32, mds []metadata.Document, payloads [][]byte, deferred bool) ([]model.RowID, error) {
+	if deferred {
+		m.deferred.Store(true)
 	}
-	shardBatches := make([][]shardItem, shardCount)
-	for i := range shardBatches {
-		shardBatches[i] = make([]shardItem, 0, n/shardCount+1)
-	}
-
+	var batches [shardCount][]int
 	for i, id := range ids {
-		shardIdx := int(id & shardMask)
-		var md metadata.Document
-		var payload []byte
-		if mds != nil && i < len(mds) {
-			md = mds[i]
+		shard := int(id & shardMask)
+		if batches[shard] == nil {
+			batches[shard] = make([]int, 0, len(ids)/shardCount+1)
 		}
-		if payloads != nil && i < len(payloads) {
-			payload = payloads[i]
-		}
-		shardBatches[shardIdx] = append(shardBatches[shardIdx], shardItem{
-			origIdx: i,
-			id:      id,
-			vec:     vectors[i],
-			md:      md,
-			payload: payload,
-		})
+		batches[shard] = append(batches[shard], i)
 	}
-
-	// Process shards in parallel
-	var wg sync.WaitGroup
-	var errMu sync.Mutex
-	var firstErr error
-
-	for shardIdx := range shardCount {
-		batch := shardBatches[shardIdx]
+	rows := make([]model.RowID, len(ids))
+	var g errgroup.Group
+	for shardIdx, batch := range batches {
 		if len(batch) == 0 {
 			continue
 		}
-
-		wg.Add(1)
-		go func(shardIdx int, batch []shardItem) {
-			defer wg.Done()
-
-			// Check for cancellation at shard boundary (not per-row)
-			if err := ctx.Err(); err != nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				errMu.Unlock()
-				return
-			}
-
+		g.Go(func() error {
 			s := m.shards[shardIdx]
-
-			// Process all items in this shard under a single lock acquisition
 			s.mu.Lock()
 			defer s.mu.Unlock()
-
 			if s.idx == nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = fmt.Errorf("memtable shard %d is closed", shardIdx)
-				}
-				errMu.Unlock()
-				return
+				return fmt.Errorf("memtable shard %d is closed", shardIdx)
 			}
-
-			for _, item := range batch {
-				// Insert into HNSW - context-free, must complete once started
-				localRowID, err := s.idx.Insert(item.vec)
+			for _, i := range batch {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				var row model.RowID
+				var err error
+				if deferred {
+					row, err = s.idx.InsertDeferred(vectors[i])
+				} else {
+					row, err = s.idx.Insert(vectors[i])
+				}
 				if err != nil {
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = err
-					}
-					errMu.Unlock()
-					return
+					return err
 				}
-
-				// Commit metadata (inlined from commitInsert to avoid lock overhead)
-				var interned metadata.InternedDocument
-				if item.md != nil {
-					interned = metadata.Intern(item.md)
+				if row > rowIdMask {
+					return fmt.Errorf("local rowID overflow")
 				}
-
-				idx := int(localRowID)
-				expected := s.ids.Count()
-
-				if uint64(idx) > expected {
-					gap := uint64(idx) - expected
-					for j := range gap {
-						_ = s.idx.Delete(model.RowID(expected + j))
-						s.ids.Append(0)
-						s.metadata.Append(metadata.InternedDocument{})
-						s.payloads.Append(nil)
-					}
-				} else if uint64(idx) < expected {
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = fmt.Errorf("memtable rowID out of sync: expected %d, got %d", expected, idx)
-					}
-					errMu.Unlock()
-					return
+				var doc metadata.Document
+				if mds != nil {
+					doc = mds[i]
 				}
-
-				s.ids.Append(item.id)
-				s.metadata.Append(interned)
-				s.payloads.Append(item.payload)
-
-				// Sync columnar metadata
-				targetLen := idx + 1
-				for key, col := range s.columns {
-					val, hasVal := item.md[key]
-					var v metadata.Value
-					if hasVal {
-						v = val
-					}
-					for col.Len() < targetLen-1 {
-						col.Append(metadata.Value{})
-					}
-					if col.Len() == targetLen {
-						col.Set(idx, v)
-					} else {
-						col.Append(v)
-					}
+				var payload []byte
+				if payloads != nil {
+					payload = payloads[i]
 				}
-				for key, val := range item.md {
-					if _, exists := s.columns[key]; !exists {
-						col, err := createColumn(val.Kind, 1024)
-						if err == nil {
-							col.Grow(idx)
-							col.Append(val)
-							s.columns[key] = col
-						}
-					}
+				if _, err = s.commitInsert(row, ids[i], doc, payload); err != nil {
+					return err
 				}
-
-				// Encode global RowID
-				if localRowID > rowIdMask {
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = fmt.Errorf("local rowID overflow")
-					}
-					errMu.Unlock()
-					return
-				}
-
-				rowIDs[item.origIdx] = (model.RowID(shardIdx) << 28) | localRowID
+				rows[i] = model.RowID(shardIdx)<<28 | row
 			}
-		}(shardIdx, batch)
+			return nil
+		})
 	}
-
-	wg.Wait()
-
-	if firstErr != nil {
-		return nil, firstErr
-	}
-
-	return rowIDs, nil
+	return rows, g.Wait()
 }
 
 func (m *MemTable) InsertDeferred(ctx context.Context, id model.ID, vec []float32, md metadata.Document, payload []byte) (model.RowID, error) {
+	m.deferred.Store(true)
 	shardIdx := int(id & shardMask)
 	s := m.shards[shardIdx]
 
@@ -369,24 +264,42 @@ func (m *MemTable) GetID(ctx context.Context, rowID uint32) (model.ID, bool) {
 	return 0, false
 }
 
-func (m *MemTable) Search(ctx context.Context, q []float32, k int, filter segment.Filter, opts model.SearchOptions, searcherCtx *searcher.Searcher) error {
-	// Search all shards
-	// Sequential loop is fine as it avoids overhead of goroutines for MemTable (usually small latency)
-	// And allows re-using the same searcher/heap without mutex.
-	// Actually, wait. The Heap is global. `shard.Search` pushes to `searcherCtx.Heap`.
-	// Correct.
-
-	// Track that this is an HNSW segment search and track timing
-	if searcherCtx != nil {
-		searcherCtx.FilterGateStats.HNSWSegments++
-		searchStart := time.Now()
-		defer func() {
-			searcherCtx.FilterGateStats.SearchTimeNanos += time.Since(searchStart).Nanoseconds()
-		}()
+func (m *MemTable) MatchesMetadata(_ context.Context, row uint32, filter *metadata.FilterSet) (bool, error) {
+	doc, ok := m.shards[row>>28].metadata.Get(row & rowIdMask)
+	if !ok {
+		return false, fmt.Errorf("missing active metadata at row %d", row)
 	}
+	return filter.MatchesInterned(doc), nil
+}
 
+// HasDeferred reports whether some rows lack graph links.
+func (m *MemTable) HasDeferred() bool { return m.deferred.Load() }
+
+func (m *MemTable) Search(ctx context.Context, q []float32, k int, filter segment.Filter, opts model.SearchOptions, searcherCtx *searcher.Searcher) error {
+	if searcherCtx == nil {
+		searcherCtx = searcher.Get()
+		defer searcher.Put(searcherCtx)
+		searcherCtx.Heap.Reset(m.Metric() != distance.MetricL2)
+	}
+	opts.Exact = opts.Exact || m.HasDeferred() || filter != nil || opts.Filter != nil
+	if opts.Exact {
+		searcherCtx.FilterGateStats.BruteForceSegments++
+	} else {
+		searcherCtx.FilterGateStats.HNSWSegments++
+	}
+	searchStart := time.Now()
+	defer func() { searcherCtx.FilterGateStats.SearchTimeNanos += time.Since(searchStart).Nanoseconds() }()
+
+	// Resolve metadata keys once per query, outside the row loop.
+	var scratch [4]unique.Handle[string]
+	keys := scratch[:0]
+	if opts.Filter != nil {
+		for _, f := range opts.Filter.Filters {
+			keys = append(keys, unique.Make(f.Key))
+		}
+	}
 	for _, s := range m.shards {
-		if err := s.Search(ctx, q, k, filter, opts, searcherCtx); err != nil {
+		if err := s.search(ctx, q, k, filter, opts, keys, searcherCtx); err != nil {
 			return err
 		}
 	}
@@ -394,30 +307,6 @@ func (m *MemTable) Search(ctx context.Context, q []float32, k int, filter segmen
 }
 
 func (m *MemTable) Rerank(ctx context.Context, q []float32, cands []model.Candidate, dst []model.Candidate) ([]model.Candidate, error) {
-	// We need to route candidates to shards
-	// But `shard.Rerank` expects a slice of candidates.
-	// We could split the slice OR just iterate shards and let them filter by `c.Loc.RowID`.
-	// But `shard.Rerank` filters by `c.Loc.SegmentID`.
-	// Both checks pass (same SegmentID).
-	// We need check by `RowID` shard index.
-	// `shard.Rerank` doesn't check shard index currently.
-	// It assumes it owns the SegmentID.
-	// Check `shard.Rerank`:
-	// if c.Loc.SegmentID != m.id { continue }
-	// rowID := uint32(c.Loc.RowID)
-	// vec, ok := m.vectors.GetVector(model.RowID(rowID))
-
-	// If we pass a RowID belonging to Shard 1 to Shard 0:
-	// Shard 0: localRowID = RowID (if we don't mask).
-	// But global RowID has high bits set for Shard 1.
-	// Shard 0 will try to access vector at very high index (overflow or out of bounds).
-	// So we MUST dispatch correctly or update `shard.Rerank` to mask.
-
-	// Update `shard.Rerank`?
-	// `shard.Rerank` uses `m.vectors.GetVector`.
-	// `VectorStore` assumes 0-based indexing.
-	// So we should group candidates by shard here.
-
 	// Get pooled slice of slices
 	byShardPtr := rerankByShardPool.Get().(*[][]model.Candidate)
 	byShard := *byShardPtr
@@ -723,242 +612,6 @@ func (m *MemTable) FetchVectorsInto(_ context.Context, rows []uint32, dim int, d
 func (m *MemTable) FetchVectorDirect(rowID uint32) []float32 {
 	return nil // Not supported for MemTable
 }
-
-// EvaluateFilter returns a bitmap of rows matching the filter.
-func (m *MemTable) EvaluateFilter(ctx context.Context, filter *metadata.FilterSet) (segment.Bitmap, error) {
-	if filter == nil || len(filter.Filters) == 0 {
-		return nil, nil // All matches
-	}
-
-	result := imetadata.GetPooledBitmap() // Use pooled bitmap
-
-	// Scratch buffer for shard rowIDs (avoid Iterator allocation)
-	var scratchIDs []uint32
-
-	for i, s := range m.shards {
-		shardBitmap, err := s.EvaluateFilter(ctx, filter)
-		if err != nil {
-			imetadata.PutPooledBitmap(result)
-			return nil, err
-		}
-
-		if shardBitmap != nil {
-			// Shard-local offsets need to be shifted
-			shardOffset := uint32(i) << 28
-
-			// Use ToArrayInto to avoid Iterator allocation
-			scratchIDs = shardBitmap.ToArrayInto(scratchIDs[:0])
-			for _, id := range scratchIDs {
-				result.Add(id | shardOffset)
-			}
-			// Return shard bitmap to pool
-			imetadata.PutPooledBitmap(shardBitmap)
-		}
-	}
-	return result, nil
-}
-
-// EvaluateFilterResult returns filter results using the zero-alloc FilterResult type.
-// This is the optimized path that avoids roaring bitmaps for low cardinality.
-// Uses QueryScratch for scratch space (zero allocations in steady state).
-func (m *MemTable) EvaluateFilterResult(ctx context.Context, filter *metadata.FilterSet, qs *imetadata.QueryScratch) (imetadata.FilterResult, error) {
-	if filter == nil || len(filter.Filters) == 0 {
-		return imetadata.AllResult(), nil // No filter = match all
-	}
-
-	// For memtable with shards, we cannot use qs.TmpRowIDs directly because
-	// each shard call would overwrite the previous shard's results.
-	// Use TmpRowIDs2 as the accumulator (zero-alloc after warmup).
-	accumulated := qs.TmpRowIDs2[:0]
-
-	for i, s := range m.shards {
-		// Each shard writes to qs.TmpRowIDs, so we accumulate to TmpRowIDs2
-		shardResult, err := s.EvaluateFilterResult(ctx, filter, qs)
-		if err != nil {
-			return imetadata.EmptyResult(), err
-		}
-
-		// Handle FilterAll (shouldn't happen since we checked filter above, but be defensive)
-		if shardResult.IsAll() {
-			// AllResult from shard = match all in that shard
-			// We need to fallback to HNSW for this segment
-			return imetadata.AllResult(), nil
-		}
-
-		if !shardResult.IsEmpty() {
-			// Shard-local offsets need to be shifted to global offsets
-			shardOffset := uint32(i) << 28
-
-			// Copy rows with offset applied
-			shardRows := shardResult.Rows()
-			for _, id := range shardRows {
-				accumulated = append(accumulated, id|shardOffset)
-			}
-		}
-	}
-
-	if len(accumulated) == 0 {
-		return imetadata.EmptyResult(), nil
-	}
-
-	// Store back to TmpRowIDs2 for capacity growth tracking
-	qs.TmpRowIDs2 = accumulated
-
-	// Copy to TmpRowIDs for the caller (this is the contract)
-	qs.TmpRowIDs = append(qs.TmpRowIDs[:0], accumulated...)
-	return imetadata.RowsResult(qs.TmpRowIDs), nil
-}
-
-// FilterCursor returns a push-based cursor for streaming filtered search.
-// This is the zero-allocation hot path that eliminates roaring bitmap overhead.
-// The cursor evaluates filters lazily during iteration - no materialization.
-//
-// Usage:
-//
-//	cursor := m.FilterCursor(filter)
-//	cursor.ForEach(func(rowID uint32) bool {
-//	    // rowID is global (includes shard prefix)
-//	    score := computeDistance(query, vectors[rowID])
-//	    heap.Push(rowID, score)
-//	    return true // continue
-//	})
-func (m *MemTable) FilterCursor(filter *metadata.FilterSet) imetadata.FilterCursor {
-	if filter == nil || len(filter.Filters) == 0 {
-		// No filter = all rows match, return multi-shard all cursor
-		return &multiShardAllCursor{shards: m.shards}
-	}
-
-	return &multiShardFilterCursor{
-		shards: m.shards,
-		filter: filter,
-	}
-}
-
-// multiShardAllCursor iterates all rows across all shards.
-type multiShardAllCursor struct {
-	shards []*shard
-}
-
-func (c *multiShardAllCursor) ForEach(fn func(rowID uint32) bool) {
-	for sIdx, s := range c.shards {
-		shardOffset := uint32(sIdx) << 28
-		s.mu.RLock()
-		count := uint32(s.ids.Count())
-		s.mu.RUnlock()
-
-		for id := uint32(0); id < count; id++ {
-			if !fn(id | shardOffset) {
-				return
-			}
-		}
-	}
-}
-
-func (c *multiShardAllCursor) EstimateCardinality() int {
-	total := 0
-	for _, s := range c.shards {
-		s.mu.RLock()
-		total += int(s.ids.Count())
-		s.mu.RUnlock()
-	}
-	return total
-}
-
-func (c *multiShardAllCursor) IsEmpty() bool {
-	for _, s := range c.shards {
-		s.mu.RLock()
-		count := s.ids.Count()
-		s.mu.RUnlock()
-		if count > 0 {
-			return false
-		}
-	}
-	return true
-}
-
-func (c *multiShardAllCursor) IsAll() bool { return true }
-
-// multiShardFilterCursor iterates filtered rows across all shards.
-type multiShardFilterCursor struct {
-	shards []*shard
-	filter *metadata.FilterSet
-}
-
-func (c *multiShardFilterCursor) ForEach(fn func(rowID uint32) bool) {
-	for sIdx, s := range c.shards {
-		shardOffset := uint32(sIdx) << 28
-
-		s.mu.RLock()
-		count := int(s.ids.Count())
-		columns := s.columns
-		filters := c.filter.Filters
-
-		// Check if all filter columns exist in this shard
-		allColumnsExist := true
-		for _, f := range filters {
-			if _, ok := columns[f.Key]; !ok {
-				allColumnsExist = false
-				break
-			}
-		}
-
-		if !allColumnsExist {
-			s.mu.RUnlock()
-			continue // No matches in this shard
-		}
-
-	rowLoop:
-		for id := 0; id < count; id++ {
-			// Check all filters (AND logic) with short-circuit
-			for _, f := range filters {
-				col := columns[f.Key]
-				if !col.Matches(id, f.Value, f.Operator) {
-					continue rowLoop
-				}
-			}
-			// Passed all filters
-			globalID := uint32(id) | shardOffset
-			if !fn(globalID) {
-				s.mu.RUnlock()
-				return
-			}
-		}
-		s.mu.RUnlock()
-	}
-}
-
-func (c *multiShardFilterCursor) EstimateCardinality() int {
-	total := 0
-	for _, s := range c.shards {
-		s.mu.RLock()
-		count := int(s.ids.Count())
-		s.mu.RUnlock()
-		// Rough heuristic: 10% selectivity per filter
-		estimate := count
-		for range c.filter.Filters {
-			estimate = estimate * 10 / 100
-			if estimate < 1 {
-				estimate = 1
-			}
-		}
-		total += estimate
-	}
-	return total
-}
-
-func (c *multiShardFilterCursor) IsEmpty() bool {
-	for _, s := range c.shards {
-		s.mu.RLock()
-		count := s.ids.Count()
-		s.mu.RUnlock()
-		if count > 0 {
-			return false
-		}
-	}
-	return true
-}
-
-func (c *multiShardFilterCursor) IsAll() bool { return false }
 
 func (m *MemTable) Iterate(ctx context.Context, fn func(rowID uint32, id model.ID, vec []float32, md metadata.Document, payload []byte) error) error {
 	// Iterate all shards

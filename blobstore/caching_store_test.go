@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"math"
+	"os"
 	"testing"
 
 	"github.com/hupe1980/vecgo/internal/cache"
@@ -131,32 +133,40 @@ func TestCachingStore_SmallFile(t *testing.T) {
 	require.NoError(t, err)
 
 	buf := make([]byte, 10)
-	n, _ := blob.ReadAt(ctx, buf, 0)
-	// Expect partial read? Or just data length
+	n, err := blob.ReadAt(ctx, buf, 0)
+	require.ErrorIs(t, err, io.EOF)
 	assert.Equal(t, 5, n)
-	// io.ReaderAt allows returning EOF or nil if n < len(p)?
-	// "If the data available is less than len(p), ReadAt returns the number of bytes available and an error explaining why."
-	// Usually io.EOF.
-	// Check mock implementation behavior:
-	// It returns EOF if n < len(p)
-	// Our CachingBlob should propagate EOF if appropriate?
-	// But CachingBlob.ReadAt constructs the result from blocks.
-	// If the file ends, the last block will be short.
+	r, err := blob.ReadRange(ctx, 1, 100)
+	require.NoError(t, err)
+	defer r.Close()
+	got, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Equal(t, data[1:], got)
+	_, err = blob.ReadAt(ctx, buf, -1)
+	require.ErrorIs(t, err, os.ErrInvalid)
 	assert.Equal(t, data, buf[:n])
 }
 
 func TestCachingStore_Create(t *testing.T) {
-	inner := &mockStore{blobs: make(map[string]*mockBlob)}
-	c := cache.NewLRUBlockCache(1024, nil)
-	store := NewCachingStore(inner, c, 256)
-
-	ctx := context.Background()
-
-	// Create delegates to inner store
-	wb, err := store.Create(ctx, "newfile")
-	assert.NoError(t, err)
-	// mockStore.Create returns nil, nil
-	assert.Nil(t, wb)
+	store := NewCachingStore(NewLocalStore(t.TempDir()), cache.NewLRUBlockCache(1024, nil), 256)
+	ctx := t.Context()
+	require.NoError(t, store.Put(ctx, "file", []byte("old")))
+	for _, want := range []string{"old", "new"} {
+		if want == "new" {
+			w, err := store.Create(ctx, "file")
+			require.NoError(t, err)
+			_, err = w.Write([]byte(want))
+			require.NoError(t, err)
+			require.NoError(t, w.Close())
+		}
+		blob, err := store.Open(ctx, "file")
+		require.NoError(t, err)
+		buf := make([]byte, 3)
+		_, err = blob.ReadAt(ctx, buf, 0)
+		require.NoError(t, err)
+		require.Equal(t, want, string(buf))
+		require.NoError(t, blob.Close())
+	}
 }
 
 func TestCachingStore_Put(t *testing.T) {
@@ -318,4 +328,46 @@ func TestCachingStore_CacheInvalidationOnPut(t *testing.T) {
 	n2, _ := blob2.ReadAt(ctx, buf2, 0)
 	assert.Equal(t, len(newData), n2)
 	assert.Equal(t, newData, buf2[:n2])
+}
+
+func TestBlobReadBounds(t *testing.T) {
+	for name, store := range map[string]BlobStore{
+		"memory": NewMemoryStore(),
+		"local":  NewLocalStore(t.TempDir()),
+		"cache":  NewCachingStore(NewMemoryStore(), cache.NewLRUBlockCache(1024, nil), 2),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			require.NoError(t, store.Put(ctx, "data", []byte("abc")))
+			blob, err := store.Open(ctx, "data")
+			require.NoError(t, err)
+			defer blob.Close()
+			for _, test := range []struct {
+				off, length int64
+				want        string
+				err         error
+			}{
+				{-1, 1, "", os.ErrInvalid}, {0, -1, "", os.ErrInvalid}, {3, 0, "", nil},
+				{math.MaxInt64, 0, "", nil}, {math.MaxInt64, 1, "", io.EOF}, {1, math.MaxInt64, "bc", nil},
+			} {
+				r, err := blob.ReadRange(ctx, test.off, test.length)
+				require.ErrorIs(t, err, test.err)
+				if err != nil {
+					continue
+				}
+				got, err := io.ReadAll(r)
+				require.NoError(t, r.Close())
+				require.NoError(t, err)
+				require.Equal(t, test.want, string(got))
+			}
+			_, err = blob.ReadAt(ctx, make([]byte, 1), -1)
+			require.ErrorIs(t, err, os.ErrInvalid)
+			cancelled, cancel := context.WithCancel(ctx)
+			cancel()
+			_, err = blob.ReadRange(cancelled, 0, 1)
+			require.ErrorIs(t, err, context.Canceled)
+			_, err = blob.ReadAt(cancelled, make([]byte, 1), 0)
+			require.ErrorIs(t, err, context.Canceled)
+		})
+	}
 }

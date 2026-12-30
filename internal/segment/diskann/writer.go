@@ -9,11 +9,10 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"math/rand"
+	"math/rand/v2"
 
 	"github.com/hupe1980/vecgo/distance"
 	"github.com/hupe1980/vecgo/internal/hash"
-	imetadata "github.com/hupe1980/vecgo/internal/metadata"
 	"github.com/hupe1980/vecgo/internal/quantization"
 	"github.com/hupe1980/vecgo/internal/resource"
 	"github.com/hupe1980/vecgo/metadata"
@@ -22,6 +21,7 @@ import (
 
 // Writer builds a DiskANN segment.
 type Writer struct {
+	reserved  int64
 	w         io.Writer
 	payloadW  io.Writer
 	segmentID uint64
@@ -56,7 +56,6 @@ type Writer struct {
 	compressedVectors  [][]byte // Stores PQ codes or RaBitQ codes or INT4
 	bqCodes            [][]uint64
 	distFunc           distance.Func
-	index              *imetadata.UnifiedIndex
 
 	// Scratch buffers to reduce allocations in hot paths
 	scratchVisited  map[uint32]bool // Reused in greedySearch
@@ -125,7 +124,6 @@ func NewWriter(w io.Writer, payloadW io.Writer, segID uint64, dim int, metric di
 		compressionType:  opts.CompressionType,
 		vectors:          make([][]float32, 0),
 		ids:              make([]model.ID, 0),
-		index:            imetadata.NewUnifiedIndex(),
 		// Pre-allocate scratch buffers for graph building
 		scratchVisited:  make(map[uint32]bool, opts.L*2),
 		scratchExpanded: make(map[uint32]bool, opts.L),
@@ -177,7 +175,6 @@ func (w *Writer) Add(id model.ID, vec []float32, md metadata.Document, payload [
 			return err
 		}
 		w.metadata = append(w.metadata, b)
-		w.index.AddInvertedIndex(model.RowID(len(w.vectors)-1), md)
 	} else {
 		w.metadata = append(w.metadata, nil)
 	}
@@ -224,6 +221,7 @@ func (w *Writer) Write(ctx context.Context) error {
 			return err
 		}
 		defer w.rc.ReleaseBackground()
+		defer func() { w.rc.ReleaseMemory(w.reserved); w.reserved = 0 }()
 	}
 
 	// 1. Train Quantizer
@@ -247,28 +245,19 @@ func (w *Writer) Write(ctx context.Context) error {
 	}
 
 	// 2.5. Optimize Graph Layout (BFS Reordering)
-	// This improves search locality by 20-40%.
 	if err := w.reorderBFS(ctx); err != nil {
 		return fmt.Errorf("reorder graph: %w", err)
 	}
 
-	// 3. Write to disk
-	err := w.Flush()
+	return w.Flush()
+}
 
-	// Release memory if controller is present
-	if w.rc != nil {
-		// Release graph memory
-		graphSize := int64(len(w.vectors) * w.r * 4)
-		w.rc.ReleaseMemory(graphSize)
-
-		// Release Quantization memory
-		if len(w.compressedVectors) > 0 {
-			quantSize := int64(len(w.vectors) * len(w.compressedVectors[0]))
-			w.rc.ReleaseMemory(quantSize)
-		}
+func (w *Writer) reserve(size int64) error {
+	if err := w.rc.AcquireMemory(size); err != nil {
+		return err
 	}
-
-	return err
+	w.reserved += size
+	return nil
 }
 
 func (w *Writer) trainPQ(ctx context.Context) error {
@@ -294,7 +283,7 @@ func (w *Writer) trainPQ(ctx context.Context) error {
 
 	if w.rc != nil {
 		size := int64(len(w.vectors) * w.pqSubvectors)
-		if err := w.rc.AcquireMemory(size); err != nil {
+		if err := w.reserve(size); err != nil {
 			return err
 		}
 	}
@@ -316,7 +305,7 @@ func (w *Writer) trainRaBitQ(ctx context.Context) error {
 	bytesPerVec := ((w.dim+63)/64)*8 + 4
 	if w.rc != nil {
 		size := int64(len(w.vectors) * bytesPerVec)
-		if err := w.rc.AcquireMemory(size); err != nil {
+		if err := w.reserve(size); err != nil {
 			return err
 		}
 	}
@@ -343,7 +332,7 @@ func (w *Writer) trainInt4(ctx context.Context) error {
 	bytesPerVec := (w.dim + 1) / 2
 	if w.rc != nil {
 		size := int64(len(w.vectors) * bytesPerVec)
-		if err := w.rc.AcquireMemory(size); err != nil {
+		if err := w.reserve(size); err != nil {
 			return err
 		}
 	}
@@ -370,8 +359,8 @@ func (w *Writer) buildGraph(ctx context.Context) error {
 
 	if w.rc != nil {
 		// Estimate memory: n * r * 4 bytes
-		estimatedBytes := int64(n * w.r * 4)
-		if err := w.rc.AcquireMemory(estimatedBytes); err != nil {
+		estimatedBytes := int64(n) * int64(w.r+1) * 4
+		if err := w.reserve(estimatedBytes); err != nil {
 			return err
 		}
 	}
@@ -404,27 +393,25 @@ func (w *Writer) buildGraph(ctx context.Context) error {
 		}
 	}
 
-	// Vamana construction
-	// Pass 1: Random initialization (implicit in empty graph? No, usually random edges)
-	// Actually, Vamana starts with random graph or empty.
-	// Standard Vamana:
-	// 1. Initialize random graph (R edges per node)
-	// 2. For each node, search for closest candidates starting from entry point
-	// 3. Prune edges
-
-	// Initialize with random neighbors
-	for i := 0; i < n; i++ {
-		perm := rand.Perm(n)
-		count := 0
-		for _, idx := range perm {
-			if uint32(idx) == uint32(i) {
-				continue
+	// A partial Fisher-Yates shuffle samples distinct non-self neighbors.
+	// Reuse the permutation for every node, bounding initialization at O(n*R).
+	rng := rand.New(rand.NewPCG(w.segmentID, uint64(n))) // #nosec G404 -- deterministic graph construction
+	perm := make([]uint32, n-1)
+	for i := range perm {
+		perm[i] = uint32(i)
+	}
+	for i := range n {
+		if i&255 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		for j := range min(w.r, len(perm)) {
+			pos := j + rng.IntN(len(perm)-j)
+			perm[j], perm[pos] = perm[pos], perm[j]
+			neighbor := perm[j]
+			if neighbor >= uint32(i) {
+				neighbor++
 			}
-			w.graph[i] = append(w.graph[i], uint32(idx))
-			count++
-			if count >= w.r {
-				break
-			}
+			w.graph[i] = append(w.graph[i], neighbor)
 		}
 	}
 
@@ -810,7 +797,6 @@ func (w *Writer) Flush() error {
 	if err := binary.Write(mw, binary.LittleEndian, mdOffsets); err != nil {
 		return err
 	}
-	bytesWritten += uint64(len(mdOffsets) * 8)
 
 	// 3. Write Data
 	for _, md := range w.metadata {
@@ -820,18 +806,6 @@ func (w *Writer) Flush() error {
 			}
 		}
 	}
-	bytesWritten += currentOffset
-
-	// Write Metadata Index
-	h.MetadataIndexOffset = bytesWritten
-	// Seal numeric index before writing so that sorted arrays are serialized
-	w.index.SealNumericIndex()
-	cw := &countingWriter{w: mw}
-	if err := w.index.WriteInvertedIndex(cw); err != nil {
-		return err
-	}
-	_ = bytesWritten + cw.n // bytesWritten tracked for debugging but not used after this
-
 	// Flush
 	if err := bw.Flush(); err != nil {
 		return err
@@ -884,15 +858,4 @@ func (w *Writer) Flush() error {
 	}
 
 	return nil
-}
-
-type countingWriter struct {
-	w io.Writer
-	n uint64
-}
-
-func (c *countingWriter) Write(p []byte) (int, error) {
-	n, err := c.w.Write(p)
-	c.n += uint64(n)
-	return n, err
 }

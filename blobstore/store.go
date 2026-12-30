@@ -1,6 +1,7 @@
 package blobstore
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"os"
@@ -51,8 +52,9 @@ type Blob interface {
 	io.Closer
 	// Size returns the size of the blob in bytes.
 	Size() int64
-	// ReadRange reads a range of bytes from the blob.
-	// This makes it easier to optimize for range requests (e.g. S3 Range header).
+	// ReadRange returns up to length bytes starting at off. Negative arguments
+	// are invalid. An empty range succeeds. A nonempty range starting at or
+	// past the end returns io.EOF. The caller must close the returned reader.
 	ReadRange(ctx context.Context, off, length int64) (io.ReadCloser, error)
 }
 
@@ -77,4 +79,44 @@ type blobReaderAt struct {
 
 func (r *blobReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	return r.blob.ReadAt(context.Background(), p, off)
+}
+
+// Clamp before adding off and length so even a MaxInt64 request is safe.
+func rangeLength(ctx context.Context, size, off, length int64) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if off < 0 || length < 0 {
+		return 0, os.ErrInvalid
+	}
+	if length == 0 {
+		return 0, nil
+	}
+	if off >= size {
+		return 0, io.EOF
+	}
+	return min(length, size-off), nil
+}
+
+func readBytesAt(ctx context.Context, data, p []byte, off int64) (int, error) {
+	size, err := rangeLength(ctx, int64(len(data)), off, int64(len(p)))
+	if err != nil || size == 0 {
+		return 0, err
+	}
+	n := copy(p, data[off:])
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func readBytesRange(ctx context.Context, data []byte, off, length int64) (io.ReadCloser, error) {
+	n, err := rangeLength(ctx, int64(len(data)), off, length)
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	return io.NopCloser(bytes.NewReader(data[off : off+n])), nil
 }

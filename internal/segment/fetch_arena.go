@@ -97,6 +97,10 @@ func (a *FetchArena) Reset(batchSize int) {
 	a.batchSize = batchSize
 
 	// Reset slice lengths (preserve capacity)
+	// Absent columns must never inherit values from the previous request.
+	clear(a.Metadatas)
+	clear(a.Payloads)
+	clear(a.Vectors)
 	a.IDs = a.IDs[:0]
 	a.Vectors = a.Vectors[:0]
 	a.Metadatas = a.Metadatas[:0]

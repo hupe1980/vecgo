@@ -15,39 +15,11 @@ import (
 // binaryMagic identifies vecgo manifest files.
 const binaryMagic = 0x56454347 // "VECG"
 
-// binaryVersion is the current manifest format version.
-// Version 3: Added Bloom filters for categorical fields.
-// Version 2: Enhanced SegmentStats with row counts, entropy, shape, and richer vector stats.
-const binaryVersion = 3
+// Each manifest is self-contained, including deletions and the ID high-water mark.
+const binaryVersion = CurrentVersion
+const maxPayloadSize = 256 << 20
 
-// WriteBinary writes the manifest in binary format (version 1).
-// Format:
-// Header (16 bytes):
-//
-//	Magic (4 bytes) - 0x56454347 "VECG"
-//	Version (4 bytes) - currently 1
-//	Checksum (4 bytes) - CRC32 of payload
-//	PayloadLength (4 bytes)
-//
-// Payload:
-//
-//	ID (8 bytes)
-//	CreatedAt (8 bytes) - UnixNano
-//	Dim (8 bytes)
-//	Metric (string)
-//	NextSegmentID (8 bytes)
-//	MaxLSN (8 bytes)
-//	NumSegments (4 bytes)
-//	Segments...
-//	  ID (8 bytes)
-//	  Level (4 bytes)
-//	  RowCount (4 bytes)
-//	  Size (8 bytes)
-//	  MinID (8 bytes)
-//	  MaxID (8 bytes)
-//	  PathLen (2 bytes)
-//	  Path (bytes)
-//	PKIndex.Path (string)
+// WriteBinary writes a length-delimited payload with a CRC32C checksum.
 func (m *Manifest) WriteBinary(w io.Writer) error {
 	// Buffer for payload
 	// Estimate size: 8*5 + 4 + N*(8+4+4+8+8+8+2+64) + 2+64 ~ 50 + N*102 + 66
@@ -61,6 +33,7 @@ func (m *Manifest) WriteBinary(w io.Writer) error {
 	pb.writeString(m.Metric)
 	pb.writeUint64(uint64(m.NextSegmentID))
 	pb.writeUint64(m.MaxLSN)
+	pb.writeUint64(m.MaxID)
 	pb.writeUint32(uint32(len(m.Segments)))
 
 	for _, s := range m.Segments {
@@ -71,10 +44,17 @@ func (m *Manifest) WriteBinary(w io.Writer) error {
 		pb.writeUint64(uint64(s.MinID))
 		pb.writeUint64(uint64(s.MaxID))
 		pb.writeString(s.Path)
+		pb.writeBool(s.HasPayload)
+		pb.writeUint32(uint32(len(s.Deleted)))
+		for _, row := range s.Deleted {
+			pb.writeUint32(row)
+		}
 		pb.writeSegmentStats(s.Stats) // Stats for segment pruning
 	}
 
-	pb.writeString(m.PKIndex.Path)
+	if len(pb.buf) > maxPayloadSize {
+		return fmt.Errorf("manifest exceeds %d bytes", maxPayloadSize)
+	}
 
 	// Check for any errors during payload construction (e.g., string too long)
 	if pb.err != nil {
@@ -101,7 +81,6 @@ func (m *Manifest) WriteBinary(w io.Writer) error {
 }
 
 // ReadBinary reads the manifest from binary format.
-// Supports reading both v1 (legacy) and v2 (enhanced stats) formats.
 func ReadBinary(r io.Reader) (*Manifest, error) {
 	header := make([]byte, 16)
 	if _, err := io.ReadFull(r, header); err != nil {
@@ -110,22 +89,25 @@ func ReadBinary(r io.Reader) (*Manifest, error) {
 
 	magic := binary.LittleEndian.Uint32(header[0:4])
 	if magic != binaryMagic {
-		return nil, fmt.Errorf("invalid magic: %x", magic)
+		return nil, fmt.Errorf("%w: invalid magic: %x", ErrInvalidManifest, magic)
 	}
 	version := binary.LittleEndian.Uint32(header[4:8])
-	if version != 1 && version != binaryVersion {
-		return nil, fmt.Errorf("unsupported version: %d (expected 1 or %d)", version, binaryVersion)
+	if version != binaryVersion {
+		return nil, fmt.Errorf("%w: unsupported version: %d (expected %d)", ErrIncompatibleFormat, version, binaryVersion)
 	}
 	checksum := binary.LittleEndian.Uint32(header[8:12])
 	length := binary.LittleEndian.Uint32(header[12:16])
 
+	if length > maxPayloadSize {
+		return nil, ErrInvalidManifest
+	}
 	payload := make([]byte, length)
 	if _, err := io.ReadFull(r, payload); err != nil {
 		return nil, err
 	}
 
 	if hash.CRC32C(payload) != checksum {
-		return nil, fmt.Errorf("checksum mismatch")
+		return nil, fmt.Errorf("%w: checksum mismatch", ErrInvalidManifest)
 	}
 
 	pb := newPayloadBuffer(payload)
@@ -138,8 +120,12 @@ func ReadBinary(r io.Reader) (*Manifest, error) {
 	m.Metric = pb.readString()
 	m.NextSegmentID = model.SegmentID(pb.readUint64())
 	m.MaxLSN = pb.readUint64()
+	m.MaxID = pb.readUint64()
 
 	numSegments := pb.readUint32()
+	if uint64(numSegments)*40 > uint64(len(payload)) {
+		return nil, ErrInvalidManifest
+	}
 	m.Segments = make([]SegmentInfo, numSegments)
 	for i := 0; i < int(numSegments); i++ {
 		m.Segments[i].ID = model.SegmentID(pb.readUint64())
@@ -149,18 +135,30 @@ func ReadBinary(r io.Reader) (*Manifest, error) {
 		m.Segments[i].MinID = model.ID(pb.readUint64())
 		m.Segments[i].MaxID = model.ID(pb.readUint64())
 		m.Segments[i].Path = pb.readString()
-		switch version {
-		case 1:
-			m.Segments[i].Stats = pb.readSegmentStatsV1()
-		case 2:
-			m.Segments[i].Stats = pb.readSegmentStatsV2()
-		default:
-			m.Segments[i].Stats = pb.readSegmentStats()
+		seg := &m.Segments[i]
+		seg.HasPayload = pb.readBool()
+		n := pb.readUint32()
+		if n > seg.RowCount || uint64(n)*4 > uint64(len(payload)-pb.pos) {
+			return nil, ErrInvalidManifest
+		}
+		if n > 0 {
+			seg.Deleted = make([]uint32, n)
+		}
+		for j := range seg.Deleted {
+			row := pb.readUint32()
+			if row >= seg.RowCount || (j > 0 && row <= seg.Deleted[j-1]) {
+				return nil, ErrInvalidManifest
+			}
+			seg.Deleted[j] = row
+		}
+		seg.Stats = pb.readSegmentStats()
+		if pb.err != nil {
+			return nil, pb.err
 		}
 	}
-
-	m.PKIndex.Path = pb.readString()
-
+	if pb.pos != len(payload) {
+		return nil, ErrInvalidManifest
+	}
 	if pb.err != nil {
 		return nil, pb.err
 	}
@@ -639,203 +637,15 @@ func (p *payloadBuffer) readSegmentStats() *SegmentStats {
 	return stats
 }
 
-// readSegmentStatsV1 reads legacy v1 format stats.
-func (p *payloadBuffer) readSegmentStatsV1() *SegmentStats {
-	if p.err != nil {
+// Clone copies persisted statistics without sharing maps or backing slices.
+func (s *SegmentStats) Clone() *SegmentStats {
+	if s == nil {
 		return nil
 	}
-	if !p.readBool() {
+	b := newPayloadBuffer(nil)
+	b.writeSegmentStats(s)
+	if b.err != nil {
 		return nil
 	}
-
-	stats := &SegmentStats{}
-
-	// Numeric stats (v1: no enhanced histogram fields)
-	numNumeric := p.readUint16()
-	if numNumeric > 0 {
-		stats.Numeric = make(map[string]NumericFieldStats, numNumeric)
-		for i := 0; i < int(numNumeric); i++ {
-			k := p.readString()
-			v := NumericFieldStats{
-				Min:    p.readFloat64(),
-				Max:    p.readFloat64(),
-				HasNaN: p.readBool(),
-			}
-			// Read histogram (16 bins)
-			for j := 0; j < HistogramBins; j++ {
-				v.Histogram[j] = p.readUint32()
-			}
-			// v1 doesn't have HistogramMin/Max, Sum, SumSq, Count
-			stats.Numeric[k] = v
-		}
-	}
-
-	// Categorical stats (v1: no entropy)
-	numCategorical := p.readUint16()
-	if numCategorical > 0 {
-		stats.Categorical = make(map[string]CategoricalStats, numCategorical)
-		for i := 0; i < int(numCategorical); i++ {
-			k := p.readString()
-			cs := CategoricalStats{
-				DistinctCount: p.readUint32(),
-				DominantValue: p.readString(),
-				DominantRatio: p.readFloat32(),
-				// v1 doesn't have Entropy
-			}
-			numTopK := p.readUint16()
-			if numTopK > 0 {
-				cs.TopK = make([]ValueFreq, numTopK)
-				for j := 0; j < int(numTopK); j++ {
-					cs.TopK[j].Value = p.readString()
-					cs.TopK[j].Count = p.readUint32()
-				}
-			}
-			stats.Categorical[k] = cs
-		}
-	}
-
-	// HasFields
-	numHasFields := p.readUint16()
-	if numHasFields > 0 {
-		stats.HasFields = make(map[string]bool, numHasFields)
-		for i := 0; i < int(numHasFields); i++ {
-			k := p.readString()
-			stats.HasFields[k] = true
-		}
-	}
-
-	// Vector stats (v1: basic only)
-	if p.readBool() {
-		stats.Vector = &VectorStats{
-			MinNorm:  p.readFloat32(),
-			MaxNorm:  p.readFloat32(),
-			MeanNorm: p.readFloat32(),
-			// v1 doesn't have AvgDistanceToCentroid, Radius95, RadiusMax
-		}
-		centroidBytes := p.readBytes()
-		if len(centroidBytes) > 0 {
-			stats.Vector.Centroid = make([]int8, len(centroidBytes))
-			for i, b := range centroidBytes {
-				stats.Vector.Centroid[i] = int8(b)
-			}
-		}
-	}
-
-	// v1 doesn't have Shape stats, TotalRows, LiveRows, DeletedRatio, FilterEntropy
-
-	return stats
-}
-
-// readSegmentStatsV2 reads v2 format stats (no Bloom filters).
-func (p *payloadBuffer) readSegmentStatsV2() *SegmentStats {
-	if p.err != nil {
-		return nil
-	}
-	if !p.readBool() {
-		return nil
-	}
-
-	stats := &SegmentStats{
-		TotalRows:     p.readUint32(),
-		LiveRows:      p.readUint32(),
-		DeletedRatio:  p.readFloat32(),
-		FilterEntropy: p.readFloat32(),
-	}
-
-	// Numeric stats
-	numNumeric := p.readUint16()
-	if numNumeric > 0 {
-		stats.Numeric = make(map[string]NumericFieldStats, numNumeric)
-		for i := 0; i < int(numNumeric); i++ {
-			k := p.readString()
-			v := NumericFieldStats{
-				Min:    p.readFloat64(),
-				Max:    p.readFloat64(),
-				HasNaN: p.readBool(),
-			}
-			// Read histogram (16 bins)
-			for j := 0; j < HistogramBins; j++ {
-				v.Histogram[j] = p.readUint32()
-			}
-			// Read per-bin min/max
-			for j := 0; j < HistogramBins; j++ {
-				v.HistogramMin[j] = p.readFloat64()
-			}
-			for j := 0; j < HistogramBins; j++ {
-				v.HistogramMax[j] = p.readFloat64()
-			}
-			// Read variance tracking
-			v.Sum = p.readFloat64()
-			v.SumSq = p.readFloat64()
-			v.Count = p.readUint32()
-			stats.Numeric[k] = v
-		}
-	}
-
-	// Categorical stats (v2: with entropy, no Bloom)
-	numCategorical := p.readUint16()
-	if numCategorical > 0 {
-		stats.Categorical = make(map[string]CategoricalStats, numCategorical)
-		for i := 0; i < int(numCategorical); i++ {
-			k := p.readString()
-			cs := CategoricalStats{
-				DistinctCount: p.readUint32(),
-				DominantValue: p.readString(),
-				DominantRatio: p.readFloat32(),
-				Entropy:       p.readFloat32(),
-			}
-			numTopK := p.readUint16()
-			if numTopK > 0 {
-				cs.TopK = make([]ValueFreq, numTopK)
-				for j := 0; j < int(numTopK); j++ {
-					cs.TopK[j].Value = p.readString()
-					cs.TopK[j].Count = p.readUint32()
-				}
-			}
-			// v2 doesn't have Bloom filter
-			stats.Categorical[k] = cs
-		}
-	}
-
-	// HasFields
-	numHasFields := p.readUint16()
-	if numHasFields > 0 {
-		stats.HasFields = make(map[string]bool, numHasFields)
-		for i := 0; i < int(numHasFields); i++ {
-			k := p.readString()
-			stats.HasFields[k] = true
-		}
-	}
-
-	// Vector stats (enhanced)
-	if p.readBool() {
-		stats.Vector = &VectorStats{
-			MinNorm:               p.readFloat32(),
-			MaxNorm:               p.readFloat32(),
-			MeanNorm:              p.readFloat32(),
-			AvgDistanceToCentroid: p.readFloat32(),
-			Radius95:              p.readFloat32(),
-			RadiusMax:             p.readFloat32(),
-		}
-		centroidBytes := p.readBytes()
-		if len(centroidBytes) > 0 {
-			stats.Vector.Centroid = make([]int8, len(centroidBytes))
-			for i, b := range centroidBytes {
-				stats.Vector.Centroid[i] = int8(b)
-			}
-		}
-	}
-
-	// Shape stats
-	if p.readBool() {
-		stats.Shape = &ShapeStats{
-			IsSortedByTimestamp: p.readBool(),
-			TimestampField:      p.readString(),
-			IsAppendOnly:        p.readBool(),
-			IsClustered:         p.readBool(),
-			ClusterTightness:    p.readFloat32(),
-		}
-	}
-
-	return stats
+	return newPayloadBuffer(b.buf).readSegmentStats()
 }

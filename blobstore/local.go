@@ -1,12 +1,12 @@
 package blobstore
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/hupe1980/vecgo/internal/mmap"
@@ -24,6 +24,12 @@ func NewLocalStore(root string) *LocalStore {
 
 // Open opens a blob for reading.
 func (s *LocalStore) Open(ctx context.Context, name string) (Blob, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !filepath.IsLocal(name) || filepath.Clean(name) == "." {
+		return nil, os.ErrInvalid
+	}
 	path := filepath.Join(s.root, name)
 	// We use mmap by default for local files as it's the most efficient
 	// for random access patterns in vector search.
@@ -53,6 +59,12 @@ func (s *LocalStore) Put(ctx context.Context, name string, data []byte) error {
 // Create creates a new blob for writing.
 // It ensures atomicity by writing to a temporary file and renaming on Close.
 func (s *LocalStore) Create(ctx context.Context, name string) (WritableBlob, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !filepath.IsLocal(name) || filepath.Clean(name) == "." {
+		return nil, os.ErrInvalid
+	}
 	path := filepath.Join(s.root, name)
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
@@ -75,14 +87,23 @@ type atomicFileWriter struct {
 	f    *os.File
 	path string
 	done bool
+	err  error
 }
 
 func (w *atomicFileWriter) Write(p []byte) (int, error) {
-	return w.f.Write(p)
+	if w.err != nil {
+		return 0, w.err
+	}
+	n, err := w.f.Write(p)
+	w.err = err
+	return n, err
 }
 
 func (w *atomicFileWriter) Sync() error {
-	return w.f.Sync()
+	if w.err == nil {
+		w.err = w.f.Sync()
+	}
+	return w.err
 }
 
 func (w *atomicFileWriter) Close() error {
@@ -92,7 +113,7 @@ func (w *atomicFileWriter) Close() error {
 	w.done = true
 
 	// Sync to ensure data is on disk before rename
-	if err := w.f.Sync(); err != nil {
+	if err := w.Sync(); err != nil {
 		_ = w.f.Close()           // Intentionally ignore: cleanup path
 		_ = os.Remove(w.f.Name()) // Intentionally ignore: best-effort cleanup
 		return err
@@ -104,11 +125,29 @@ func (w *atomicFileWriter) Close() error {
 	}
 
 	// Atomic rename
-	return os.Rename(w.f.Name(), w.path)
+	if err := os.Rename(w.f.Name(), w.path); err != nil {
+		_ = os.Remove(w.f.Name())
+		return err
+	}
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	dir, err := os.Open(filepath.Dir(w.path))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
 
 // Delete deletes a blob.
 func (s *LocalStore) Delete(ctx context.Context, name string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !filepath.IsLocal(name) || filepath.Clean(name) == "." {
+		return os.ErrInvalid
+	}
 	path := filepath.Join(s.root, name)
 	return os.Remove(path)
 }
@@ -132,36 +171,12 @@ type localBlob struct {
 	m *mmap.Mapping
 }
 
-func (b *localBlob) ReadAt(ctx context.Context, p []byte, off int64) (n int, err error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	data := b.m.Bytes()
-	if off < 0 || off >= int64(len(data)) {
-		return 0, io.EOF
-	}
-	n = copy(p, data[off:])
-	if n < len(p) {
-		return n, io.EOF
-	}
-	return n, nil
+func (b *localBlob) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
+	return readBytesAt(ctx, b.m.Bytes(), p, off)
 }
 
 func (b *localBlob) ReadRange(ctx context.Context, off, length int64) (io.ReadCloser, error) {
-	data := b.m.Bytes()
-	if off < 0 || off >= int64(cap(data)) {
-		return io.NopCloser(bytes.NewReader(nil)), io.EOF
-	}
-	end := off + length
-	if end > int64(cap(data)) {
-		end = int64(cap(data))
-	}
-	if end < off {
-		return io.NopCloser(bytes.NewReader(nil)), nil
-	}
-
-	// Create a reader from the slice
-	return io.NopCloser(bytes.NewReader(data[off:end])), nil
+	return readBytesRange(ctx, b.m.Bytes(), off, length)
 }
 
 func (b *localBlob) Close() error {

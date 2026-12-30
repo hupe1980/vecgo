@@ -2,7 +2,7 @@ package engine
 
 import (
 	"context"
-	"path/filepath"
+
 	"testing"
 
 	"github.com/hupe1980/vecgo/distance"
@@ -36,14 +36,9 @@ func TestTombstonePersistence(t *testing.T) {
 	assert.Len(t, cands, 1)
 	assert.Equal(t, id2, cands[0].ID)
 
-	// 5. Close Engine (should persist tombstones)
+	// A delete-only commit publishes its own version.
+	require.NoError(t, e.Commit(ctx))
 	require.NoError(t, e.Close())
-
-	// Verify .tomb file exists
-	// Segment ID might vary due to allocation strategy. Find valid tomb file.
-	matches, err := filepath.Glob(filepath.Join(dir, "segment_*.tomb"))
-	require.NoError(t, err)
-	require.NotEmpty(t, matches, "tombstone file should exist")
 
 	// 6. Reopen Engine
 	e2, err := OpenLocal(context.Background(), dir, WithDimension(2), WithMetric(distance.MetricL2))

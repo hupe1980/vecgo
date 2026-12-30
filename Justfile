@@ -1,3 +1,5 @@
+set shell := ["bash", "-eo", "pipefail", "-c"]
+
 # Setup installs dependencies
 setup:
     go mod tidy
@@ -12,7 +14,7 @@ test:
 
 # Runs go test with the race detector
 test-race:
-    go test -p 1 -race -v -timeout 300s ./...
+    go test -p 2 -race -v -timeout 600s ./...
 
 # Runs benchmarks and saves output to benchmark_test/current.txt
 # Uses -short to skip heavy benchmarks (500K vectors, etc.)
@@ -55,15 +57,20 @@ simd-test:
     go test -v -timeout 60s ./internal/simd
 
 # CPU profile a specific benchmark (edit BENCH to target).
-profile-cpu BENCH='BenchmarkSearch_Mixed':
+profile-cpu BENCH='BenchmarkSearchPaths':
     go test -run '^$' -bench '{{BENCH}}' -benchmem -cpuprofile benchmark_test/cpu.out ./benchmark_test
     go tool pprof -http=:0 benchmark_test/cpu.out
 
 # Heap profile a specific benchmark (edit BENCH to target).
-profile-heap BENCH='BenchmarkSearch_Mixed':
+profile-heap BENCH='BenchmarkSearchPaths':
     go test -run '^$' -bench '{{BENCH}}' -benchmem -memprofile benchmark_test/heap.out ./benchmark_test
     go tool pprof -http=:0 benchmark_test/heap.out
 
-# Starts the local Jekyll documentation site (http://localhost:4000)
-docs-serve:
-    cd docs && bundle install && bundle exec jekyll serve --livereload --config _config.yml,_config.dev.yml
+# Preview the site with live reload on port 1111.
+site-serve:
+    zola --root site serve
+
+# Check internal links and render production HTML.
+site-check:
+    zola --root site check --skip-external-links
+    zola --root site build

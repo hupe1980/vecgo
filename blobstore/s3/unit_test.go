@@ -59,7 +59,7 @@ func TestStore_List(t *testing.T) {
 	store := NewStore(mockClient, "test-bucket", "prefix/")
 
 	mockClient.On("ListObjectsV2", mock.Anything, mock.MatchedBy(func(input *s3.ListObjectsV2Input) bool {
-		return *input.Bucket == "test-bucket" && *input.Prefix == "prefix"
+		return *input.Bucket == "test-bucket" && *input.Prefix == "prefix/"
 	})).Return(&s3.ListObjectsV2Output{
 		Contents: []types.Object{
 			{Key: aws.String("prefix/file1")},
@@ -100,11 +100,10 @@ func TestStore_List_Pagination(t *testing.T) {
 
 func TestBlob_ReadAt(t *testing.T) {
 	mockClient := new(MockS3Client)
-	blob := &baseBlob{
-		client: mockClient,
-		bucket: "b",
-		key:    "k",
-		size:   10,
+	mockClient.On("HeadObject", mock.Anything, mock.Anything).Return(&s3.HeadObjectOutput{ContentLength: aws.Int64(10)}, nil).Once()
+	blob, openErr := NewStore(mockClient, "b", "").Open(t.Context(), "k")
+	if openErr != nil {
+		t.Fatal(openErr)
 	}
 
 	mockClient.On("GetObject", mock.Anything, mock.MatchedBy(func(input *s3.GetObjectInput) bool {
@@ -123,11 +122,10 @@ func TestBlob_ReadAt(t *testing.T) {
 
 func TestBlob_ReadRange(t *testing.T) {
 	mockClient := new(MockS3Client)
-	blob := &baseBlob{
-		client: mockClient,
-		bucket: "b",
-		key:    "k",
-		size:   10,
+	mockClient.On("HeadObject", mock.Anything, mock.Anything).Return(&s3.HeadObjectOutput{ContentLength: aws.Int64(10)}, nil).Once()
+	blob, openErr := NewStore(mockClient, "b", "").Open(t.Context(), "k")
+	if openErr != nil {
+		t.Fatal(openErr)
 	}
 
 	mockClient.On("GetObject", mock.Anything, mock.MatchedBy(func(input *s3.GetObjectInput) bool {
@@ -150,8 +148,6 @@ func TestStore_Create(t *testing.T) {
 	mockClient := new(MockS3Client)
 	store := NewStore(mockClient, "test-bucket", "prefix")
 
-	// Use Run/Return to consume the body asynchronously (safe-ish with pipe)
-	// Note: manager.Uploader might buffer data, so PutObject might receive a buffer, not the pipe directly.
 	mockClient.On("PutObject", mock.Anything, mock.MatchedBy(func(input *s3.PutObjectInput) bool {
 		return *input.Bucket == "test-bucket" && *input.Key == "prefix/new"
 	})).Run(func(args mock.Arguments) {
@@ -297,11 +293,12 @@ func TestExpressStore_List(t *testing.T) {
 	store := NewExpressStore(mockClient, "express-bucket--usw2-az1--x-s3", "data/")
 
 	mockClient.On("ListObjectsV2", mock.Anything, mock.MatchedBy(func(input *s3.ListObjectsV2Input) bool {
-		return *input.Bucket == "express-bucket--usw2-az1--x-s3" && *input.Prefix == "data/segments"
+		return *input.Bucket == "express-bucket--usw2-az1--x-s3" && *input.Prefix == "data/"
 	})).Return(&s3.ListObjectsV2Output{
 		Contents: []types.Object{
 			{Key: aws.String("data/segments/seg1.bin")},
 			{Key: aws.String("data/segments/seg2.bin")},
+			{Key: aws.String("data/other")},
 		},
 	}, nil).Once()
 

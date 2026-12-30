@@ -2,7 +2,6 @@ package metadata
 
 import (
 	"encoding/json"
-	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -202,52 +201,6 @@ func (d Document) ToMap() map[string]interface{} {
 	return m
 }
 
-// NewValue creates a Value from a Go interface{}.
-func NewValue(v interface{}) (Value, error) {
-	switch val := v.(type) {
-	case nil:
-		return Value{Kind: KindNull}, nil
-	case int:
-		return Value{Kind: KindInt, I64: int64(val)}, nil
-	case int64:
-		return Value{Kind: KindInt, I64: val}, nil
-	case float64:
-		return Value{Kind: KindFloat, F64: val}, nil
-	case string:
-		return Value{Kind: KindString, s: unique.Make(val)}, nil
-	case bool:
-		return Value{Kind: KindBool, B: val}, nil
-	case []interface{}:
-		arr := make([]Value, len(val))
-		for i, item := range val {
-			v, err := NewValue(item)
-			if err != nil {
-				return Value{}, err
-			}
-			arr[i] = v
-		}
-		return Value{Kind: KindArray, A: arr}, nil
-	default:
-		return Value{}, fmt.Errorf("unsupported type: %T", v)
-	}
-}
-
-// FromMap converts a map[string]interface{} to a Document.
-func FromMap(m map[string]interface{}) (Document, error) {
-	if m == nil {
-		return nil, nil
-	}
-	doc := make(Document, len(m))
-	for k, v := range m {
-		val, err := FromAny(v)
-		if err != nil {
-			return nil, err
-		}
-		doc[k] = val
-	}
-	return doc, nil
-}
-
 // AsArray returns the array value if Kind is KindArray.
 func (v Value) AsArray() ([]Value, bool) {
 	if v.Kind != KindArray {
@@ -328,7 +281,7 @@ func Intern(doc Document) InternedDocument {
 	}
 	interned := make(InternedDocument, len(doc))
 	for k, v := range doc {
-		interned[unique.Make(k)] = v
+		interned[unique.Make(k)] = v.clone()
 	}
 	return interned
 }
@@ -340,18 +293,12 @@ func Unintern(doc InternedDocument) Document {
 	}
 	d := make(Document, len(doc))
 	for k, v := range doc {
-		d[k.Value()] = v
+		d[k.Value()] = v.clone()
 	}
 	return d
 }
 
-// Clone creates a deep copy of the metadata document.
-//
-// This is the safe default to prevent external mutation after Insert().
-// Values are deep copied, including arrays, ensuring the clone is completely
-// independent from the original.
-//
-// Performance: Typically <1% overhead since metadata is small (2-10 fields).
+// Clone copies the document and its nested arrays.
 func (d Document) Clone() Document {
 	if d == nil {
 		return nil
@@ -366,7 +313,7 @@ func (d Document) Clone() Document {
 
 // clone creates a deep copy of a Value, including nested arrays.
 func (v Value) clone() Value {
-	if v.Kind != KindArray || len(v.A) == 0 {
+	if v.Kind != KindArray || v.A == nil {
 		// Simple values are copied by value semantics
 		return v
 	}
@@ -398,11 +345,7 @@ func CloneIfNeeded(m Metadata) Metadata {
 	return m.Clone()
 }
 
-// Metadata is the default metadata document type used by vecgo.
-//
-// It is intentionally a typed model (map[string]Value) to keep filtering fast.
-// If you need to ingest legacy map[string]any data, use the adapter helpers in
-// this package.
+// Metadata is an alias for Document.
 type Metadata = Document
 
 // Operator represents a comparison operator for filtering.
@@ -437,12 +380,6 @@ type Filter struct {
 // FilterSet represents a set of filters that must all match (AND logic).
 type FilterSet struct {
 	Filters []Filter
-	// internedKeys caches unique.Handle for each filter key.
-	// Lazily initialized on first MatchesInterned call.
-	internedKeys []unique.Handle[string]
-	// filterMap caches key→*Filter for O(1) lookup in MatchesBinary.
-	// Lazily initialized on first MatchesBinary call with >1 filter.
-	filterMap map[string]*Filter
 }
 
 // NewFilterSet creates a new filter set.

@@ -3,17 +3,15 @@ package engine
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
-	"io"
+	"slices"
 	"time"
 
 	"github.com/hupe1980/vecgo/blobstore"
+	"github.com/hupe1980/vecgo/distance"
 	"github.com/hupe1980/vecgo/internal/cache"
 	"github.com/hupe1980/vecgo/internal/manifest"
-	imetadata "github.com/hupe1980/vecgo/internal/metadata"
 	"github.com/hupe1980/vecgo/internal/quantization"
-	"github.com/hupe1980/vecgo/internal/resource"
 	"github.com/hupe1980/vecgo/internal/segment"
 	"github.com/hupe1980/vecgo/internal/segment/diskann"
 	"github.com/hupe1980/vecgo/internal/segment/flat"
@@ -21,406 +19,13 @@ import (
 	"github.com/hupe1980/vecgo/model"
 )
 
-// Compact merges the specified segments into a new segment.
-// It is designed to be concurrency-friendly:
-// 1. Holds Lock to snapshot state (segments + tombstones).
-// 2. Releases Lock to perform heavy I/O (merge).
-// 3. Re-acquires Lock to commit changes (CAS on PK Index).
-func (e *Engine) Compact(segmentIDs []model.SegmentID, targetLevel int) error {
-	return e.CompactWithContext(context.Background(), segmentIDs, targetLevel)
-}
-
-// CompactWithContext performs compaction with a context for cancellation.
-func (e *Engine) CompactWithContext(ctx context.Context, segmentIDs []model.SegmentID, targetLevel int) (err error) {
-	start := time.Now()
-	var dropped, created int
-	defer func() {
-		e.metrics.OnCompaction(time.Since(start), dropped, created, err)
-	}()
-
-	// --- Phase 1: Snapshot State ---
-	// We need a snapshot to read from.
-	snap, err := e.loadSnapshot()
-	if err != nil {
-		return err
-	}
-	defer snap.DecRef()
-
-	// Validate segments and snapshot tombstones
-	segments := make([]segment.Segment, 0, len(segmentIDs))
-	tombstones := make(map[model.SegmentID]*imetadata.LocalBitmap)
-
-	e.mu.RLock()
-	e.tombstonesMu.RLock()
-	for _, id := range segmentIDs {
-		seg, ok := snap.segments[id]
-		if !ok {
-			e.tombstonesMu.RUnlock()
-			e.mu.RUnlock()
-			return fmt.Errorf("segment %d not found in current snapshot", id)
-		}
-		segments = append(segments, seg)
-
-		if vt, ok := e.tombstones[id]; ok {
-			tombstones[id] = vt.ToBitmap(e.lsn.Load())
-		}
-	}
-	e.tombstonesMu.RUnlock()
-	e.mu.RUnlock()
-
-	// Reserve new SegmentID
-	e.mu.Lock()
-	newSegID := e.manifest.NextSegmentID
-	e.manifest.NextSegmentID++
-	e.mu.Unlock()
-
-	// --- Phase 2: Merge (No Lock) ---
-
-	filename := fmt.Sprintf("segment_%d.bin", newSegID)
-	payloadFilename := fmt.Sprintf("segment_%d.payload", newSegID)
-
-	// Use SeekableBuffer for DiskANN compatibility (needs Seek to update header)
-	segmentBuf := NewSeekableBuffer()
-	payloadBuf := NewSeekableBuffer()
-
-	// Calculate total rows to estimate k (partitions) or choose segment type
-	var totalRows uint32
-	for _, seg := range segments {
-		totalRows += seg.RowCount()
-	}
-
-	var writer io.Writer = segmentBuf
-	if e.resourceController != nil {
-		writer = resource.NewRateLimitedWriter(ctx, segmentBuf, e.resourceController)
-	}
-
-	var (
-		addFunc   func(id model.ID, vec []float32, md metadata.Document, payload []byte) error
-		flushFunc func() error
-	)
-
-	// Heuristic: Use DiskANN for larger segments (> 10k vectors), Flat for smaller.
-	// This ensures "best" performance: Flat is faster for small, DiskANN scales for large.
-	diskAnnThreshold := uint32(10000)
-	if e.compactionConfig.DiskANNThreshold > 0 {
-		diskAnnThreshold = uint32(e.compactionConfig.DiskANNThreshold)
-	}
-
-	// Track DiskANN writer to get ID→RowID mapping after Write()
-	// (DiskANN reorders vectors during BFS optimization)
-	var diskannWriter *diskann.Writer
-
-	if totalRows >= diskAnnThreshold {
-		opts := e.compactionConfig.DiskANNOptions
-		if opts.R == 0 {
-			opts = diskann.DefaultOptions()
-		}
-		// Apply engine-level quantization preference if set
-		if e.quantizationType != quantization.TypeNone {
-			opts.QuantizationType = e.quantizationType
-		}
-		opts.ResourceController = e.resourceController
-
-		diskannWriter = diskann.NewWriter(writer, payloadBuf, uint64(newSegID), e.dim, e.metric, opts)
-
-		addFunc = func(id model.ID, vec []float32, md metadata.Document, payload []byte) error {
-			return diskannWriter.Add(id, vec, md, payload)
-		}
-		flushFunc = func() error {
-			if err := diskannWriter.Write(ctx); err != nil {
-				return err
-			}
-			return nil
-		}
-	} else {
-		// Heuristic: rows / 8192
-		k := int(totalRows / 8192)
-		if k < 1 {
-			k = 1
-		}
-
-		quantType := e.compactionConfig.FlatQuantizationType
-		w := flat.NewWriter(writer, payloadBuf, newSegID, e.dim, e.metric, k, quantType)
-
-		addFunc = w.Add
-		flushFunc = func() error {
-			if err := w.Flush(ctx); err != nil {
-				return err
-			}
-			return nil
-		}
-	}
-
-	// Map to track new locations for ID index update
-	// ID -> (OldRowID, NewRowID)
-	// We need OldRowID to verify validity during commit.
-	// Note: For DiskANN, NewRowID is initially 0 and updated after Write()
-	// because BFS reordering changes final positions.
-	type move struct {
-		OldSegID model.SegmentID
-		OldRowID uint32
-		NewRowID uint32
-	}
-	moves := make(map[model.ID]move)
-
-	var count uint32
-	var minID, maxID model.ID
-	first := true
-
-	// Create stats collector for segment pruning
-	statsCollector := manifest.NewStatsCollector(e.dim, e.dim <= 256)
-
-	for i, seg := range segments {
-		segID := segmentIDs[i]
-		ts := tombstones[segID]
-
-		err := seg.Iterate(ctx, func(rowID uint32, id model.ID, vec []float32, md metadata.Document, payload []byte) error {
-			// Check tombstone (snapshot)
-			if ts != nil && ts.Contains(rowID) {
-				return nil // Skip deleted
-			}
-
-			// Update Range
-			if first {
-				minID = id
-				maxID = id
-				first = false
-			} else {
-				if id < minID {
-					minID = id
-				}
-				if id > maxID {
-					maxID = id
-				}
-			}
-
-			// Write to new segment
-			if err := addFunc(id, vec, md, payload); err != nil {
-				return err
-			}
-
-			// Collect stats for segment pruning
-			statsCollector.Add(vec, md)
-
-			// For DiskANN, NewRowID will be updated after Write() via GetIDMapping()
-			// For flat, count is the correct final position (when k=1, no reordering)
-			moves[id] = move{
-				OldSegID: segID,
-				OldRowID: rowID,
-				NewRowID: count,
-			}
-			count++
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-	}
-
-	if err := flushFunc(); err != nil {
-		return err
-	}
-
-	// For DiskANN, update NewRowID from actual ID→RowID mapping after BFS reordering
-	if diskannWriter != nil {
-		idMapping := diskannWriter.GetIDMapping()
-		for id, m := range moves {
-			if finalRow, ok := idMapping[id]; ok {
-				m.NewRowID = finalRow
-				moves[id] = m
-			}
-		}
-	}
-
-	// Upload segment and payload to store atomically
-	if err := e.store.Put(ctx, filename, segmentBuf.Bytes()); err != nil {
-		return fmt.Errorf("failed to upload compacted segment: %w", err)
-	}
-
-	if payloadBuf.Len() > 0 {
-		if err := e.store.Put(ctx, payloadFilename, payloadBuf.Bytes()); err != nil {
-			// Best-effort cleanup of segment
-			_ = e.store.Delete(ctx, filename)
-			return fmt.Errorf("failed to upload compacted payload: %w", err)
-		}
-	}
-
-	newSegSize := int64(segmentBuf.Len())
-	e.metrics.OnThroughput("compaction_write", newSegSize)
-
-	// Open the new segment to verify and have it ready
-	var payloadBlob blobstore.Blob
-	if b, err := e.store.Open(ctx, payloadFilename); err == nil {
-		payloadBlob = b
-	} else if !errors.Is(err, blobstore.ErrNotFound) {
-		fmt.Printf("Compaction failed: open payload blob: %v\n", err)
-		_ = e.store.Delete(ctx, filename)        // Intentionally ignore: best-effort cleanup
-		_ = e.store.Delete(ctx, payloadFilename) // Intentionally ignore: best-effort cleanup
-		return err
-	}
-
-	newSeg, err := openSegment(ctx, e.store, filename, e.blockCache, payloadBlob)
-	if err != nil {
-		_ = e.store.Delete(ctx, filename)        // Intentionally ignore: best-effort cleanup
-		_ = e.store.Delete(ctx, payloadFilename) // Intentionally ignore: best-effort cleanup
-		return err
-	}
-
-	// --- Phase 3: Commit (Lock) ---
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	// Reload current snapshot to check validity
-	currentSnap := e.current.Load()
-
-	// 1. Verify inputs are still valid (not already compacted/deleted)
-	for _, id := range segmentIDs {
-		if _, ok := currentSnap.segments[id]; !ok {
-			// Abort! Segments disappeared (maybe another compaction?)
-			_ = newSeg.Close()                       // Intentionally ignore: cleanup path
-			_ = e.store.Delete(ctx, filename)        // Intentionally ignore: best-effort cleanup
-			_ = e.store.Delete(ctx, payloadFilename) // Intentionally ignore: best-effort cleanup
-			return fmt.Errorf("compaction aborted: segment %d missing", id)
-		}
-	}
-
-	// Finalize stats for segment pruning
-	segmentStats := statsCollector.Finalize()
-
-	// 2. Prepare Manifest Update with stats for pruning
-	newSegInfo := manifest.SegmentInfo{
-		ID:       newSegID,
-		Level:    targetLevel,
-		RowCount: count,
-		Path:     filename,
-		Size:     newSegSize,
-		MinID:    minID,
-		MaxID:    maxID,
-		Stats:    segmentStats, // Stats for segment pruning
-	}
-
-	newSegments := make([]manifest.SegmentInfo, 0, len(e.manifest.Segments)-len(segmentIDs)+1)
-	compactedSet := make(map[model.SegmentID]bool)
-	for _, id := range segmentIDs {
-		compactedSet[id] = true
-	}
-
-	for _, sm := range e.manifest.Segments {
-		if !compactedSet[sm.ID] {
-			newSegments = append(newSegments, sm)
-		}
-	}
-	newSegments = append(newSegments, newSegInfo)
-
-	tempManifest := *e.manifest
-	tempManifest.Segments = newSegments
-	// Critical H14 Fix: Clear PKIndex path in manifest.
-	// The existing PK index checkpoint (if any) is now invalid because row IDs have changed.
-	// We must ensure recovery rebuilds the index from segments rather than loading a stale checkpoint.
-	tempManifest.PKIndex = manifest.PKIndexInfo{}
-
-	// Save Manifest FIRST
-	if err := manifest.NewStore(e.store).Save(ctx, &tempManifest); err != nil {
-		_ = newSeg.Close()                       // Intentionally ignore: cleanup path
-		_ = e.store.Delete(ctx, filename)        // Intentionally ignore: best-effort cleanup
-		_ = e.store.Delete(ctx, payloadFilename) // Intentionally ignore: best-effort cleanup
-		return fmt.Errorf("failed to save manifest: %w", err)
-	}
-
-	e.manifest.Segments = newSegments
-	e.manifest.PKIndex = manifest.PKIndexInfo{} // Update memory state to match disk
-	// Update segment stats cache for fast O(1) lookup during search
-	e.updateSegmentStatsCache()
-
-	// 3. Update Engine State (Create New Snapshot)
-	newSnap := currentSnap.Clone()
-
-	// Update ID Index (Global MVCC)
-	// We use the current LSN for these updates?
-	// Compaction doesn't advance LSN usually, but MVCC needs an LSN.
-	// We should probably bump LSN for structural changes or use the current LSN + epsilon?
-	// Or maybe Engine.lsn tracks WAL usage strictly?
-	// If we use current LSN, concurrent readers at that LSN might see moved rows.
-	// Let's use e.lsn.Load(). Since we hold the lock, no new writes are happening with *this* or *newer* LSNs that conflict?
-	// Wait, Insert grabs LSN atomic.Add.
-	// If we use e.lsn.Load(), it's <= next write LSN.
-	// Let's increment LSN for the compaction event to ensure ordering.
-	compactionLSN := e.lsn.Add(1)
-
-	var movedCount, skippedCount int
-	for id, m := range moves {
-		currentLoc, exists := e.pkIndex.Get(id, compactionLSN)
-		// NOTE: We check if the KEY is pointing to the OLD location.
-		// If concurrent Insert updated it to MemTable, currentLoc would be in Active segment.
-		// So we only update if it still points to the segment we compacted.
-
-		isMoved := exists && currentLoc.SegmentID == m.OldSegID && currentLoc.RowID == model.RowID(m.OldRowID)
-		if isMoved {
-			e.pkIndex.Upsert(id, model.Location{
-				SegmentID: newSegID,
-				RowID:     model.RowID(m.NewRowID),
-			}, compactionLSN)
-			movedCount++
-		} else {
-			skippedCount++
-			if e.logger != nil && skippedCount <= 5 {
-				e.logger.Warn("Compaction pkIndex skip",
-					"id", id,
-					"exists", exists,
-					"currentSegID", currentLoc.SegmentID,
-					"expectedSegID", m.OldSegID,
-					"currentRowID", currentLoc.RowID,
-					"expectedRowID", m.OldRowID,
-				)
-			}
-		}
-	}
-	if e.logger != nil {
-		e.logger.Info("Compaction pkIndex update", "moved", movedCount, "skipped", skippedCount)
-	}
-
-	newSnap.lsn = compactionLSN // Update snapshot LSN?
-
-	// Add new segment
-	newSnap.segments[newSegID] = NewRefCountedSegment(newSeg)
-
-	// Remove old segments
-	for _, id := range segmentIDs {
-		if seg, ok := newSnap.segments[id]; ok {
-			seg.DecRef()
-		}
-		delete(newSnap.segments, id)
-
-		oldFilename := fmt.Sprintf("segment_%d.bin", id)
-		oldPayloadFilename := fmt.Sprintf("segment_%d.payload", id)
-		if seg, ok := currentSnap.segments[id]; ok {
-			seg.SetOnClose(func() {
-				_ = e.store.Delete(context.Background(), oldFilename)        // Intentionally ignore: best-effort cleanup
-				_ = e.store.Delete(context.Background(), oldPayloadFilename) // Intentionally ignore: best-effort cleanup
-			})
-		}
-	}
-
-	newSnap.RebuildSorted()
-
-	// Critical Section: Swap Snapshot and update Tombstones
-	e.tombstonesMu.Lock()
-	e.tombstones[newSegID] = NewVersionedTombstones(int(newSeg.RowCount()))
-	for _, id := range segmentIDs {
-		delete(e.tombstones, id)
-	}
-	e.tombstonesMu.Unlock()
-	e.current.Store(newSnap)
-
-	currentSnap.DecRef() // Release Engine's reference to old snapshot
-
-	dropped = int(totalRows) - int(count)
-	created = 1
-	return nil
-}
-
 // openSegment opens a segment file, detecting its type (Flat or DiskANN) via magic number.
-func openSegment(ctx context.Context, st blobstore.BlobStore, name string, c cache.BlockCache, payloadBlob blobstore.Blob) (segment.Segment, error) {
+type storedSegment interface {
+	segment.Segment
+	Dimension() int
+}
+
+func openSegment(ctx context.Context, st blobstore.BlobStore, name string, c cache.BlockCache, payloadBlob blobstore.Blob) (storedSegment, error) {
 	blob, err := st.Open(ctx, name)
 	if err != nil {
 		return nil, err
@@ -454,4 +59,233 @@ func openSegment(ctx context.Context, st blobstore.BlobStore, name string, c cac
 		_ = blob.Close() // Intentionally ignore: cleanup path
 		return nil, fmt.Errorf("unknown segment magic: 0x%x", magic)
 	}
+}
+
+// Compact merges already published segments into a new version.
+func (e *Engine) Compact(ids []model.SegmentID, level int) error {
+	return e.CompactWithContext(context.Background(), ids, level)
+}
+
+func (e *Engine) CompactWithContext(ctx context.Context, ids []model.SegmentID, level int) (err error) {
+	start := time.Now()
+	dropped, created := 0, 0
+	defer func() { e.metrics.OnCompaction(time.Since(start), dropped, created, err) }()
+	if err := e.beginMaintenance(ctx); err != nil {
+		return err
+	}
+	defer e.endMaintenance()
+	if err = e.writable(ctx); err != nil {
+		return err
+	}
+	if len(ids) == 0 || level < 0 {
+		return ErrInvalidArgument
+	}
+	snap := e.current.Load()
+	inputs := make([]segment.Segment, 0, len(ids))
+	deleted := make(map[model.SegmentID][]uint32, len(ids))
+	for _, id := range ids {
+		_, dup := deleted[id]
+		if dup || snap.segments[id] == nil {
+			return fmt.Errorf("%w: duplicate or unknown segment %d", ErrInvalidArgument, id)
+		}
+		deleted[id] = nil
+		inputs = append(inputs, snap.segments[id])
+	}
+	next := *e.manifest
+	next.Segments = make([]manifest.SegmentInfo, 0, len(next.Segments)-len(ids)+1)
+	for _, info := range e.manifest.Segments {
+		if _, ok := deleted[info.ID]; ok {
+			deleted[info.ID] = info.Deleted
+			dropped += len(info.Deleted)
+		} else {
+			next.Segments = append(next.Segments, info)
+		}
+	}
+	// Maintenance keeps the input handles alive while foreground writes continue.
+	out, err := e.buildSegment(ctx, next.NextSegmentID, level, inputs, deleted)
+	if err != nil {
+		return err
+	}
+	if out != nil {
+		defer out.release()
+		next.NextSegmentID++
+		next.Segments = append(next.Segments, out.info)
+		created = 1
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err = e.writable(ctx); err != nil {
+		return err
+	}
+	next.MaxLSN = e.lsn.Load() + 1
+	if err = e.publish(ctx, &next); err != nil {
+		return err
+	}
+	e.install(&next, out, nil, ids)
+	return nil
+}
+
+type stagedSegment struct {
+	info manifest.SegmentInfo
+	seg  segment.Segment
+	ids  []model.ID
+}
+
+func (s *stagedSegment) release() {
+	if s.seg != nil {
+		_ = s.seg.Close()
+	}
+}
+
+// Both writers can change physical order. Read the output ID column once
+// instead of trying to reproduce each writer's permutation in the engine.
+func walkIDs(ctx context.Context, seg segment.Segment, visit func(uint32, model.ID) error) error {
+	n := min(seg.RowCount(), 4096)
+	rows, ids := make([]uint32, n), make([]model.ID, n)
+	for start := uint32(0); start < seg.RowCount(); {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		count := min(seg.RowCount()-start, n)
+		for i := range count {
+			rows[i] = start + i
+		}
+		if err := seg.FetchIDs(ctx, rows[:count], ids[:count]); err != nil {
+			return err
+		}
+		for i := range count {
+			if err := visit(rows[i], ids[i]); err != nil {
+				return err
+			}
+		}
+		start += count
+	}
+	return nil
+}
+
+func (e *Engine) openStored(ctx context.Context, info manifest.SegmentInfo) (segment.Segment, error) {
+	var payload blobstore.Blob
+	if info.HasPayload {
+		b, err := e.store.Open(ctx, fmt.Sprintf("segment_%d.payload", info.ID))
+		if err != nil {
+			return nil, fmt.Errorf("open payload: %w", err)
+		}
+		payload = b
+	}
+	seg, err := openSegment(ctx, e.store, info.Path, e.blockCache, payload)
+	if err != nil {
+		if payload != nil {
+			_ = payload.Close()
+		}
+		return nil, err
+	}
+	if seg.Dimension() != e.dim || seg.ID() != info.ID || seg.Metric() != e.metric || seg.RowCount() != info.RowCount {
+		_ = seg.Close()
+		return nil, fmt.Errorf("%w: segment header mismatch", ErrCorrupt)
+	}
+	return seg, nil
+}
+
+// A nil deletion map denotes a flush. Compaction reads committed deletion
+// lists, so it cannot make a newer pending delete durable accidentally.
+func (e *Engine) buildSegment(ctx context.Context, id model.SegmentID, level int, inputs []segment.Segment, deleted map[model.SegmentID][]uint32) (*stagedSegment, error) {
+	var data, payload SeekableBuffer
+	rows := 0
+	for _, seg := range inputs {
+		rows += int(seg.RowCount()) - len(deleted[seg.ID()])
+	}
+	if rows == 0 {
+		return nil, nil
+	}
+	threshold := e.compactionConfig.DiskANNThreshold
+	if threshold <= 0 {
+		threshold = 10000
+	}
+	var add func(model.ID, []float32, metadata.Document, []byte) error
+	var finish func(context.Context) error
+	if deleted != nil && rows >= threshold && e.metric == distance.MetricL2 && e.quantizationType != quantization.TypeSQ8 {
+		opts := e.compactionConfig.DiskANNOptions
+		if opts == (diskann.Options{}) {
+			opts = diskann.DefaultOptions()
+		}
+		if e.quantizationType != quantization.TypeNone {
+			opts.QuantizationType = e.quantizationType
+		}
+		if opts.QuantizationType == quantization.TypePQ && opts.PQSubvectors == 0 {
+			opts.PQSubvectors = max(1, e.dim/8)
+			for e.dim%opts.PQSubvectors != 0 {
+				opts.PQSubvectors--
+			}
+		}
+		opts.ResourceController = e.resourceController
+		w := diskann.NewWriter(&data, &payload, uint64(id), e.dim, e.metric, opts)
+		add, finish = w.Add, w.Write
+	} else {
+		partitions, quant := 0, flat.QuantizationNone
+		if deleted != nil {
+			partitions = rows / 8192
+			quant = e.compactionConfig.FlatQuantizationType
+			if e.quantizationType == quantization.TypeSQ8 {
+				quant = flat.QuantizationSQ8
+			}
+		}
+		w := flat.NewWriter(&data, &payload, id, e.dim, e.metric, partitions, quant)
+		add, finish = w.Add, w.Flush
+	}
+	info := manifest.SegmentInfo{ID: id, Level: level, Path: fmt.Sprintf("segment_%d.bin", id)}
+	stats := manifest.NewStatsCollector(e.dim, e.dim <= 256)
+	for _, seg := range inputs {
+		skip := deleted[seg.ID()]
+		err := seg.Iterate(ctx, func(row uint32, key model.ID, v []float32, md metadata.Document, p []byte) error {
+			if deleted == nil {
+				loc, ok := e.pkIndex.Get(key, e.lsn.Load())
+				if !ok || loc.SegmentID != id || uint32(loc.RowID) != row {
+					return nil
+				}
+			} else if _, found := slices.BinarySearch(skip, row); found {
+				return nil
+			}
+			if err := add(key, v, md, p); err != nil {
+				return err
+			}
+			if info.RowCount == 0 || key < info.MinID {
+				info.MinID = key
+			}
+			info.MaxID = max(info.MaxID, key)
+			info.RowCount++
+			stats.Add(v, md)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	if info.RowCount == 0 {
+		return nil, nil
+	}
+	if err := finish(ctx); err != nil {
+		return nil, err
+	}
+	info.Stats = stats.Finalize()
+	info.Size = int64(len(data.Bytes()) + len(payload.Bytes()))
+	info.HasPayload = len(payload.Bytes()) > 0
+	if err := e.store.Put(ctx, info.Path, data.Bytes()); err != nil {
+		return nil, fmt.Errorf("store segment: %w", err)
+	}
+	if info.HasPayload {
+		if err := e.store.Put(ctx, fmt.Sprintf("segment_%d.payload", id), payload.Bytes()); err != nil {
+			return nil, fmt.Errorf("store payload: %w", err)
+		}
+	}
+	seg, err := e.openStored(ctx, info)
+	if err != nil {
+		return nil, err
+	}
+	out := &stagedSegment{info: info, seg: seg, ids: make([]model.ID, info.RowCount)}
+	err = walkIDs(ctx, seg, func(row uint32, key model.ID) error { out.ids[row] = key; return nil })
+	if err != nil {
+		out.release()
+		return nil, err
+	}
+	return out, nil
 }

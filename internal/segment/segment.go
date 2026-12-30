@@ -88,6 +88,9 @@ type Segment interface {
 	// GetID returns the external ID for a given internal row ID.
 	GetID(ctx context.Context, rowID uint32) (model.ID, bool)
 
+	// MatchesMetadata tests a single row without projecting a result batch.
+	MatchesMetadata(ctx context.Context, rowID uint32, filter *metadata.FilterSet) (bool, error)
+
 	// Rerank computes exact distances for a candidate set.
 	// Implementations MUST optimize for zero-copy access (e.g. unsafe.Pointer to mmap).
 	// Results are appended to dst.
@@ -125,11 +128,6 @@ type Segment interface {
 	// Iterate iterates over all vectors in the segment.
 	// The context is used for cancellation during long iterations.
 	Iterate(ctx context.Context, fn func(rowID uint32, id model.ID, vec []float32, md metadata.Document, payload []byte) error) error
-
-	// EvaluateFilter returns a bitmap of rows matching the filter.
-	// Returns (nil, nil) if the filter matches all rows (empty filter).
-	// Returns error if the filter cannot be evaluated solely by the segment (e.g. missing index).
-	EvaluateFilter(ctx context.Context, filter *metadata.FilterSet) (Bitmap, error)
 
 	// Advise hints the kernel about access patterns.
 	Advise(pattern AccessPattern) error

@@ -1,11 +1,7 @@
-// Package engine implements the core vector database engine.
+// Package engine coordinates visibility, retrieval and publication for vecgo.
 //
-// The engine orchestrates:
-//   - MemTable for hot writes (append-only, lock-free reads)
-//   - Flat segments for medium-sized data
-//   - DiskANN segments for large-scale ANN search
-//   - Background flush and compaction loops
-//   - MVCC snapshot isolation for concurrent readers
-//   - Tombstone-based deletion with COW semantics
-//   - WAL for durability and crash recovery
+// A writer serves its active table and published segments together. A commit
+// stages new objects before replacing CURRENT. Reopening derives live IDs
+// from the selected version. Only explicit vacuum reclaims retired versions.
+// The host coordinates a single writer per directory or object prefix.
 package engine

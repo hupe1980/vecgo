@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	imetadata "github.com/hupe1980/vecgo/internal/metadata"
-	"github.com/hupe1980/vecgo/metadata"
 	"github.com/hupe1980/vecgo/model"
 )
 
@@ -134,20 +132,6 @@ func (w *Writer) reorderBFS(ctx context.Context) error {
 
 	// Remap Entry Point
 	w.entryPoint = invPerm[w.entryPoint]
-
-	// 4. Rebuild Inverted Index
-	// Since RowIDs changed, the old inverted index is invalid.
-	w.index = imetadata.NewUnifiedIndex()
-
-	for i, data := range w.metadata {
-		if len(data) > 0 {
-			var md metadata.Document
-			if err := md.UnmarshalBinary(data); err != nil {
-				return fmt.Errorf("failed to unmarshal metadata during reorder at new RowID %d: %w", i, err)
-			}
-			w.index.AddInvertedIndex(model.RowID(i), md)
-		}
-	}
 
 	// Store the permutation for callers to retrieve final RowID mapping.
 	// invPerm[oldAddOrderIndex] = finalRowID

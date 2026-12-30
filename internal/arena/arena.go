@@ -225,7 +225,6 @@ func (a *Arena) allocateChunk() error {
 
 func (a *Arena) allocateChunkLocked() error {
 	idx := a.chunkCount.Load()
-	// fmt.Printf("DEBUG: Allocating chunk %d (Max: %d)\n", idx, MaxChunks)
 
 	if idx >= MaxChunks {
 		// This is a critical failure for the arena.

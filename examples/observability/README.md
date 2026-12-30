@@ -1,46 +1,11 @@
-# Observability Example
+# Prometheus demo
 
-This example demonstrates how to use the `MetricsObserver` interface to gain visibility into the Vecgo engine.
+This example uses its own module and Go 1.26.0 or newer. From this directory run the following command.
 
-## Running the Example
-
-```bash
-go run main.go
+```sh
+go run . -duration=30s -qps=100
 ```
 
-The example uses a `SimpleObserver` which simply logs metrics to `stdout`.
+Open [the local metrics endpoint](http://127.0.0.1:2112/metrics) during the run. The writer targets the requested inserts per second while a second goroutine searches. Use a positive duration and QPS. The program creates its own temporary directory, commits at shutdown and prints the final engine statistics.
 
-## Prometheus Integration
-
-To integrate with Prometheus, implement `MetricsObserver` using Prometheus counters and histograms.
-
-Example snippet (requires `github.com/prometheus/client_golang`):
-
-```go
-type PrometheusObserver struct {
-    engine.NoopMetricsObserver
-    
-    insertDuration *prometheus.HistogramVec
-    insertCount    *prometheus.CounterVec
-    // ... define other metrics
-}
-
-func (p *PrometheusObserver) OnInsert(duration time.Duration, err error) {
-    status := "success"
-    if err != nil {
-        status = "error"
-    }
-    p.insertDuration.WithLabelValues(status).Observe(duration.Seconds())
-    p.insertCount.WithLabelValues(status).Inc()
-}
-
-// ... implement other methods
-```
-
-Inject this observer into the engine options:
-
-```go
-opts := engine.Options{
-    Metrics: &PrometheusObserver{},
-}
-```
+The endpoint binds to loopback. The implementation in [main.go](main.go) shows how a `vecgo.MetricsObserver` records operation latency, queue depth and memory use.

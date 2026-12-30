@@ -370,11 +370,17 @@ func BenchmarkRecallQPSTradeoff(b *testing.B) {
 
 	queries := data.Queries
 	truth := data.GroundTruth["0.01"]
-	if truth == nil {
-		truth = data.GroundTruth["1.00"]
+	if len(truth) != len(queries) || len(queries) == 0 {
+		b.Fatal("missing ground truth for the 1% bucket threshold")
 	}
-
-	kValues := []int{1, 5, 10, 20, 50, 100}
+	filter := CreateSelectivityFilter(0.01, data.Config.BucketCount)
+	eligible := 0
+	for i, bucket := range data.Buckets {
+		if data.Present[i] && bucket < max(1, int64(data.Config.BucketCount/100)) {
+			eligible++
+		}
+	}
+	kValues := []int{1, 5, 10}
 
 	for _, k := range kValues {
 		b.Run(fmt.Sprintf("k=%d", k), func(b *testing.B) {
@@ -383,7 +389,7 @@ func BenchmarkRecallQPSTradeoff(b *testing.B) {
 
 			for i := 0; i < b.N; i++ {
 				q := queries[i%len(queries)]
-				_, err := db.Search(ctx, q, k, vecgo.WithoutData())
+				_, err := db.Search(ctx, q, k, vecgo.WithFilter(filter), vecgo.WithoutData())
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -395,12 +401,16 @@ func BenchmarkRecallQPSTradeoff(b *testing.B) {
 				var totalRecall float64
 				numSamples := min(50, len(queries))
 				for qi := 0; qi < numSamples; qi++ {
-					results, _ := db.Search(ctx, queries[qi], k, vecgo.WithoutData())
+					results, err := db.Search(ctx, queries[qi], k, vecgo.WithFilter(filter), vecgo.WithoutData())
+					if err != nil {
+						b.Fatal(err)
+					}
 					gtK := min(k, len(truth[qi]))
-					totalRecall += recallAtKWithIDs(results[:min(k, len(results))], truth[qi][:gtK])
+					totalRecall += recallAtK(results[:min(k, len(results))], truth[qi][:gtK])
 				}
 				b.ReportMetric(totalRecall/float64(numSamples), "recall")
 			}
+			b.ReportMetric(float64(eligible)/float64(len(data.Buckets)), "eligible-fraction")
 			b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "qps")
 		})
 	}

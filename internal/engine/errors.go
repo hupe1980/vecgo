@@ -1,8 +1,13 @@
 package engine
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/hupe1980/vecgo/internal/manifest"
+)
 
 var (
+	ErrPublicationUnknown = manifest.ErrPublicationUnknown
 	// ErrClosed is returned when an operation is attempted on a closed engine or segment.
 	ErrClosed = errors.New("engine closed")
 
@@ -13,7 +18,7 @@ var (
 	ErrCorrupt = errors.New("data corruption detected")
 
 	// ErrIncompatibleFormat is returned when the on-disk format is not supported.
-	ErrIncompatibleFormat = errors.New("incompatible format")
+	ErrIncompatibleFormat = manifest.ErrIncompatibleFormat
 
 	// ErrBackpressure is returned when the system is under heavy load and rejects the operation.
 	ErrBackpressure = errors.New("backpressure: resource limit exceeded")

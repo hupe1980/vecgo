@@ -91,11 +91,8 @@ func TestWriter(t *testing.T) {
 	// Metadata blob size is 0 since we didn't add any metadata
 	expectedMetadataSize := 0
 
-	// Metadata Index size (at least 1 byte for count=0)
-	expectedMetadataIndexSize := 1
-
-	// Total size should be Header + Vectors + Graph + PKs + MetadataOffsets + Metadata + MetadataIndex
-	assert.Equal(t, HeaderSize+expectedVectorSize+expectedGraphSize+expectedPKSize+expectedMetadataOffsetsSize+expectedMetadataSize+expectedMetadataIndexSize, len(data))
+	// The last section contains only the row offsets and encoded documents.
+	assert.Equal(t, HeaderSize+expectedVectorSize+expectedGraphSize+expectedPKSize+expectedMetadataOffsetsSize+expectedMetadataSize, len(data))
 
 	// Test Reader
 	st := blobstore.NewLocalStore(filepath.Dir(f.Name()))

@@ -1,3 +1,4 @@
+// Run with go run ./examples/rag
 package main
 
 import (
@@ -5,126 +6,57 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"strings"
 
 	"github.com/hupe1980/vecgo"
+	"github.com/hupe1980/vecgo/lexical/bm25"
 	"github.com/hupe1980/vecgo/metadata"
-	"github.com/hupe1980/vecgo/testutil"
 )
 
-// Use deterministic RNG for reproducible examples
-var rng = testutil.NewRNG(42)
-
-// Document represents a knowledge chunk in our RAG system.
-type Document struct {
-	ID      uint64
-	Content string
-	Vector  []float32 // In a real app, this comes from an embedding model (e.g. OpenAI text-embedding-3-small)
-}
-
 func main() {
-	// 1. Setup: Create a temporary directory for the vector database.
-	dir, err := os.MkdirTemp("", "vecgo-rag-example-*")
-	if err != nil {
+	if err := run(context.Background()); err != nil {
 		log.Fatal(err)
 	}
-	defer os.RemoveAll(dir) // Clean up on exit
+}
 
-	fmt.Printf("Initializing Vecgo RAG engine in %s...\n", dir)
-
-	// 2. Initialize the Engine.
-	// Unified API: Open(ctx, backend, opts...)
-	// Use Local() for filesystem, Remote() for cloud storage
-	const dim = 128
-	ctx := context.Background()
-	eng, err := vecgo.Open(ctx, vecgo.Local(dir), vecgo.Create(dim, vecgo.MetricL2))
+func run(ctx context.Context) error {
+	dir, err := os.MkdirTemp("", "vecgo-rag-*")
 	if err != nil {
-		log.Fatalf("Failed to open engine: %v", err)
+		return err
 	}
-	defer eng.Close()
+	defer os.RemoveAll(dir)
 
-	// 3. Ingest Data (The "Retrieval" Database).
-	// We simulate a knowledge base about "Space Exploration".
-	docs := []Document{
-		{ID: 1, Content: "The Apollo 11 mission landed the first humans on the Moon in 1969."},
-		{ID: 2, Content: "Mars is the fourth planet from the Sun and is often called the Red Planet."},
-		{ID: 3, Content: "The International Space Station (ISS) is a modular space station in low Earth orbit."},
-		{ID: 4, Content: "Voyager 1 is the most distant human-made object from Earth."},
-		{ID: 5, Content: "SpaceX was founded by Elon Musk with the goal of reducing space transportation costs."},
+	db, err := vecgo.Open(ctx, vecgo.Local(dir), vecgo.Create(2, vecgo.MetricCosine), vecgo.WithLexicalIndex(bm25.New(), "text"))
+	if err != nil {
+		return err
 	}
-
-	fmt.Printf("Ingesting %d documents...\n", len(docs))
-
-	for _, doc := range docs {
-		// Simulate embedding generation.
-		// In a real application, you would call: embedding := embedder.Embed(doc.Content)
-		vec := make([]float32, dim)
-		rng.FillUniform(vec)
-		doc.Vector = vec
-
-		// Insert into Vecgo.
-		// We store the text content as the 'payload'.
-		// We could also store metadata (e.g., source, date) in the 3rd argument.
-		ctx := context.Background()
-		_, err := eng.Insert(
-			ctx,
-			doc.Vector,
-			metadata.Document{
-				"source": metadata.String("wiki-sim"),
-				"doc_id": metadata.Int(int64(doc.ID)),
-			}, // Metadata
-			[]byte(doc.Content), // Payload (The text chunk)
-		)
-		if err != nil {
-			log.Fatalf("Failed to insert doc %d: %v", doc.ID, err)
+	defer db.Close()
+	// These tiny, hand-written vectors make the example deterministic.
+	// In an application use the same embedding model for documents and queries.
+	for _, doc := range []struct {
+		text, collection string
+		vector           []float32
+	}{
+		{"Apollo 11 landed on the Moon in July 1969.", "history", []float32{1, 0}},
+		{"The first crewed orbit of Earth was in 1961.", "history", []float32{0.6, 0.4}},
+		{"Moon phases repeat about every 29.5 days.", "astronomy", []float32{1, 0.1}},
+	} {
+		fields := metadata.Document{"text": metadata.String(doc.text), "collection": metadata.String(doc.collection)}
+		if _, err := db.Insert(ctx, doc.vector, fields, nil); err != nil {
+			return err
 		}
 	}
+	if err := db.Commit(ctx); err != nil {
+		return err
+	}
 
-	// 4. Perform RAG Retrieval.
-	// Query: "Tell me about the moon landing."
-	fmt.Println("\n--- Performing RAG Retrieval ---")
-	queryText := "Tell me about the moon landing."
-	fmt.Printf("User Query: %q\n", queryText)
-
-	// Simulate embedding the query.
-	// In reality: queryVec := embedder.Embed(queryText)
-	queryVec := make([]float32, dim)
-	rng.FillUniform(queryVec)
-
-	// Search for the top 3 most relevant chunks.
-	// Payload is returned by default - no extra options needed!
-	results, err := eng.Search(context.Background(), queryVec, 3)
+	history := metadata.NewFilterSet(metadata.Filter{Key: "collection", Operator: metadata.OpEqual, Value: metadata.String("history")})
+	hits, err := db.HybridSearch(ctx, []float32{1, 0}, "Moon", 2, 60, vecgo.WithFilter(history))
 	if err != nil {
-		log.Fatalf("Search failed: %v", err)
+		return err
+	}
+	for _, hit := range hits {
+		fmt.Printf("[%d] %s\n", hit.ID, hit.Metadata["text"].StringValue())
 	}
 
-	// 5. Construct Context for the LLM.
-	fmt.Printf("Found %d relevant context chunks:\n", len(results))
-	var contextBlock strings.Builder
-	for i, res := range results {
-		// The payload is returned as []byte.
-		content := string(res.Payload)
-		fmt.Printf("[%d] (Score: %.4f) %s\n", i+1, res.Score, content)
-		fmt.Fprintf(&contextBlock, "- %s\n", content)
-	}
-
-	// 6. Generation (Simulated).
-	// In a real app, you would send this prompt to an LLM:
-	/*
-		prompt := fmt.Sprintf(`
-		Use the following context to answer the user's question.
-		Context:
-		%s
-
-		Question: %s
-		Answer:`, contextBlock, queryText)
-
-		response := llm.Generate(prompt)
-	*/
-
-	fmt.Println("\n--- Simulated LLM Prompt ---")
-	fmt.Printf("System: Use the provided context to answer the question.\n")
-	fmt.Printf("Context:\n%s\n", contextBlock.String())
-	fmt.Printf("User: %s\n", queryText)
-	fmt.Println("Assistant: [LLM generates answer based on the above context...]")
+	return nil
 }

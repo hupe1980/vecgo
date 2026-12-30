@@ -82,7 +82,7 @@ func BenchmarkAdversarialSearch(b *testing.B) {
 						numSamples := min(20, len(queries))
 						for qi := 0; qi < numSamples; qi++ {
 							results, _ := db.Search(ctx, queries[qi], k, vecgo.WithFilter(filter), vecgo.WithoutData())
-							sumRecall += recallAtKWithIDs(results, truth[qi])
+							sumRecall += recallAtK(results, truth[qi])
 						}
 						b.ReportMetric(sumRecall/float64(numSamples), "recall@10")
 					}
@@ -336,7 +336,7 @@ func BenchmarkDistributionComparison(b *testing.B) {
 				numSamples := min(20, len(queries))
 				for qi := 0; qi < numSamples; qi++ {
 					results, _ := db.Search(ctx, queries[qi], k, vecgo.WithFilter(filter), vecgo.WithoutData())
-					sumRecall += recallAtKWithIDs(results, truth[qi])
+					sumRecall += recallAtK(results, truth[qi])
 				}
 				b.ReportMetric(sumRecall/float64(numSamples), "recall@10")
 			}

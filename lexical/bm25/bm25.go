@@ -1,8 +1,11 @@
 package bm25
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"math"
+	"slices"
 	"sync"
 	"unicode"
 
@@ -221,7 +224,12 @@ func (idx *MemoryIndex) Add(id model.ID, text string) error {
 	terms := make([]string, 0, len(tf))
 	for t, count := range tf {
 		terms = append(terms, t)
-		idx.inverted[t] = append(idx.inverted[t], posting{docID: docID, count: uint32(count)})
+		list := idx.inverted[t]
+		pos := len(list)
+		if pos > 0 && list[pos-1].docID > docID {
+			pos, _ = slices.BinarySearchFunc(list, docID, compareDoc)
+		}
+		idx.inverted[t] = slices.Insert(list, pos, posting{docID: docID, count: uint32(count)})
 	}
 	idx.docTerms[docID] = terms
 
@@ -247,15 +255,9 @@ func (idx *MemoryIndex) deleteLocked(id model.ID) {
 	// Remove from inverted index - only scan terms this doc has
 	for _, t := range terms {
 		postings := idx.inverted[t]
-		for i, p := range postings {
-			if p.docID == docID {
-				// Swap-remove for O(1) removal
-				postings[i] = postings[len(postings)-1]
-				idx.inverted[t] = postings[:len(postings)-1]
-				break
-			}
+		if i, found := slices.BinarySearchFunc(postings, docID, compareDoc); found {
+			idx.inverted[t] = slices.Delete(postings, i, i+1)
 		}
-		// Clean up empty posting lists
 		if len(idx.inverted[t]) == 0 {
 			delete(idx.inverted, t)
 		}
@@ -280,6 +282,20 @@ func (idx *MemoryIndex) deleteLocked(id model.ID) {
 // Search performs a keyword search using DAAT scoring.
 // Implements lexical.Index interface.
 func (idx *MemoryIndex) Search(ctx context.Context, text string, k int) ([]model.Candidate, error) {
+	return idx.SearchFiltered(ctx, text, k, nil)
+}
+
+func compareDoc(p posting, id uint32) int { return cmp.Compare(p.docID, id) }
+
+// SearchFiltered returns the best k accepted matches. It calls accept only for
+// competitive candidates, under a read lock. The callback must not re-enter the index.
+func (idx *MemoryIndex) SearchFiltered(ctx context.Context, text string, k int, accept func(model.ID) (bool, error)) ([]model.Candidate, error) {
+	if k <= 0 {
+		return nil, errors.New("bm25: k must be positive")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
@@ -287,15 +303,10 @@ func (idx *MemoryIndex) Search(ctx context.Context, text string, k int) ([]model
 		return nil, nil
 	}
 
-	// Check context before starting
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	// 1. Create Iterators
+	// Collect one posting cursor for each matching term.
 	wrap := idx.iteratorPool.Get().(*termIterators)
 	iterators := wrap.iters[:0]
-	defer func() { wrap.iters = iterators; idx.iteratorPool.Put(wrap) }()
+	defer func() { clear(iterators); wrap.iters = iterators[:0]; idx.iteratorPool.Put(wrap) }()
 
 	idx.tokenize(text, func(t string) {
 		postings, ok := idx.inverted[t]
@@ -320,7 +331,7 @@ func (idx *MemoryIndex) Search(ctx context.Context, text string, k int) ([]model
 	*h = (*h)[:0]
 	defer idx.heapPool.Put(h)
 
-	// 2. DAAT Loop
+	// Advance all cursors at the smallest document ID together.
 	iterations := 0
 	for {
 		// Periodic context check
@@ -362,16 +373,31 @@ func (idx *MemoryIndex) Search(ctx context.Context, text string, k int) ([]model
 		// Update Top-K Heap
 		if score > 0 {
 			pk := idx.docIDToPK[minDoc]
+			candidate := model.Candidate{ID: pk, Score: float32(score)}
+			// Only eligible hits enter the heap. Once full, its worst hit is a
+			// bound even when a later match has the same score and a smaller ID.
+			if len(*h) == k && !worse((*h)[0], candidate) {
+				continue
+			}
+			if accept != nil {
+				ok, err := accept(pk)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					continue
+				}
+			}
 			if len(*h) < k {
-				h.push(model.Candidate{ID: pk, Score: float32(score)})
-			} else if float32(score) > (*h)[0].Score {
-				(*h)[0] = model.Candidate{ID: pk, Score: float32(score)}
+				h.push(candidate)
+			} else {
+				(*h)[0] = candidate
 				h.down(0, len(*h))
 			}
 		}
 	}
 
-	// 3. Convert to Result Slice (sorted descending)
+	// Pop worst first into the result in reverse order.
 	candidates := make([]model.Candidate, len(*h))
 	for i := len(*h) - 1; i >= 0; i-- {
 		candidates[i] = h.pop()
@@ -393,6 +419,10 @@ func (idx *MemoryIndex) Close() error {
 // candidateHeap is a min-heap of candidates by score.
 type candidateHeap []model.Candidate
 
+func worse(a, b model.Candidate) bool {
+	return a.Score < b.Score || (a.Score == b.Score && a.ID > b.ID)
+}
+
 func (h *candidateHeap) push(x model.Candidate) {
 	*h = append(*h, x)
 	h.up(len(*h) - 1)
@@ -413,7 +443,7 @@ func (h *candidateHeap) pop() model.Candidate {
 func (h *candidateHeap) up(j int) {
 	for {
 		i := (j - 1) / 2
-		if i == j || (*h)[j].Score >= (*h)[i].Score {
+		if i == j || !worse((*h)[j], (*h)[i]) {
 			break
 		}
 		(*h)[j], (*h)[i] = (*h)[i], (*h)[j]
@@ -429,10 +459,10 @@ func (h *candidateHeap) down(i0, n int) {
 			break
 		}
 		j := j1
-		if j2 := j1 + 1; j2 < n && (*h)[j2].Score < (*h)[j1].Score {
+		if j2 := j1 + 1; j2 < n && worse((*h)[j2], (*h)[j1]) {
 			j = j2
 		}
-		if (*h)[j].Score >= (*h)[i].Score {
+		if !worse((*h)[j], (*h)[i]) {
 			break
 		}
 		(*h)[i], (*h)[j] = (*h)[j], (*h)[i]

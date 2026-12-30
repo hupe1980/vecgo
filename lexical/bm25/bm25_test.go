@@ -161,3 +161,73 @@ func TestMemoryIndex_DeleteEfficiency(t *testing.T) {
 	res, _ = idx.Search(ctx, "gamma", 10)
 	assert.Len(t, res, 0)
 }
+
+func TestPostingOrderOnReuse(t *testing.T) {
+	idx := New()
+	for i, term := range []string{"a", "a b", "a"} {
+		assert.NoError(t, idx.Add(model.ID(i+1), term))
+	}
+	assert.NoError(t, idx.Delete(1))
+	for _, want := range [][]model.ID{{2, 3}, {2, 4, 3}} {
+		hits, err := idx.Search(t.Context(), "a b", 10)
+		assert.NoError(t, err)
+		var got []model.ID
+		for _, hit := range hits {
+			got = append(got, hit.ID)
+		}
+		assert.Equal(t, want, got)
+		assert.NoError(t, idx.Add(4, "a b"))
+	}
+	_, err := idx.Search(t.Context(), "a", -1)
+	assert.Error(t, err)
+}
+
+func TestFilteredRankingMatchesFullRanking(t *testing.T) {
+	idx := New()
+	ctx := t.Context()
+	for i := range 160 {
+		// Primary key order differs from posting order. Reuse slots to make
+		// equal-score winners appear on both sides of the heap boundary.
+		id := model.ID(160 - i)
+		assert.NoError(t, idx.Add(id, []string{"tea", "coffee tea", "tea tea", "tea milk"}[i%4]))
+	}
+	for i := range 20 {
+		assert.NoError(t, idx.Delete(model.ID(4*i+1)))
+		assert.NoError(t, idx.Add(model.ID(200+i), "tea"))
+	}
+	all, err := idx.Search(ctx, "tea coffee", 200)
+	assert.NoError(t, err)
+	for _, step := range []model.ID{1, 2, 7, 100, 300} {
+		for _, k := range []int{1, 5, 50, 180} {
+			want := make([]model.Candidate, 0, k)
+			for _, hit := range all {
+				if hit.ID%step == 0 {
+					want = append(want, hit)
+				}
+				if len(want) == k {
+					break
+				}
+			}
+			got, err := idx.SearchFiltered(ctx, "tea coffee", k, func(id model.ID) (bool, error) { return id%step == 0, nil })
+			assert.NoError(t, err)
+			assert.Equal(t, want, got, "step=%d k=%d", step, k)
+		}
+	}
+}
+
+func TestFilteredSkipsUncompetitiveHits(t *testing.T) {
+	idx := New()
+	for _, id := range []model.ID{4, 5, 6, 7, 1} {
+		assert.NoError(t, idx.Add(id, "tea"))
+	}
+	var checked []model.ID
+	got, err := idx.SearchFiltered(t.Context(), "tea", 1, func(id model.ID) (bool, error) {
+		checked = append(checked, id)
+		return id != 4, nil
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, []model.ID{4, 5, 1}, checked)
+	if assert.Len(t, got, 1) {
+		assert.Equal(t, model.ID(1), got[0].ID)
+	}
+}

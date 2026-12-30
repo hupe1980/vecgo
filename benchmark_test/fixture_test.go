@@ -76,7 +76,7 @@ var QuickFixtures = []FixtureConfig{
 // ============================================================================
 
 const (
-	fixtureBaseDir  = "testdata/fixtures"
+	fixtureBaseDir  = "testdata/fixtures-v4"
 	fixtureMetaFile = "fixture.meta"
 	queryFile       = "queries.bin"
 	groundTruthFile = "ground_truth.bin"
@@ -705,11 +705,8 @@ func OpenFixture(ctx context.Context, name string) (*vecgo.DB, error) {
 	}
 
 	dir := FixtureDir(name)
-	return vecgo.Open(ctx, vecgo.Local(dir),
-		vecgo.WithCompactionThreshold(math.MaxInt),
-		vecgo.WithFlushConfig(vecgo.FlushConfig{MaxMemTableSize: 64 << 20}),
-		vecgo.WithMemoryLimit(0),
-	)
+	return vecgo.Open(ctx, vecgo.Local(dir), vecgo.ReadOnly(), vecgo.WithMemoryLimit(0))
+
 }
 
 // ============================================================================

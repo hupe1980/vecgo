@@ -19,11 +19,26 @@
 
 # Go workspace file
 go.work
+/.venv/
 
 # Benchmark fixtures (generated, ~1GB)
 benchmark_test/testdata/
 
 TODO.md
 .DS_Store
-_prompts/
-FINDINGS.md
+
+# Internal architecture notes and roadmap
+/concepts/
+
+# GitHub Spec Kit, ThreatSpec and local feature specifications
+/.specify/
+/specs/
+/.agents/skills/speckit-*/
+/.claude/skills/speckit-*/
+
+# Local upstream reports
+/FEEDBACK_*.md
+
+# Local benchmark captures
+/benchmark_test/baseline.txt
+/benchmark_test/current.txt

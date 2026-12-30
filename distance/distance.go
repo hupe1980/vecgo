@@ -2,6 +2,7 @@ package distance
 
 import (
 	"fmt"
+	"math"
 	"slices"
 
 	"github.com/hupe1980/vecgo/internal/simd"
@@ -38,14 +39,27 @@ func Hamming(a, b []byte) float32 {
 }
 
 // NormalizeL2InPlace L2-normalizes v in place.
-// Returns false if v has zero L2 norm.
+// Returns false for zero or non-finite inputs.
 func NormalizeL2InPlace(v []float32) bool {
 	if len(v) == 0 {
 		return false
 	}
 	norm2 := simd.Dot(v, v)
-	if norm2 == 0 {
-		return false
+	// Squaring finite float32 values can overflow or lose precision in the
+	// subnormal range. Recompute just these norms with a wider accumulator.
+	if !(norm2 >= 0x1p-126 && norm2 <= math.MaxFloat32) {
+		var sum float64
+		for _, x := range v {
+			sum += float64(x) * float64(x)
+		}
+		if sum == 0 || math.IsNaN(sum) || math.IsInf(sum, 0) {
+			return false
+		}
+		inv := 1 / math.Sqrt(sum)
+		for i, x := range v {
+			v[i] = float32(float64(x) * inv)
+		}
+		return true
 	}
 	inv := 1 / simd.Sqrt(norm2)
 	simd.ScaleInPlace(v, inv)
@@ -53,7 +67,7 @@ func NormalizeL2InPlace(v []float32) bool {
 }
 
 // NormalizeL2Copy returns a normalized copy of src.
-// Returns false if src has zero L2 norm.
+// Returns false for zero or non-finite inputs.
 func NormalizeL2Copy(src []float32) ([]float32, bool) {
 	dst := slices.Clone(src)
 	if !NormalizeL2InPlace(dst) {

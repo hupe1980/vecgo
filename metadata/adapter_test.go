@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"math"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -43,16 +44,18 @@ func TestFromAny(t *testing.T) {
 		}
 	})
 
-	t.Run("Uint64 Range", func(t *testing.T) {
-		// Code seems to restrict uint64 to uint32 range
-		v, err := FromAny(uint64(math.MaxUint32))
-		assert.NoError(t, err)
-		assert.Equal(t, int64(math.MaxUint32), v.I64)
-
-		// This should fail based on implementation
-		_, err = FromAny(uint64(math.MaxUint32 + 1))
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "out of range")
+	t.Run("unsigned bounds", func(t *testing.T) {
+		for _, n := range []uint64{math.MaxUint32, 1 << 32, math.MaxInt64} {
+			v, err := FromAny(n)
+			require.NoError(t, err)
+			require.Equal(t, Int(int64(n)), v)
+		}
+		_, err := FromAny(uint64(math.MaxInt64) + 1)
+		require.ErrorContains(t, err, "out of range")
+		if strconv.IntSize == 64 {
+			_, err = FromMap(map[string]any{"account": ^uint(0)})
+			require.ErrorContains(t, err, "account")
+		}
 	})
 
 	t.Run("Slices", func(t *testing.T) {
@@ -113,18 +116,18 @@ func TestFromAny(t *testing.T) {
 		_, err := FromAny(make(chan int))
 		assert.Error(t, err)
 
-		_, err = FromAny([]byte("bytes")) // bytes treat as unsupported currently?
+		_, err = FromAny([]byte("bytes"))
 		assert.Error(t, err)
 	})
 }
 
-func TestDocumentFromAny(t *testing.T) {
+func TestFromMap(t *testing.T) {
 	t.Run("Success", func(t *testing.T) {
 		m := map[string]any{
 			"i": 123,
 			"s": "foo",
 		}
-		doc, err := DocumentFromAny(m)
+		doc, err := FromMap(m)
 		require.NoError(t, err)
 		assert.Equal(t, Int(123), doc["i"])
 		assert.Equal(t, String("foo"), doc["s"])
@@ -134,7 +137,7 @@ func TestDocumentFromAny(t *testing.T) {
 		m := map[string]any{
 			"bad": make(chan int),
 		}
-		_, err := DocumentFromAny(m)
+		_, err := FromMap(m)
 		assert.Error(t, err)
 	})
 }

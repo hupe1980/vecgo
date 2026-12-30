@@ -55,45 +55,6 @@ func TestJSONSerialization(t *testing.T) {
 	})
 }
 
-func TestNewValue(t *testing.T) {
-	tests := []struct {
-		input    interface{}
-		expected Value
-		error    bool
-	}{
-		{nil, Null(), false},
-		{int(1), Int(1), false},
-		{int8(1), Int(1), true},  // Unsupported
-		{int16(1), Int(1), true}, // Unsupported
-		{int32(1), Int(1), true}, // Unsupported
-		{int64(1), Int(1), false},
-		{uint(1), Int(1), true},          // Unsupported
-		{float32(1.5), Float(1.5), true}, // Unsupported
-		{float64(1.5), Float(1.5), false},
-		{"string", String("string"), false},
-		{true, Bool(true), false},
-		{[]interface{}{1, "a"}, Array([]Value{Int(1), String("a")}), false},
-		{struct{}{}, Value{}, true}, // Unsupported
-	}
-
-	for _, tt := range tests {
-		got, err := NewValue(tt.input)
-		if tt.error {
-			assert.Error(t, err)
-		} else {
-			require.NoError(t, err)
-			if tt.expected.Kind == KindString {
-				assert.Equal(t, tt.expected.StringValue(), got.StringValue())
-			} else if tt.expected.Kind == KindArray {
-				// Approximate check
-				assert.Equal(t, tt.expected.Kind, got.Kind)
-			} else {
-				assert.Equal(t, tt.expected, got)
-			}
-		}
-	}
-}
-
 func TestCloneIfNeeded(t *testing.T) {
 	assert.Nil(t, CloneIfNeeded(nil))
 	assert.Nil(t, CloneIfNeeded(Metadata{}))

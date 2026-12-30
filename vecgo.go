@@ -2,6 +2,7 @@ package vecgo
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -14,8 +15,7 @@ import (
 	"github.com/hupe1980/vecgo/model"
 )
 
-// DB is the main entry point for the vector database.
-// It wraps the internal engine and provides a high-level API.
+// DB is an open vector index. Close it when all readers and writers are done.
 type DB struct {
 	*engine.Engine
 }
@@ -33,7 +33,7 @@ func (b localBackend) open(ctx context.Context, opts ...Option) (*engine.Engine,
 	return engine.OpenLocal(ctx, string(b), opts...)
 }
 
-// remoteBackend is a remote BlobStore backend (S3, GCS, Azure, etc.).
+// remoteBackend is a remote BlobStore backend (S3, MinIO or a custom BlobStore).
 type remoteBackend struct {
 	store blobstore.BlobStore
 }
@@ -42,42 +42,23 @@ func (b remoteBackend) open(ctx context.Context, opts ...Option) (*engine.Engine
 	return engine.OpenRemote(ctx, b.store, opts...)
 }
 
-// Local creates a local filesystem backend.
-//
-// Example:
-//
-//	ctx := context.Background()
-//	db, _ := vecgo.Open(ctx, vecgo.Local("./data"), vecgo.Create(128, vecgo.MetricL2))
+// Local opens storage under path. Use a separate directory for each index.
 func Local(path string) Backend {
 	return localBackend(path)
 }
 
-// Remote creates a remote storage backend (S3, GCS, Azure, etc.).
-//
-// Example:
-//
-//	s3Store, _ := s3.New(ctx, "my-bucket")
-//	db, _ := vecgo.Open(ctx, vecgo.Remote(s3Store), vecgo.WithCacheDir("/fast/nvme"))
+// Remote uses a blob store and a disposable local cache.
 func Remote(store blobstore.BlobStore) Backend {
 	return remoteBackend{store: store}
 }
 
-// Open opens or creates a vector database with the given backend.
-// The context is used for initialization I/O and can be used for timeouts.
-//
-// For new indexes, use the Create option:
-//
-//	ctx := context.Background()
-//	db, _ := vecgo.Open(ctx, vecgo.Local("./data"), vecgo.Create(128, vecgo.MetricL2))
-//
-// For existing indexes, dimension and metric are loaded from the manifest:
-//
-//	db, _ := vecgo.Open(ctx, vecgo.Local("./data"))
-//
-// For cloud storage:
-//
-//	db, _ := vecgo.Open(ctx, vecgo.Remote(s3Store))
+// Open opens a database. Supply Create for a new index. Existing indexes
+// load their dimension and metric from storage. Use one writer per index
+// and check Commit before acknowledging writes.
 func Open(ctx context.Context, backend Backend, opts ...Option) (*DB, error) {
+	if backend == nil {
+		return nil, fmt.Errorf("%w: missing backend", ErrInvalidArgument)
+	}
 	e, err := backend.open(ctx, opts...)
 	if err != nil {
 		return nil, err
@@ -85,25 +66,12 @@ func Open(ctx context.Context, backend Backend, opts ...Option) (*DB, error) {
 	return &DB{Engine: e}, nil
 }
 
-// InsertRecord inserts a record built with the fluent RecordBuilder API.
-//
-// Example:
-//
-//	rec := vecgo.NewRecord(vec).
-//	    WithMetadata("category", metadata.String("tech")).
-//	    WithPayload(jsonData).
-//	    Build()
-//	id, err := db.InsertRecord(ctx, rec)
+// InsertRecord inserts a record and returns its assigned ID.
 func (db *DB) InsertRecord(ctx context.Context, rec Record) (ID, error) {
 	return db.Insert(ctx, rec.Vector, rec.Metadata, rec.Payload)
 }
 
-// BatchInsertRecords inserts multiple records in a single batch.
-//
-// Example:
-//
-//	records := []vecgo.Record{rec1, rec2, rec3}
-//	ids, err := db.BatchInsertRecords(ctx, records)
+// BatchInsertRecords inserts records in input order.
 func (db *DB) BatchInsertRecords(ctx context.Context, records []Record) ([]ID, error) {
 	vectors := make([][]float32, len(records))
 	mds := make([]metadata.Document, len(records))
@@ -118,25 +86,8 @@ func (db *DB) BatchInsertRecords(ctx context.Context, records []Record) ([]ID, e
 	return db.BatchInsert(ctx, vectors, mds, payloads)
 }
 
-// Vacuum removes old manifest versions and their orphaned segments based on
-// the RetentionPolicy configured via WithRetentionPolicy().
-//
-// This reclaims disk space from:
-//   - Old manifest versions (beyond KeepVersions or KeepDuration)
-//   - Segments no longer referenced by any retained manifest
-//
-// Time-travel queries to vacuumed versions will fail.
-//
-// Safe to call periodically (e.g., daily cron job). No-op if no retention policy is set.
-//
-// Example:
-//
-//	// Configure retention when opening
-//	policy := vecgo.RetentionPolicy{KeepVersions: 10}
-//	db, _ := vecgo.Open(ctx, vecgo.Local("./data"), vecgo.WithRetentionPolicy(policy))
-//
-//	// Later, reclaim space from expired versions
-//	err := db.Vacuum(ctx)
+// Vacuum removes expired versions and unreferenced segments. Coordinate
+// cleanup with readers that may still use those versions.
 func (db *DB) Vacuum(ctx context.Context) error {
 	return db.Engine.Vacuum(ctx)
 }
@@ -156,6 +107,18 @@ type Candidate = model.Candidate
 // Record represents a single item to be inserted.
 type Record = model.Record
 
+// WriteBatch groups inserts and deletes for ApplyBatch.
+type WriteBatch = engine.WriteBatch
+
+// NewWriteBatch creates an empty batch.
+func NewWriteBatch() *WriteBatch { return engine.NewWriteBatch() }
+
+// ScanOption configures a record scan.
+type ScanOption = engine.ScanOption
+
+// WithScanFilter restricts a scan to records satisfying f.
+func WithScanFilter(f *metadata.Filter) ScanOption { return engine.WithScanFilter(f) }
+
 // Metric defines the distance comparison type.
 type Metric = distance.Metric
 
@@ -164,6 +127,9 @@ type QuantizationType = quantization.Type
 
 // Public error taxonomy (re-exported from engine).
 var (
+	// ErrPublicationUnknown requires reopening and checking the selected version before retrying.
+	ErrPublicationUnknown = engine.ErrPublicationUnknown
+	ErrNotFound           = engine.ErrNotFound
 	ErrClosed             = engine.ErrClosed
 	ErrInvalidArgument    = engine.ErrInvalidArgument
 	ErrCorrupt            = engine.ErrCorrupt
@@ -172,7 +138,6 @@ var (
 	ErrReadOnly           = engine.ErrReadOnly
 )
 
-// Re-export Option constructors
 var (
 	WithDiskANNThreshold    = engine.WithDiskANNThreshold
 	WithCompactionThreshold = engine.WithCompactionThreshold
@@ -186,16 +151,12 @@ const (
 
 	QuantizationTypeNone   = quantization.TypeNone
 	QuantizationTypePQ     = quantization.TypePQ
-	QuantizationTypeOPQ    = quantization.TypeOPQ
 	QuantizationTypeSQ8    = quantization.TypeSQ8
-	QuantizationTypeBQ     = quantization.TypeBQ
 	QuantizationTypeRaBitQ = quantization.TypeRaBitQ
 	QuantizationTypeINT4   = quantization.TypeINT4
 )
 
-// Create returns an Option that specifies creating a new index with the given dimension and metric.
-// Use this when creating a new index for the first time.
-// If omitted, vecgo will attempt to open an existing index and read dim/metric from the manifest.
+// Create sets the dimension and metric for a new index.
 func Create(dim int, metric Metric) Option {
 	return func(e *engine.Engine) {
 		engine.WithDimension(dim)(e)
@@ -203,21 +164,12 @@ func Create(dim int, metric Metric) Option {
 	}
 }
 
-// WithCacheDir sets the local directory for caching remote data.
-// Only applicable when using Remote() backend. Defaults to os.TempDir()/vecgo-cache-<random>.
+// WithCacheDir sets the parent directory for a remote handle’s temporary cache.
 func WithCacheDir(dir string) Option {
 	return engine.WithCacheDir(dir)
 }
 
-// ReadOnly puts the engine in read-only mode.
-// In this mode:
-//   - Insert/Delete operations return ErrReadOnly
-//   - No local state is required (pure memory cache)
-//   - Ideal for stateless serverless search nodes
-//
-// Example:
-//
-//	db, _ := vecgo.Open(ctx, vecgo.Remote(s3Store), vecgo.ReadOnly())
+// ReadOnly rejects writes and maintenance. Remote reads may use local scratch space.
 func ReadOnly() Option {
 	return engine.ReadOnly()
 }
@@ -235,7 +187,8 @@ func WithSchema(schema metadata.Schema) Option {
 // SearchOption configures a search query.
 type SearchOption = func(*model.SearchOptions)
 
-// WithRefineFactor sets the refinement factor for reranking.
+// WithRefineFactor multiplies the candidate count before reranking.
+// Use a finite value of at least one. Larger values increase search work.
 func WithRefineFactor(factor float32) SearchOption {
 	return engine.WithRefineFactor(factor)
 }
@@ -245,44 +198,13 @@ func WithFilter(filter *metadata.FilterSet) SearchOption {
 	return engine.WithFilter(filter)
 }
 
-// WithPreFilter forces pre-filtering (or post-filtering if false).
-func WithPreFilter(preFilter bool) SearchOption {
-	return engine.WithPreFilter(preFilter)
+// WithExact scores every eligible vector at full precision.
+func WithExact() SearchOption {
+	return func(o *model.SearchOptions) { o.Exact = true }
 }
 
-// WithSelectivityCutoff sets the selectivity threshold above which HNSW with
-// post-filtering is preferred over bitmap-based brute-force search.
-//
-// When a filter matches more than this percentage of documents in a segment,
-// the engine skips expensive bitmap materialization and uses HNSW traversal
-// with post-filtering instead. This is faster because bitmap overhead dominates
-// at high selectivity.
-//
-// Default: 0.30 (30%) - based on benchmark analysis
-// Range: 0.0 - 1.0
-// - Lower values (e.g., 0.1): More aggressive HNSW usage
-// - Higher values (e.g., 0.5): More bitmap brute-force usage
-// - 0: Uses adaptive heuristic based on k and absolute match count
-//
-// Example:
-//
-//	// Use HNSW when filter matches >20% of documents
-//	results, _ := db.Search(ctx, query, 10,
-//	    vecgo.WithFilter(filter),
-//	    vecgo.WithSelectivityCutoff(0.20))
-func WithSelectivityCutoff(cutoff float64) SearchOption {
-	return func(o *model.SearchOptions) {
-		o.SelectivityCutoff = cutoff
-	}
-}
-
-// WithoutData disables automatic retrieval of metadata and payload.
-// By default, search returns metadata and payload for each result.
-// Use this option for high-throughput scenarios where only IDs and scores are needed.
-//
-// Example:
-//
-//	results, _ := db.Search(ctx, query, 10, vecgo.WithoutData())
+// WithoutData omits metadata and payload. Add WithMetadata or WithPayload
+// after it to include only the selected column.
 func WithoutData() SearchOption {
 	return func(o *model.SearchOptions) {
 		o.IncludeMetadata = false
@@ -291,16 +213,8 @@ func WithoutData() SearchOption {
 	}
 }
 
-// WithStats enables collection of detailed query execution statistics.
-// Pass a pointer to a QueryStats struct that will be populated after the query.
-// Use this for query debugging, performance analysis, and cost estimation.
-//
-// Example:
-//
-//	stats := &vecgo.QueryStats{}
-//	results, _ := db.Search(ctx, query, 10, vecgo.WithStats(stats))
-//	fmt.Println(stats.Explain()) // Human-readable explanation
-//	fmt.Printf("Distance computations: %d\n", stats.DistanceComputations)
+// WithStats writes execution details to stats. Give each concurrent query
+// its own destination. Use QueryStats.Explain for a readable summary.
 func WithStats(stats *QueryStats) SearchOption {
 	return func(o *model.SearchOptions) {
 		o.Stats = stats
@@ -314,22 +228,17 @@ type QueryStats = model.QueryStats
 // SegmentQueryStats contains execution statistics for a single segment.
 type SegmentQueryStats = model.SegmentQueryStats
 
-// WithVector requests the vector to be returned in the search results.
-// Vectors are NOT included by default due to their large size.
+// WithVector includes the vector in each result. Vectors are omitted by default.
 func WithVector() SearchOption {
 	return engine.WithVector()
 }
 
-// WithMetadata requests metadata to be returned in the search results.
-// Metadata IS included by default. Use WithoutData() to exclude all, then
-// selectively include what you need with WithMetadata(), WithPayload(), etc.
+// WithMetadata includes metadata in results. Enabled by default.
 func WithMetadata() SearchOption {
 	return engine.WithMetadata()
 }
 
-// WithPayload requests payload to be returned in the search results.
-// Payload IS included by default. Use WithoutData() to exclude all, then
-// selectively include what you need with WithMetadata(), WithPayload(), etc.
+// WithPayload includes payloads in results. Enabled by default.
 func WithPayload() SearchOption {
 	return engine.WithPayload()
 }
@@ -353,16 +262,8 @@ type RetentionPolicy = engine.RetentionPolicy
 // VacuumStats holds results of the vacuum operation.
 type VacuumStats = engine.VacuumStats
 
-// WithRetentionPolicy sets the retention policy for time-travel versioning.
-// Old manifests and their orphaned segments are removed by Vacuum() based on this policy.
-//
-// Example:
-//
-//	policy := vecgo.RetentionPolicy{
-//	    KeepVersions: 10,                    // Keep last 10 versions
-//	    KeepDuration: 7 * 24 * time.Hour,    // OR keep 7 days of history
-//	}
-//	db, _ := vecgo.Open(ctx, vecgo.Local("./data"), vecgo.WithRetentionPolicy(policy))
+// WithRetentionPolicy configures which versions Vacuum keeps.
+// The zero policy retains all published versions.
 func WithRetentionPolicy(p RetentionPolicy) Option {
 	return engine.WithRetentionPolicy(p)
 }
@@ -377,7 +278,8 @@ func WithCompactionConfig(cfg CompactionConfig) Option {
 	return engine.WithCompactionConfig(cfg)
 }
 
-// WithLexicalIndex sets the lexical index and the metadata field to index.
+// WithLexicalIndex indexes a string field for HybridSearch. Supply a fresh
+// index per handle. Open rebuilds it from live records.
 func WithLexicalIndex(idx lexical.Index, field string) Option {
 	return engine.WithLexicalIndex(idx, field)
 }
@@ -397,14 +299,14 @@ func WithBlockCacheSize(size int64) Option {
 	return engine.WithBlockCacheSize(size)
 }
 
-// WithMemoryLimit sets the memory limit for the engine in bytes.
-// If set to 0, memory is unlimited (no backpressure).
-// Default is 1GB.
+// WithMemoryLimit sets the managed memory budget in bytes. The default is
+// 1 GiB. Zero disables the budget. Total process memory can be higher.
 func WithMemoryLimit(bytes int64) Option {
 	return engine.WithMemoryLimit(bytes)
 }
 
-// WithNProbes sets the number of probes for the search.
+// WithNProbes sets the search budget for graph or partition searches.
+// Zero uses the engine default. Exact scans ignore this option.
 func WithNProbes(n int) SearchOption {
 	return engine.WithNProbes(n)
 }
@@ -419,30 +321,14 @@ func WithMetric(m Metric) Option {
 	return engine.WithMetric(m)
 }
 
-// WithTimestamp opens the database at the state closest to the given time (Time-Travel).
-// This enables querying historical data states without loading the latest version.
-//
-// Example:
-//
-//	// Query the database as it was yesterday
-//	yesterday := time.Now().Add(-24 * time.Hour)
-//	db, err := vecgo.Open(ctx, vecgo.Local("./data"), vecgo.WithTimestamp(yesterday))
-//
-// Note: The database must have been committed at least once at or before the given timestamp.
-// If no version exists at or before the timestamp, an error is returned.
+// WithTimestamp opens the latest retained version at or before t for reading.
+// Open fails if there is no such version.
 func WithTimestamp(t time.Time) Option {
 	return engine.WithTimestamp(t)
 }
 
-// WithVersion opens the database at a specific manifest version ID (Time-Travel).
-// Version IDs are monotonically increasing and assigned on each Commit().
-//
-// Example:
-//
-//	// Open at version 42
-//	db, err := vecgo.Open(ctx, vecgo.Local("./data"), vecgo.WithVersion(42))
-//
-// Use Stats().ManifestID to get the current version ID after opening.
+// WithVersion opens a retained manifest for reading. Use Stats().ManifestID
+// to identify the published version of an open handle.
 func WithVersion(v uint64) Option {
 	return engine.WithVersion(v)
 }

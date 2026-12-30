@@ -23,14 +23,14 @@ func TestBinaryRoundTrip(t *testing.T) {
 			{
 				ID:       1,
 				Level:    0,
-				RowCount: 10,
-				Size:     1024,
-				MinID:    1,
-				MaxID:    10,
-				Path:     "segment_1.bin",
+				RowCount: 10, Deleted: []uint32{1, 8}, HasPayload: true,
+				Size:  1024,
+				MinID: 1,
+				MaxID: 10,
+				Path:  "segment_1.bin",
 			},
 		},
-		PKIndex: PKIndexInfo{Path: "pk.idx"},
+		MaxID: 42,
 	}
 
 	var buf bytes.Buffer
@@ -58,7 +58,9 @@ func TestBinaryRoundTrip(t *testing.T) {
 		assert.Equal(t, model.ID(10), s.MaxID)
 		assert.Equal(t, "segment_1.bin", s.Path)
 	}
-	assert.Equal(t, "pk.idx", m2.PKIndex.Path)
+	assert.Equal(t, m.MaxID, m2.MaxID)
+	assert.Equal(t, m.Segments[0].Deleted, m2.Segments[0].Deleted)
+	assert.True(t, m2.Segments[0].HasPayload)
 }
 
 func TestBinaryRoundTrip_WithStats(t *testing.T) {
@@ -119,7 +121,7 @@ func TestBinaryRoundTrip_WithStats(t *testing.T) {
 				Stats:    nil, // Test nil stats
 			},
 		},
-		PKIndex: PKIndexInfo{Path: "pk.idx"},
+		MaxID: 42,
 	}
 
 	var buf bytes.Buffer

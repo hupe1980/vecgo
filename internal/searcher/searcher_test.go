@@ -18,7 +18,6 @@ func TestSearcher_Lifecycle(t *testing.T) {
 
 	s.Heap.Push(InternalCandidate{Score: 0.5, RowID: 5})
 
-	s.ScratchMap[model.ID(123)] = 0.99
 	s.OpsPerformed = 50
 
 	// Add something to ScratchResults manually to test clearing
@@ -53,9 +52,6 @@ func TestSearcher_Lifecycle(t *testing.T) {
 	if s.Heap.Len() != 0 {
 		t.Error("Heap not cleared")
 	}
-	if len(s.ScratchMap) != 0 {
-		t.Error("ScratchMap not cleared")
-	}
 	if s.OpsPerformed != 0 {
 		t.Error("OpsPerformed not cleared")
 	}
@@ -89,16 +85,11 @@ func TestSearcher_Reset_AllFields(t *testing.T) {
 	s.Candidates.PushItem(PriorityQueueItem{Distance: 1.0, Node: 1})
 	s.ScratchCandidates.PushItem(PriorityQueueItem{Distance: 2.0, Node: 2})
 	s.Heap.Push(InternalCandidate{Score: 0.5, RowID: 5})
-	s.ScratchMap[model.ID(123)] = 0.99
 	s.ScratchResults = append(s.ScratchResults, PriorityQueueItem{Distance: 1.0, Node: 1})
 	s.Results = append(s.Results, model.Candidate{Score: 1.0})
-	s.CandidateBuffer = append(s.CandidateBuffer, InternalCandidate{Score: 2.0})
 	s.ModelScratch = append(s.ModelScratch, model.Candidate{Score: 3.0})
 	s.ScratchIDs = append(s.ScratchIDs, 100)
 	s.ScratchForeignIDs = append(s.ScratchForeignIDs, model.ID(200))
-	s.ParallelResults = append(s.ParallelResults, InternalCandidate{Score: 4.0})
-	s.ParallelSlices = append(s.ParallelSlices, []InternalCandidate{{Score: 5.0}})
-	s.SegmentFilters = append(s.SegmentFilters, "filter")
 	s.OpsPerformed = 100
 
 	// Reset
@@ -117,17 +108,11 @@ func TestSearcher_Reset_AllFields(t *testing.T) {
 	if s.Heap.Len() != 0 {
 		t.Error("Heap not cleared")
 	}
-	if len(s.ScratchMap) != 0 {
-		t.Error("ScratchMap not cleared")
-	}
 	if len(s.ScratchResults) != 0 {
 		t.Error("ScratchResults not cleared")
 	}
 	if len(s.Results) != 0 {
 		t.Error("Results not cleared")
-	}
-	if len(s.CandidateBuffer) != 0 {
-		t.Error("CandidateBuffer not cleared")
 	}
 	if len(s.ModelScratch) != 0 {
 		t.Error("ModelScratch not cleared")
@@ -137,15 +122,6 @@ func TestSearcher_Reset_AllFields(t *testing.T) {
 	}
 	if len(s.ScratchForeignIDs) != 0 {
 		t.Error("ScratchForeignIDs not cleared")
-	}
-	if len(s.ParallelResults) != 0 {
-		t.Error("ParallelResults not cleared")
-	}
-	if len(s.ParallelSlices) != 0 {
-		t.Error("ParallelSlices not cleared")
-	}
-	if len(s.SegmentFilters) != 0 {
-		t.Error("SegmentFilters not cleared")
 	}
 	if s.OpsPerformed != 0 {
 		t.Error("OpsPerformed not cleared")

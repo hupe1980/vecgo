@@ -154,29 +154,11 @@ func ValidateRecall(b *testing.B, db *vecgo.DB, queries [][]float32, k int, filt
 			results, err = db.Search(ctx, queries[i], k, vecgo.WithoutData())
 		}
 		if err != nil {
-			continue
+			b.Fatal(err)
 		}
-		sumRecall += recallAtKWithIDs(results, groundTruth[i])
+		sumRecall += recallAtK(results, groundTruth[i])
 	}
 	b.ReportMetric(sumRecall/float64(numSamples), "recall@10")
-}
-
-// recallAtKWithIDs computes recall given results and ground truth IDs.
-func recallAtKWithIDs(results []model.Candidate, truth []model.ID) float64 {
-	if len(truth) == 0 {
-		return 0
-	}
-	set := make(map[model.ID]struct{}, len(truth))
-	for _, pk := range truth {
-		set[pk] = struct{}{}
-	}
-	var hit int
-	for _, c := range results {
-		if _, ok := set[c.ID]; ok {
-			hit++
-		}
-	}
-	return float64(hit) / float64(len(truth))
 }
 
 // BenchmarkSetup holds reusable benchmark setup.

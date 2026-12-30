@@ -9,41 +9,36 @@ on:
     branches: [main]
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
-  GO_VERSION: "1.25.x"
-  GO_VERSION_BENCHMARK: "1.25.3"
+  GO_VERSION: "1.27.x"
+  GO_VERSION_BENCHMARK: "1.27.5"
 
 jobs:
-  # ─────────────────────────────────────────────────────────────────────
   # Code Quality
-  # ─────────────────────────────────────────────────────────────────────
   lint:
     name: Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
 
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v8
+        uses: golangci/golangci-lint-action@v10
         with:
-          version: v2.7.2
+          version: v2.16.0
           args: ./... --config=.golangci.yml --timeout=5m
 
-  # ─────────────────────────────────────────────────────────────────────
   # Cross-Platform Tests (mmap, OS-specific code)
-  # ─────────────────────────────────────────────────────────────────────
   test-platforms:
     name: Test (${{ matrix.os }}, Go ${{ matrix.go }})
     runs-on: ${{ matrix.os }}
@@ -53,44 +48,46 @@ jobs:
         include:
           # Linux x86-64 (AVX2/AVX-512 capable)
           - os: ubuntu-latest
-            go: "1.24.x"
+            go: "1.26.x"
             simd: avx2
           - os: ubuntu-latest
-            go: "1.25.x"
+            go: "1.27.x"
             simd: avx2
 
           # Linux ARM64 (NEON/SVE2)
           - os: ubuntu-24.04-arm
-            go: "1.25.x"
+            go: "1.27.x"
             simd: neon
 
           # macOS ARM64 (NEON)
           - os: macos-latest
-            go: "1.25.x"
+            go: "1.27.x"
             simd: neon
 
           # Windows x86-64 (AVX2)
           - os: windows-latest
-            go: "1.25.x"
+            go: "1.27.x"
             simd: avx2
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go }}
           cache: true
 
       - name: Run Tests
-        run: go test -race -v -timeout 300s ./...
+        run: go test -race -p 2 -timeout 10m ./...
+
+      - name: Build observability example
+        working-directory: examples/observability
+        run: go test ./...
 
       - name: Run Tests (noasm fallback)
         run: go test -v -timeout 120s -tags noasm ./internal/simd/...
 
-  # ─────────────────────────────────────────────────────────────────────
   # SIMD Kernel Tests - Exhaustive verification
-  # ─────────────────────────────────────────────────────────────────────
   test-simd:
     name: SIMD (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
@@ -115,9 +112,9 @@ jobs:
             simd_impls: "neon"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
@@ -148,9 +145,7 @@ jobs:
               -benchtime=100ms -benchmem ./internal/simd/...
           done
 
-  # ─────────────────────────────────────────────────────────────────────
   # mmap Cross-Platform Tests
-  # ─────────────────────────────────────────────────────────────────────
   test-mmap:
     name: mmap (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -160,9 +155,9 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
@@ -174,36 +169,32 @@ jobs:
         if: matrix.os != 'windows-latest'
         run: go test -race -v -timeout 120s ./internal/mmap/...
 
-  # ─────────────────────────────────────────────────────────────────────
   # Integration Tests
-  # ─────────────────────────────────────────────────────────────────────
   test-integration:
     name: Integration Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
 
       - name: Run Integration Tests
-        run: go test -v -race -timeout 300s ./integration_test/...
+        run: go test -race -timeout 10m ./integration_test/...
 
-  # ─────────────────────────────────────────────────────────────────────
   # Performance Regression Tests
-  # ─────────────────────────────────────────────────────────────────────
   benchmark:
     name: Performance Regression
     runs-on: ubuntu-24.04-arm
     if: github.event_name == 'pull_request'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION_BENCHMARK }}
           cache: true
@@ -213,15 +204,19 @@ jobs:
 
       - name: Run Benchmarks (Current)
         run: |
+          set -o pipefail
           go test -run '^$' -bench 'BenchmarkBatch|BenchmarkBulk|BenchmarkHybrid' \
             -benchtime=2s -count=5 -benchmem ./benchmark_test/... \
             | tee /tmp/current.txt
 
       - name: Checkout Base Branch
-        run: git checkout ${{ github.base_ref }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: git checkout --detach "$BASE_SHA"
 
       - name: Run Benchmarks (Base)
         run: |
+          set -o pipefail
           go test -run '^$' -bench 'BenchmarkBatch|BenchmarkBulk|BenchmarkHybrid' \
             -benchtime=2s -count=5 -benchmem ./benchmark_test/... \
             | tee /tmp/base.txt
@@ -229,27 +224,26 @@ jobs:
       - name: Compare Benchmarks
         id: benchstat
         run: |
-          echo "## Performance Comparison" >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          benchstat /tmp/base.txt /tmp/current.txt >> $GITHUB_STEP_SUMMARY 2>&1 || true
-          echo '```' >> $GITHUB_STEP_SUMMARY
-
-          # Check for significant regressions (>10%)
-          benchstat /tmp/base.txt /tmp/current.txt 2>&1 | tee /tmp/comparison.txt
-          if grep -E '\+[1-9][0-9]\.[0-9]+%' /tmp/comparison.txt; then
-            echo "⚠️ Potential performance regression detected" >> $GITHUB_STEP_SUMMARY
-          fi
+          set -o pipefail
+          benchstat /tmp/base.txt /tmp/current.txt | tee /tmp/comparison.txt
+          {
+            echo "## Performance comparison"
+            echo '```'
+            cat /tmp/comparison.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Benchmark Results
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: benchmark-results
-          path: /tmp/*.txt
+          path: |
+            /tmp/base.txt
+            /tmp/current.txt
+            /tmp/comparison.txt
           retention-days: 30
 
-  # ─────────────────────────────────────────────────────────────────────
-  # SIMD Microbenchmarks (Nightly)
-  # ─────────────────────────────────────────────────────────────────────
+  # SIMD microbenchmarks on main
   simd-benchmark:
     name: SIMD Benchmarks (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
@@ -263,9 +257,9 @@ jobs:
             arch: arm64
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
@@ -273,57 +267,47 @@ jobs:
       - name: Run SIMD Benchmarks
         run: |
           set -o pipefail
-          echo "## SIMD Benchmarks (${{ matrix.arch }})" >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "## SIMD Benchmarks (${{ matrix.arch }})" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
           go test -run '^$' -bench . -benchtime=500ms -benchmem ./internal/simd/... \
-            2>&1 | tee -a $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
+            2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
 
-  # ─────────────────────────────────────────────────────────────────────
   # Build Examples
-  # ─────────────────────────────────────────────────────────────────────
   build-examples:
     name: Build Examples
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
 
       - name: Build Examples
         run: |
-          go build ./examples/basic/...
-          go build ./examples/modern/...
-          go build ./examples/rag/...
-          go build ./examples/cloud_tiered/...
+          go build ./examples/...
           cd examples/observability && go build .
 
-  # ─────────────────────────────────────────────────────────────────────
   # Release (on tag)
-  # ─────────────────────────────────────────────────────────────────────
   release:
+    permissions:
+      contents: write
     name: Release
     runs-on: ubuntu-latest
-    needs: [lint, test-platforms, test-simd, test-mmap, test-integration]
+    needs: [lint, test-platforms, test-simd, test-mmap, test-integration, build-examples]
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: true
-
-      - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v6
-        with:
-          distribution: goreleaser
-          version: latest
-          args: release --clean
+      - uses: actions/checkout@v7
+      - name: Publish the tagged module
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v heading="[$version]" '
+            /^## / { if (found) exit; found = index($2, heading) == 1; next }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          test -s "$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"

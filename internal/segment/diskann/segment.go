@@ -1,21 +1,18 @@
 package diskann
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"math"
-	"sync"
 	"unsafe"
 
 	"github.com/hupe1980/vecgo/blobstore"
 	"github.com/hupe1980/vecgo/distance"
 	"github.com/hupe1980/vecgo/internal/cache"
 	"github.com/hupe1980/vecgo/internal/hash"
-	imetadata "github.com/hupe1980/vecgo/internal/metadata"
 	"github.com/hupe1980/vecgo/internal/quantization"
 	"github.com/hupe1980/vecgo/internal/searcher"
 	"github.com/hupe1980/vecgo/internal/segment"
@@ -40,7 +37,6 @@ type Segment struct {
 
 	// Metadata
 	metadataOffsets []uint64
-	index           *imetadata.UnifiedIndex
 
 	// Payload
 	payloadCount   uint32
@@ -99,8 +95,6 @@ func Open(ctx context.Context, blob blobstore.Blob, opts ...Option) (*Segment, e
 			return nil, err
 		}
 	}
-	// If not mappable, we default to Lazy Loading (data = nil).
-	// We no longer read the entire file into memory.
 
 	s := &Segment{
 		blob: blob,
@@ -163,14 +157,31 @@ func (s *Segment) load(ctx context.Context) error {
 	}
 
 	if s.verifyChecksum && s.header.Checksum != 0 {
-		// Verify checksum (CRC32C of body)
-		// Only verify if we have data in memory or if explicitly requested (TODO: streaming check)
-		if len(s.data) > HeaderSize {
-			body := s.data[HeaderSize:]
-			sum := hash.CRC32C(body)
-			if sum != s.header.Checksum {
-				return fmt.Errorf("checksum mismatch: expected %x, got %x", s.header.Checksum, sum)
+		var sum uint32
+		if s.data != nil {
+			sum = hash.CRC32C(s.data[HeaderSize:])
+		} else {
+			size := s.blob.Size() - HeaderSize
+			if size < 0 {
+				return io.ErrUnexpectedEOF
 			}
+			body, err := s.blob.ReadRange(ctx, HeaderSize, size)
+			if err != nil {
+				return err
+			}
+			h := hash.NewCRC32C()
+			_, err = io.CopyN(h, body, size)
+			closeErr := body.Close()
+			if err != nil {
+				return err
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			sum = h.Sum32()
+		}
+		if sum != s.header.Checksum {
+			return fmt.Errorf("checksum mismatch: expected %x, got %x", s.header.Checksum, sum)
 		}
 	}
 
@@ -216,7 +227,7 @@ func (s *Segment) load(ctx context.Context) error {
 
 	// Setup Metadata
 	if s.header.MetadataOffset > 0 {
-		offsetsSize := uint64(s.header.RowCount+1) * 8
+		offsetsSize := (uint64(s.header.RowCount) + 1) * 8
 		if s.data != nil {
 			if s.header.MetadataOffset+offsetsSize > uint64(len(s.data)) {
 				return errors.New("metadata offsets section out of bounds")
@@ -224,43 +235,6 @@ func (s *Segment) load(ctx context.Context) error {
 			offsetsBytes := s.data[s.header.MetadataOffset : s.header.MetadataOffset+offsetsSize]
 			s.metadataOffsets = unsafe.Slice((*uint64)(unsafe.Pointer(&offsetsBytes[0])), int(s.header.RowCount)+1)
 		}
-	}
-
-	// Setup Metadata Index
-	if s.header.MetadataIndexOffset > 0 {
-		var r io.Reader
-		if s.data != nil {
-			if s.header.MetadataIndexOffset > uint64(len(s.data)) {
-				return errors.New("metadata index offset out of bounds")
-			}
-			r = bytes.NewReader(s.data[s.header.MetadataIndexOffset:])
-		} else {
-			// Calculate size of metadata index section
-			// It starts at MetadataIndexOffset and goes until... ends or Graph?
-			// The layout is usually header -> vectors -> IDs -> Metadata Offsets -> Metadata Index -> Graph -> PQ
-			// Let's assume it ends at GraphOffset.
-			end := s.header.GraphOffset
-			if end == 0 {
-				// If no graph (unlikely for diskann), then check PQ?
-				// Worst case use file size.
-				end = uint64(s.blob.Size())
-			}
-			size := int64(end - s.header.MetadataIndexOffset)
-			r = io.NewSectionReader(blobstore.ReaderAt(s.blob), int64(s.header.MetadataIndexOffset), size)
-		}
-
-		s.index = imetadata.NewUnifiedIndex()
-		// ReadInvertedIndex might need a ByteReader or similar, io.Reader should be fine
-		if err := s.index.ReadInvertedIndex(r); err != nil {
-			return fmt.Errorf("failed to read metadata index: %w", err)
-		}
-		s.index.SetDocumentProvider(func(ctx context.Context, id model.RowID) (metadata.Document, bool) {
-			doc, err := s.readMetadata(ctx, uint32(id))
-			if err != nil || doc == nil {
-				return nil, false
-			}
-			return doc, true
-		})
 	}
 
 	// Setup graph pointer
@@ -454,6 +428,10 @@ func (s *Segment) RowCount() uint32 {
 }
 
 // Metric returns the distance metric.
+func (s *Segment) Dimension() int { return int(s.header.Dim) }
+
+func (s *Segment) Encoding() string { return quantization.Type(s.header.QuantizationType).String() }
+
 func (s *Segment) Metric() distance.Metric {
 	return distance.Metric(s.header.Metric)
 }
@@ -485,28 +463,52 @@ func (s *Segment) Get(ctx context.Context, id uint32) ([]float32, error) {
 
 // Search performs an approximate nearest neighbor search.
 func (s *Segment) Search(ctx context.Context, q []float32, k int, filter segment.Filter, opts model.SearchOptions, searcherCtx *searcher.Searcher) error {
-	// DiskANN search list size (L) should be larger than k for proper graph exploration.
-	// Default: L = k + 100, ensures reasonable recall even for small k.
-	// If RefineFactor > 1.0, use it as a multiplier (allows caller to increase search breadth).
-	l := k + 100
-	if opts.RefineFactor > 1.0 {
-		l = int(float32(k) * opts.RefineFactor)
+	// Graph traversal minimizes an L2 cost. Other metrics and selectors
+	// score full vectors directly and never read unrelated payloads.
+	if opts.Exact || opts.Filter != nil || filter != nil || s.Metric() != distance.MetricL2 {
+		if searcherCtx == nil {
+			searcherCtx = searcher.Get()
+			defer searcher.Put(searcherCtx)
+			searcherCtx.Heap.Reset(s.Metric() != distance.MetricL2)
+		}
+		stats := &searcherCtx.FilterGateStats
+		stats.BruteForceSegments++
+		score, err := distance.Provider(s.Metric())
+		if err != nil {
+			return err
+		}
+		for row := range s.RowCount() {
+			if row&255 == 0 && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			stats.NodesVisited++
+			if filter != nil && !filter.Matches(row) {
+				continue
+			}
+			if opts.Filter != nil {
+				match, err := s.MatchesMetadata(ctx, row, opts.Filter)
+				if err != nil {
+					return err
+				}
+				if !match {
+					continue
+				}
+			}
+			vec, err := s.Get(ctx, row)
+			if err != nil {
+				return err
+			}
+			stats.NodesPassedFilter++
+			stats.DistanceComputations++
+			stats.CandidatesEvaluated++
+			searcherCtx.Heap.TryPushBounded(searcher.InternalCandidate{SegmentID: uint32(s.ID()), RowID: row, Score: score(q, vec)}, k)
+		}
+		return nil
 	}
-	// Ensure minimum search breadth
-	if l < k+50 {
-		l = k + 50
-	}
-
-	return s.searchInternal(ctx, q, k, l, filter, opts.Filter, searcherCtx)
+	return s.searchInternal(ctx, q, k, max(k+100, opts.NProbes), searcherCtx)
 }
 
-func (s *Segment) searchInternal(ctx context.Context, query []float32, k int, l int, filter segment.Filter, metadataFilter *metadata.FilterSet, searcherCtx *searcher.Searcher) error {
-	// Metadata filter
-	var metadataFilterFn func(model.RowID) bool
-	if s.index != nil && metadataFilter != nil {
-		metadataFilterFn = s.index.CreateStreamingFilter(ctx, metadataFilter)
-	}
-
+func (s *Segment) searchInternal(ctx context.Context, query []float32, k, l int, searcherCtx *searcher.Searcher) error {
 	// Distance function wrapper
 	// For lazy-load paths (not mmap), use IOBuffer from searcherCtx to avoid allocations.
 	var distFn func(id uint32) (float32, error)
@@ -613,57 +615,21 @@ func (s *Segment) searchInternal(ctx context.Context, query []float32, k int, l 
 	sc.ScratchCandidates.PushItem(searcher.PriorityQueueItem{Node: model.RowID(startNode), Distance: startDist})
 
 	// Helper to push to heap
-	pushToHeap := func(id uint32, dist float32) {
-		if filter != nil && !filter.Matches(id) {
-			return
-		}
-		if metadataFilterFn != nil && !metadataFilterFn(model.RowID(id)) {
-			return
-		}
-
-		c := searcher.InternalCandidate{SegmentID: uint32(s.ID()), RowID: id, Score: dist, Approx: true}
-		sc.Heap.TryPushBounded(c, k)
-	}
-
-	// Reset heap for local search if we were not passed a context?
-	// No, if we created it locally, we reset it.
-	// If passed from engine, it accumulates.
-
-	// DiskANN search uses greedy beam search:
-	// - sc.ScratchCandidates (MinHeap): traversal queue, explore closest candidates first
-	// - sc.Heap (MaxHeap): result set, keep top-K smallest distances
-
-	pushToHeap(startNode, startDist)
-
-	// Context check interval counter
+	// Search breadth belongs to this graph. A strong result from a
+	// different segment must not stop expansion at the entry point.
+	sc.Candidates.Reset()
+	sc.Candidates.PushItem(searcher.PriorityQueueItem{Node: model.RowID(startNode), Distance: startDist})
+	sc.FilterGateStats.DistanceComputations++
+	sc.FilterGateStats.NodesVisited++
 	iterations := 0
-
 	for sc.ScratchCandidates.Len() > 0 {
-		// Periodic context check (every 128 iterations)
 		iterations++
-		if iterations&127 == 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			default:
-			}
+		if iterations&127 == 0 && ctx.Err() != nil {
+			return ctx.Err()
 		}
-
-		// Pop closest unexpanded (MinHeap returns smallest distance first)
 		curr, _ := sc.ScratchCandidates.PopItem()
-
-		// Pruning
-		if sc.Heap.Len() >= k { // Use K or capacity?
-			// We should use the heap's current worst score.
-			worst := sc.Heap.Candidates[0]
-			if curr.Distance > worst.Score {
-				// If the closest candidate in the queue is worse than the worst in our result set,
-				// and we have enough results, we can stop?
-				// Only if we are sure we won't find anything better.
-				// In graph search, we might.
-				// But this is a standard pruning heuristic.
-				break
-			}
+		if worst, ok := sc.Candidates.TopItem(); ok && sc.Candidates.Len() >= l && curr.Distance > worst.Distance {
+			break
 		}
 
 		// Neighbors
@@ -693,19 +659,27 @@ func (s *Segment) searchInternal(ctx context.Context, query []float32, k int, l 
 					return err
 				}
 
-				// Add to traversal queue (MinHeap)
-				sc.ScratchCandidates.PushItem(searcher.PriorityQueueItem{Node: neighborID, Distance: d})
-
-				// Add to result set
-				pushToHeap(neighbor, d)
+				sc.FilterGateStats.DistanceComputations++
+				sc.FilterGateStats.NodesVisited++
+				item := searcher.PriorityQueueItem{Node: neighborID, Distance: d}
+				if sc.Candidates.TryPushBounded(item, l) {
+					sc.ScratchCandidates.PushItem(item)
+				}
 			}
 		}
 	}
-
+	for sc.Candidates.Len() > k {
+		sc.Candidates.PopItem()
+	}
+	for sc.Candidates.Len() > 0 {
+		item, _ := sc.Candidates.PopItem()
+		sc.FilterGateStats.CandidatesEvaluated++
+		sc.Heap.TryPushBounded(searcher.InternalCandidate{SegmentID: uint32(s.ID()), RowID: uint32(item.Node), Score: item.Distance, Approx: s.rq != nil || s.pq != nil || s.iq != nil}, k)
+	}
 	return nil
 }
 
-func (s *Segment) readMetadata(ctx context.Context, rowID uint32) (metadata.Document, error) {
+func (s *Segment) metadataBytes(ctx context.Context, rowID uint32) ([]byte, error) {
 	if s.header.MetadataOffset == 0 {
 		return nil, nil
 	}
@@ -732,22 +706,34 @@ func (s *Segment) readMetadata(ctx context.Context, rowID uint32) (metadata.Docu
 		return nil, nil
 	}
 
-	offsetsSize := uint64(s.header.RowCount+1) * 8
+	offsetsSize := (uint64(s.header.RowCount) + 1) * 8
 	dataStart := s.header.MetadataOffset + offsetsSize
 
-	var blob []byte
-	if s.data != nil {
-		if dataStart+end > uint64(len(s.data)) {
-			return nil, errors.New("metadata blob out of bounds")
-		}
-		blob = s.data[dataStart+start : dataStart+end]
-	} else {
-		blob = make([]byte, end-start)
-		if _, err := s.blob.ReadAt(ctx, blob, int64(dataStart+start)); err != nil {
-			return nil, err
-		}
+	size := uint64(s.blob.Size())
+	if dataStart < s.header.MetadataOffset || dataStart > size || end < start || end > size-dataStart {
+		return nil, errors.New("metadata blob out of bounds")
 	}
+	if s.data != nil {
+		return s.data[dataStart+start : dataStart+end], nil
+	}
+	blob := make([]byte, end-start)
+	_, err := s.blob.ReadAt(ctx, blob, int64(dataStart+start))
+	return blob, err
+}
 
+func (s *Segment) MatchesMetadata(ctx context.Context, row uint32, filter *metadata.FilterSet) (bool, error) {
+	blob, err := s.metadataBytes(ctx, row)
+	if err != nil || len(blob) == 0 {
+		return len(filter.Filters) == 0, err
+	}
+	return filter.MatchesBinary(blob)
+}
+
+func (s *Segment) readMetadata(ctx context.Context, rowID uint32) (metadata.Document, error) {
+	blob, err := s.metadataBytes(ctx, rowID)
+	if err != nil || len(blob) == 0 {
+		return nil, err
+	}
 	var md metadata.Document
 	if err := md.UnmarshalBinary(blob); err != nil {
 		return nil, err
@@ -947,7 +933,6 @@ func (s *Segment) FetchInto(ctx context.Context, rows []uint32, cols []string, a
 		}
 
 		// Fetch Payload
-		// TODO: Optimize with arena.PayloadBacking for batch reads
 		if fetchPayloads && s.payloadBlob != nil && rowID < s.payloadCount {
 			start := s.payloadOffsets[rowID]
 			end := s.payloadOffsets[rowID+1]
@@ -1104,7 +1089,7 @@ func (s *Segment) Rerank(ctx context.Context, q []float32, cands []model.Candida
 		rowID := uint32(c.Loc.RowID)
 		vec, err := s.Get(ctx, rowID)
 		if err != nil {
-			continue
+			return dst, err
 		}
 		dist := s.distFunc(q, vec)
 		c.Score = dist
@@ -1140,10 +1125,6 @@ func (s *Segment) Close() error {
 
 // Advise hints the kernel about access patterns.
 func (s *Segment) Advise(pattern segment.AccessPattern) error {
-	// TODO: Expose Advise on Blob interface?
-	// For now, we can check if blob is mappable or has Advise method.
-	// But blobstore.Blob doesn't have Advise.
-	// We can skip it for now or add it to Blob interface.
 	return nil
 }
 
@@ -1217,109 +1198,6 @@ func (s *Segment) readBlock(ctx context.Context, offset int64, size int, kind ca
 	}
 
 	return totalBuf, nil
-}
-
-// EvaluateFilter returns a bitmap of rows matching the filter.
-func (s *Segment) EvaluateFilter(ctx context.Context, filter *metadata.FilterSet) (segment.Bitmap, error) {
-	if s.index == nil {
-		// If no index, we can't efficiently evaluate.
-		// Fallback should be handled by caller (full scan or error).
-		// For L1 segments, we expect an index.
-		return nil, errors.New("metadata index not available")
-	}
-	return s.index.Query(filter)
-}
-
-// EvaluateFilterResult returns filter results using the zero-alloc FilterResult type.
-// Uses QueryScratch for scratch space (zero allocations in steady state).
-func (s *Segment) EvaluateFilterResult(ctx context.Context, filter *metadata.FilterSet, qs *imetadata.QueryScratch) (imetadata.FilterResult, error) {
-	if s.index == nil {
-		return imetadata.EmptyResult(), errors.New("metadata index not available")
-	}
-	return s.index.EvaluateFilterResult(filter, qs), nil
-}
-
-// FilterCursor returns a push-based cursor for filtered iteration.
-// Uses FilterCursorWithMatcher for zero-allocation filter evaluation.
-func (s *Segment) FilterCursor(filter *metadata.FilterSet) imetadata.FilterCursor {
-	if filter == nil || len(filter.Filters) == 0 {
-		return imetadata.NewAllCursor(s.header.RowCount)
-	}
-
-	if s.index == nil {
-		// No index = no way to evaluate efficiently
-		return imetadata.GetEmptyCursor()
-	}
-
-	// Note: Lock is acquired lazily in each method to avoid deadlock
-	// when cursor is inspected (IsEmpty/IsAll) but ForEach is not called
-	return &diskannSegmentCursor{
-		index:    s.index,
-		filter:   filter,
-		rowCount: s.header.RowCount,
-	}
-}
-
-// diskannSegmentCursor wraps UnifiedIndex cursor with lazy lock management.
-// Uses FilterCursorWithMatcher for zero-allocation filter evaluation.
-// The inner cursor is created on first use and cached for subsequent calls.
-// Lock is acquired per-method to avoid deadlock when cursor is inspected
-// but ForEach is not called.
-type diskannSegmentCursor struct {
-	index    *imetadata.UnifiedIndex
-	filter   *metadata.FilterSet
-	rowCount uint32
-
-	// Cached inner cursor (created on first use under lock)
-	inner   *imetadata.MatcherCursor
-	scratch *imetadata.MatcherScratch
-	once    sync.Once
-}
-
-// ensureInner creates the inner cursor under lock on first call.
-// Subsequent calls return immediately (sync.Once guarantees single init).
-func (c *diskannSegmentCursor) ensureInner() {
-	c.once.Do(func() {
-		// Get scratch from pool (will be released with cursor)
-		c.scratch = imetadata.GetMatcherScratch()
-
-		c.index.RLock()
-		defer c.index.RUnlock()
-		c.inner = c.index.FilterCursorWithMatcher(c.filter, c.rowCount, c.scratch)
-	})
-}
-
-func (c *diskannSegmentCursor) ForEach(fn func(rowID uint32) bool) {
-	c.ensureInner()
-	c.inner.ForEach(fn)
-}
-
-func (c *diskannSegmentCursor) EstimateCardinality() int {
-	c.ensureInner()
-	return c.inner.EstimateCardinality()
-}
-
-func (c *diskannSegmentCursor) IsEmpty() bool {
-	c.ensureInner()
-	return c.inner.IsEmpty()
-}
-
-func (c *diskannSegmentCursor) IsAll() bool {
-	c.ensureInner()
-	return c.inner.IsAll()
-}
-
-// Release returns the cursor resources to pools.
-// Should be called when done with the cursor.
-func (c *diskannSegmentCursor) Release() {
-	if c.inner != nil {
-		c.inner.Release()
-		c.inner = nil
-	}
-	if c.scratch != nil {
-		imetadata.PutMatcherScratch(c.scratch)
-		c.scratch = nil
-	}
 }
 
 // readID reads the ID for the given row from the blob.

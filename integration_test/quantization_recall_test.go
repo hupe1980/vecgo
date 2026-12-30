@@ -2,8 +2,8 @@ package integration_test
 
 import (
 	"context"
+	"math"
 	"testing"
-	"time"
 
 	"github.com/hupe1980/vecgo"
 	"github.com/hupe1980/vecgo/distance"
@@ -61,8 +61,8 @@ func TestQuantizationRecall(t *testing.T) {
 			db, err := vecgo.Open(ctx, vecgo.Local(dir),
 				vecgo.Create(tc.dim, vecgo.MetricL2),
 				vecgo.WithQuantization(tc.quantization),
-				vecgo.WithCompactionThreshold(2),
-				vecgo.WithDiskANNThreshold(0), // Force DiskANN to use quantization
+				vecgo.WithCompactionThreshold(math.MaxInt),
+				vecgo.WithDiskANNThreshold(1), // Force DiskANN to use quantization
 			)
 			require.NoError(t, err)
 			defer db.Close()
@@ -70,25 +70,16 @@ func TestQuantizationRecall(t *testing.T) {
 			// Generate random vectors
 			rng := testutil.NewRNG(42)
 			vectors := rng.UnitVectors(tc.vectorCount, tc.dim)
-			ids := make([]model.ID, tc.vectorCount)
 
-			// Insert vectors in batches
-			batchSize := 100
-			for i := 0; i < tc.vectorCount; i += batchSize {
-				end := i + batchSize
-				if end > tc.vectorCount {
-					end = tc.vectorCount
-				}
-				for j := i; j < end; j++ {
-					id, err := db.Insert(ctx, vectors[j], nil, nil)
-					require.NoError(t, err)
-					ids[j] = id
-				}
-				require.NoError(t, db.Commit(ctx))
-			}
-
-			// Wait for compaction to create quantized segment
-			time.Sleep(2 * time.Second)
+			ids, err := db.BatchInsertDeferred(ctx, vectors, nil, nil)
+			require.NoError(t, err)
+			require.NoError(t, db.Commit(ctx))
+			require.NoError(t, db.Compact([]model.SegmentID{1}, 1))
+			var stats vecgo.QueryStats
+			_, err = db.Search(ctx, vectors[0], 10, vecgo.WithStats(&stats))
+			require.NoError(t, err)
+			require.Len(t, stats.SegmentStats, 1)
+			require.Equal(t, tc.name, stats.SegmentStats[0].Encoding)
 
 			// Run recall test with multiple query vectors
 			numQueries := 20
@@ -98,7 +89,7 @@ func TestQuantizationRecall(t *testing.T) {
 			totalRecall := 0.0
 			for _, query := range queryVectors {
 				// Get results from vecgo
-				results, err := db.Search(ctx, query, k)
+				results, err := db.Search(ctx, query, k, vecgo.WithRefineFactor(10))
 				require.NoError(t, err)
 
 				// Compute ground truth using brute force
@@ -168,6 +159,7 @@ func recallAtK(results []model.Candidate, truth []model.ID) float64 {
 	for _, r := range results {
 		if _, ok := truthSet[r.ID]; ok {
 			hits++
+			delete(truthSet, r.ID)
 		}
 	}
 

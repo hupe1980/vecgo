@@ -87,15 +87,8 @@ type memoryBlob struct {
 	data []byte
 }
 
-func (b *memoryBlob) ReadAt(_ context.Context, p []byte, off int64) (int, error) {
-	if off >= int64(len(b.data)) {
-		return 0, io.EOF
-	}
-	n := copy(p, b.data[off:])
-	if n < len(p) {
-		return n, io.EOF
-	}
-	return n, nil
+func (b *memoryBlob) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
+	return readBytesAt(ctx, b.data, p, off)
 }
 
 func (b *memoryBlob) Close() error {
@@ -106,15 +99,8 @@ func (b *memoryBlob) Size() int64 {
 	return int64(len(b.data))
 }
 
-func (b *memoryBlob) ReadRange(_ context.Context, off, length int64) (io.ReadCloser, error) {
-	if off >= int64(len(b.data)) {
-		return io.NopCloser(bytes.NewReader(nil)), nil
-	}
-	end := off + length
-	if end > int64(len(b.data)) {
-		end = int64(len(b.data))
-	}
-	return io.NopCloser(bytes.NewReader(b.data[off:end])), nil
+func (b *memoryBlob) ReadRange(ctx context.Context, off, length int64) (io.ReadCloser, error) {
+	return readBytesRange(ctx, b.data, off, length)
 }
 
 // memoryWritableBlob implements WritableBlob for in-memory writes.

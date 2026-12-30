@@ -127,6 +127,7 @@ func (w *Writer) Flush(ctx context.Context) error {
 		// 3. Reorder vectors and IDs
 		newVectors := make([]float32, len(w.vectors))
 		newIDs := make([]model.ID, len(w.ids))
+		newPayloads := make([][]byte, len(w.payloads))
 		newMetadata := make([][]byte, len(w.metadata))
 
 		// Calculate start offsets for each partition
@@ -148,6 +149,7 @@ func (w *Writer) Flush(ctx context.Context) error {
 			copy(newVectors[idx*w.dim:(idx+1)*w.dim], w.vectors[i*w.dim:(i+1)*w.dim])
 			newIDs[idx] = w.ids[i]
 			newMetadata[idx] = w.metadata[i]
+			newPayloads[idx] = w.payloads[i]
 
 			currentOffsets[p]++
 		}
@@ -155,6 +157,7 @@ func (w *Writer) Flush(ctx context.Context) error {
 		w.vectors = newVectors
 		w.ids = newIDs
 		w.metadata = newMetadata
+		w.payloads = newPayloads
 
 		// 4. Prepare partition offsets (start indices)
 		// We store k+1 offsets: start of p0, start of p1, ..., end of pk-1

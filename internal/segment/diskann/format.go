@@ -7,7 +7,7 @@ import (
 
 const (
 	MagicNumber = 0x4449534B // "DISK"
-	Version     = 2          // Bumped to 2 for compression support
+	Version     = 3          // Documents follow the row offsets without a secondary index.
 )
 
 var (
@@ -33,17 +33,16 @@ type FileHeader struct {
 	_                [5]byte // Padding to align offsets to 8 bytes
 
 	// Offsets
-	VectorOffset        uint64   // Full precision vectors (or compressed block start)
-	GraphOffset         uint64   // Adjacency list (fixed size per node: R * 4 bytes)
-	PQCodesOffset       uint64   // PQ compressed vectors
-	BQCodesOffset       uint64   // BQ or RaBitQ compressed vectors
-	PQCodebookOffset    uint64   // PQ codebooks (if PQ enabled)
-	PKOffset            uint64   // Primary keys (uint64)
-	MetadataOffset      uint64   // Offset to start of metadata
-	BlockStatsOffset    uint64   // Offset to start of block statistics
-	MetadataIndexOffset uint64   // Offset to start of metadata inverted index
-	Checksum            uint32   // CRC32C of the body
-	_                   [36]byte // Reserved
+	VectorOffset     uint64   // Full precision vectors (or compressed block start)
+	GraphOffset      uint64   // Adjacency list (fixed size per node: R * 4 bytes)
+	PQCodesOffset    uint64   // PQ compressed vectors
+	BQCodesOffset    uint64   // BQ or RaBitQ compressed vectors
+	PQCodebookOffset uint64   // PQ codebooks (if PQ enabled)
+	PKOffset         uint64   // Primary keys (uint64)
+	MetadataOffset   uint64   // Offset to start of metadata
+	BlockStatsOffset uint64   // Offset to start of block statistics
+	Checksum         uint32   // CRC32C of the body
+	_                [36]byte // Reserved
 }
 
 const HeaderSize = 4 + 4 + 8 + 4 + 4 + 1 + 4 + 4 + 4 + 1 + 2 + 2 + 1 + 5 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 4 + 36
@@ -72,7 +71,6 @@ func (h *FileHeader) Encode() []byte {
 	binary.LittleEndian.PutUint64(buf[88:], h.PKOffset)
 	binary.LittleEndian.PutUint64(buf[96:], h.MetadataOffset)
 	binary.LittleEndian.PutUint64(buf[104:], h.BlockStatsOffset)
-	binary.LittleEndian.PutUint64(buf[112:], h.MetadataIndexOffset)
 	binary.LittleEndian.PutUint32(buf[120:], h.Checksum)
 	return buf
 }
@@ -112,7 +110,6 @@ func DecodeHeader(buf []byte) (*FileHeader, error) {
 	h.PKOffset = binary.LittleEndian.Uint64(buf[88:])
 	h.MetadataOffset = binary.LittleEndian.Uint64(buf[96:])
 	h.BlockStatsOffset = binary.LittleEndian.Uint64(buf[104:])
-	h.MetadataIndexOffset = binary.LittleEndian.Uint64(buf[112:])
 	h.Checksum = binary.LittleEndian.Uint32(buf[120:])
 
 	return h, nil

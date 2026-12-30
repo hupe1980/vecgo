@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="wrap hero">
+  <div class="pitch">
+    <p class="eyebrow"><i></i> Embedded vector database</p>
+    <h1>Vector search,<br>built into <em>Go.</em></h1>
+    <p class="lede">Vecgo combines embeddings, keyword search and typed filters in one Go library. Keep your index in local files or object storage.</p>
+    <div class="actions">
+      <a class="button" href="{{ quickstart | safe }}">Get started <span aria-hidden="true">→</span></a>
+      <a class="outline" href="{{ get_url(path='@/reference.md') }}">Explore the API</a>
+    </div>
+    <div class="install"><code>go get {{ config.extra.module }}@latest</code></div>
+  </div>
+  <section class="demo" aria-label="Interactive nearest neighbor example">
+    <div class="demo-head"><strong>Nearest neighbors</strong><span>Squared L2 · k = 3</span></div>
+    <svg id="map" viewBox="0 0 480 270" role="img" aria-label="Query point in orange with lines to the three nearest eligible points">
+      <defs>
+        <pattern id="grid" height="20" width="20" patternUnits="userSpaceOnUse"><circle cx="10" cy="10" r="1" fill="#37574f"/></pattern>
+        <radialGradient id="halo"><stop stop-color="#57d4ae" stop-opacity=".16"/><stop offset="1" stop-color="#57d4ae" stop-opacity="0"/></radialGradient>
+      </defs>
+      <rect width="480" height="270" fill="url(#grid)"/>
+      <g id="area"></g><g id="links"></g><g id="points"></g>
+      <g id="query" transform="translate(222 135)">
+        <circle r="14" fill="#ffa870" opacity=".22"/><circle r="6" fill="#ffab78" stroke="#112f29" stroke-width="2"/>
+      </g>
+    </svg>
+    <div class="controls">
+      <label for="position"><i></i> Query</label>
+      <input id="position" type="range" min="0" max="22" value="10" step=".5">
+      <label><input id="filtered" type="checkbox"> Books only</label>
+    </div>
+    <output id="results" aria-live="polite" for="position filtered">Move the slider to compare the three closest records.</output>
+    <noscript>Enable JavaScript to interact with this two-dimensional example.</noscript>
+  </section>
+</div>
+<section class="wrap topics" aria-label="Explore Vecgo">
+  <a href="{{ get_url(path='@/hybrid.md') }}">
+    <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 7h8l10 18h8M3 25h8L21 7h8m-5-5 5 5-5 5m0 8 5 5-5 5"/></svg>
+    <h2>Hybrid retrieval <span>↗</span></h2>
+    <p>Combine semantic similarity and BM25. Apply one filter to both rankings before fusion.</p>
+  </a>
+  <a href="{{ get_url(path='@/tuning.md') }}">
+    <svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="12"/><circle cx="16" cy="16" r="6"/><path d="M16 16 28 4m-5 0h5v5"/></svg>
+    <h2>Exact search <span>↗</span></h2>
+    <p>Check recall against full-vector scores. Inspect how each segment searched your data.</p>
+  </a>
+  <a href="{{ get_url(path='@/deployment.md') }}">
+    <svg viewBox="0 0 32 32" aria-hidden="true"><path d="m2 10 14-7 14 7-14 7zM2 16l14 7 14-7M2 22l14 7 14-7"/></svg>
+    <h2>Versioned storage <span>↗</span></h2>
+    <p>Publish changes with Commit. Reopen a retained version by ID or timestamp.</p>
+  </a>
+</section>
+<section class="walk">
+  <div class="wrap">
+    <div>
+      <p class="eyebrow">From the quickstart</p>
+      <h2>Find the closest red shoe.</h2>
+      <p>Use a vector for similarity and a metadata filter for the color. Run the full example with two coordinates and a temporary directory.</p>
+      <a href="{{ quickstart | safe }}">Run the Go example →</a>
+    </div>
+    <pre><code>filter := metadata.NewFilterSet(metadata.Filter{
+    Key:      "color",
+    Operator: metadata.OpEqual,
+    Value:    metadata.String("red"),
+})
+
+hits, err := db.Search(ctx, []float32{1, 0}, 1,
+    vecgo.WithFilter(filter),
+)</code></pre>
+  </div>
+</section>
+<section class="wrap basics">
+  <h2>Before you build</h2>
+  <div>
+    <h3>What does Vecgo run on?</h3>
+    <p>Vecgo runs in your Go process. Use Go 1.26 or newer and supply your own embeddings. The local backend needs a directory and one writer.</p>
+    <h3>What survives a restart?</h3>
+    <p>Call <code>Commit</code> and check the result before acknowledging writes. A new reader opens the published version. Closing a handle discards pending changes.</p>
+    <a href="{{ get_url(path='@/faq.md') }}">Read the FAQ →</a>
+  </div>
+</section>
+<script defer src="{{ get_url(path='assets/neighbors.js',cachebust=true) }}"></script>
+{% endblock content %}

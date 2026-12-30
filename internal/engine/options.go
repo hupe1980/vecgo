@@ -12,13 +12,6 @@ func WithFilter(filter *metadata.FilterSet) func(*model.SearchOptions) {
 	}
 }
 
-// WithPreFilter forces pre-filtering (or post-filtering if false).
-func WithPreFilter(preFilter bool) func(*model.SearchOptions) {
-	return func(opts *model.SearchOptions) {
-		opts.PreFilter = &preFilter
-	}
-}
-
 // WithRefineFactor sets the refine factor for the search.
 func WithRefineFactor(factor float32) func(*model.SearchOptions) {
 	return func(opts *model.SearchOptions) {

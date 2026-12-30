@@ -105,7 +105,6 @@ func (r *RNG) UniformVectors(num int, dimensions int) [][]float32 {
 }
 
 // UniformRangeVectors generates random vectors with values in range [-1, 1).
-// This replaces the old "GenerateNormalizedVectors" which was misnamed.
 func (r *RNG) UniformRangeVectors(num int, dimensions int) [][]float32 {
 	r.mu.Lock()
 	defer r.mu.Unlock()

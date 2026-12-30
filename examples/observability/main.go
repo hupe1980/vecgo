@@ -147,12 +147,15 @@ var (
 
 func main() {
 	flag.Parse()
+	if *duration <= 0 || *targetQPS < 1 || *targetQPS > int(time.Second) {
+		log.Fatal("duration must be positive and qps must be between 1 and 1000000000")
+	}
 
 	// 1. Start Prometheus Exporter
 	go func() {
 		http.Handle("/metrics", promhttp.Handler())
-		fmt.Println("Prometheus metrics available at http://localhost:2112/metrics")
-		if err := http.ListenAndServe(":2112", nil); err != nil {
+		fmt.Println("Prometheus metrics available at http://127.0.0.1:2112/metrics")
+		if err := (&http.Server{Addr: "127.0.0.1:2112", ReadHeaderTimeout: 5 * time.Second}).ListenAndServe(); err != nil {
 			log.Printf("Metrics server error: %v", err)
 		}
 	}()
@@ -175,7 +178,9 @@ func main() {
 	defer eng.Close()
 
 	// 3. Generate Load
-	ctx, cancel := context.WithTimeout(context.Background(), *duration)
+	parent, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(parent, *duration)
 	defer cancel()
 
 	var wg sync.WaitGroup
@@ -219,26 +224,20 @@ func main() {
 			default:
 				rng.FillUniform(query)
 				_, err := eng.Search(ctx, query, 10)
-				if err != nil {
-					// Ignore "empty" errors early on
+				if err != nil && ctx.Err() == nil {
+					log.Printf("Search failed: %v", err)
+					cancel()
+					return
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
 		}
 	}()
 
-	// Wait for completion
-	go func() {
-		sig := make(chan os.Signal, 1)
-		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-		<-sig
-		cancel()
-	}()
-
 	wg.Wait()
-	fmt.Println("\nLoad test complete. Creating final snapshot...")
-
-	// Final metrics check
-	stats := eng.Stats()
-	fmt.Printf("Final Stats: %+v\n", stats)
+	if err := eng.Commit(context.Background()); err != nil {
+		log.Printf("Commit failed: %v", err)
+		return
+	}
+	fmt.Printf("Final stats %v\n", eng.Stats())
 }

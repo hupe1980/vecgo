@@ -69,41 +69,25 @@ func TestFilterInternedKeyPerformance(t *testing.T) {
 	assert.True(t, fs.MatchesInterned(doc))
 }
 
-func TestFilterSetInternedKeyCaching(t *testing.T) {
-	// Verify that FilterSet caches interned keys after first call
-	fs := NewFilterSet(
-		Filter{Key: "category", Operator: OpEqual, Value: String("tech")},
-		Filter{Key: "year", Operator: OpGreaterEqual, Value: Int(2023)},
-	)
-
-	// Before first MatchesInterned, cache should be nil
-	assert.Nil(t, fs.internedKeys)
-
-	doc := Intern(Document{
-		"category": String("tech"),
-		"year":     Int(2024),
-	})
-
-	// First call should initialize cache
-	result := fs.MatchesInterned(doc)
-	assert.True(t, result)
-	assert.NotNil(t, fs.internedKeys)
-	assert.Len(t, fs.internedKeys, 2)
-
-	// Cache should contain correct handles
-	assert.Equal(t, unique.Make("category"), fs.internedKeys[0])
-	assert.Equal(t, unique.Make("year"), fs.internedKeys[1])
-
-	// Second call should reuse cache (no way to directly verify, but coverage)
-	doc2 := Intern(Document{
-		"category": String("science"),
-		"year":     Int(2024),
-	})
-	result2 := fs.MatchesInterned(doc2)
-	assert.False(t, result2) // category mismatch
-
-	// Cache should still be the same
-	assert.Len(t, fs.internedKeys, 2)
+func TestConcurrentFilterBounds(t *testing.T) {
+	const n int64 = 1 << 53
+	fs := NewFilterSet(Filter{"price", OpGreaterThan, Int(n)}, Filter{"price", OpLessThan, Int(n + 2)}, Filter{"price", OpNotEqual, Float(float64(n))})
+	doc := Document{"price": Int(n + 1)}
+	encoded, err := Metadata(doc).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	interned := Intern(doc)
+	for range 8 {
+		t.Run("shared", func(t *testing.T) {
+			t.Parallel()
+			assert.True(t, fs.Matches(doc))
+			assert.True(t, fs.MatchesInterned(interned))
+			ok, err := fs.MatchesBinary(encoded)
+			assert.NoError(t, err)
+			assert.True(t, ok)
+		})
+	}
 }
 
 func TestEmptyFilterSetMatchesInterned(t *testing.T) {
@@ -114,5 +98,4 @@ func TestEmptyFilterSetMatchesInterned(t *testing.T) {
 
 	result := fs.MatchesInterned(doc)
 	assert.True(t, result)
-	assert.Nil(t, fs.internedKeys) // Cache should stay nil for empty FilterSet
 }

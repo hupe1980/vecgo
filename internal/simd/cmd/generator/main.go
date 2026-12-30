@@ -141,8 +141,13 @@ func (g *Generator) Generate() error {
 		defer func() { _ = os.Remove(objPath) }()
 	}
 
+	// llvm-objdump does not accept "--" on all LLVM versions.
+	absPath, err := filepath.Abs(objPath)
+	if err != nil {
+		return err
+	}
 	if !g.AllowReloc {
-		if err := g.validateNoRelocations(objPath); err != nil {
+		if err := g.validateNoRelocations(absPath); err != nil {
 			return err
 		}
 	}
@@ -167,7 +172,7 @@ func (g *Generator) Generate() error {
 		}
 	}
 
-	if err := g.extractBinary(objPath, functions); err != nil {
+	if err := g.extractBinary(absPath, functions); err != nil {
 		return err
 	}
 
@@ -401,6 +406,7 @@ func (g *Generator) compileToAssembly() (string, error) {
 		"-S",
 		"-O" + g.OptLevel,
 		"-target", g.getClangTarget(),
+		"-ffreestanding", // Kernels use compiler intrinsics, including when cross-compiling without a target libc.
 		"-fno-asynchronous-unwind-tables",
 		"-fno-exceptions",
 		"-fno-rtti",
@@ -444,7 +450,7 @@ func (g *Generator) compileToAssembly() (string, error) {
 	}
 
 	args = append(args, g.SourcePath, "-o", asmPath)
-	return asmPath, g.runCommand("clang", args...)
+	return asmPath, g.runClang(args...)
 }
 
 func (g *Generator) compileToObject(asmPath string) (string, error) {
@@ -463,7 +469,7 @@ func (g *Generator) compileToObject(asmPath string) (string, error) {
 		}
 	}
 
-	return objPath, g.runCommand("clang", args...)
+	return objPath, g.runClang(args...)
 }
 
 func (g *Generator) validateNoRelocations(objPath string) error {
@@ -471,7 +477,7 @@ func (g *Generator) validateNoRelocations(objPath string) error {
 	// compiled object means the generated Go assembly may be incorrect.
 	//
 	// Note: llvm-objdump prints relocations only when present.
-	cmd := exec.Command("llvm-objdump", "-r", objPath)
+	cmd := exec.Command("llvm-objdump", "-r", objPath) // #nosec G204 -- absolute path to the generated object.
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -620,7 +626,7 @@ func (g *Generator) parseAssembly(asmPath string) (map[string]*Function, error) 
 func (g *Generator) extractBinary(objPath string, functions map[string]*Function) error {
 	var out bytes.Buffer
 
-	cmd := exec.Command("llvm-objdump", "-d", objPath)
+	cmd := exec.Command("llvm-objdump", "-d", objPath) // #nosec G204 -- absolute path to the generated object.
 	cmd.Stdout = &out
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
@@ -937,11 +943,11 @@ func (g *Generator) generateGoAsm(functions map[string]*Function) error {
 // Utils
 // ------------------------------------------------------------
 
-func (g *Generator) runCommand(name string, args ...string) error {
+func (g *Generator) runClang(args ...string) error {
 	if g.Verbose {
-		fmt.Println(name, strings.Join(args, " "))
+		fmt.Println("clang", strings.Join(args, " "))
 	}
-	cmd := exec.Command(name, args...)
+	cmd := exec.Command("clang", args...) // #nosec G204 -- local build flags with a fixed compiler and no shell.
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()

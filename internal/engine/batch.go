@@ -26,7 +26,7 @@ type BatchOp struct {
 	Payload  []byte
 }
 
-// WriteBatch accumulates a batch of operations to be executed atomically.
+// WriteBatch accumulates a batch of operations to be executed in order.
 // It is not thread-safe and should be used by a single goroutine.
 type WriteBatch struct {
 	ops []BatchOp
@@ -62,118 +62,50 @@ func (b *WriteBatch) Len() int {
 
 // Clear resets the batch for reuse.
 func (b *WriteBatch) Clear() {
+	clear(b.ops)
 	b.ops = b.ops[:0]
 }
 
-// ApplyBatch executes a batch of operations atomically.
+// ApplyBatch executes a batch of operations in order. A runtime error may leave a prefix applied.
 // It returns the IDs of inserted records (0 for non-inserts) and any error.
 func (e *Engine) ApplyBatch(ctx context.Context, batch *WriteBatch) ([]model.ID, error) {
+	if err := e.writable(ctx); err != nil {
+		return nil, err
+	}
+	if batch == nil {
+		return nil, ErrInvalidArgument
+	}
 	n := batch.Len()
 	if n == 0 {
 		return nil, nil
 	}
 
-	// Validate inserts
 	for i, op := range batch.ops {
 		if op.Type == OpInsert {
-			if len(op.Vector) != e.dim {
-				return nil, fmt.Errorf("op %d: %w: expected %d, got %d", i, ErrInvalidArgument, e.dim, len(op.Vector))
-			}
-			if e.schema != nil && op.Metadata != nil {
-				if err := e.schema.Validate(op.Metadata); err != nil {
-					return nil, fmt.Errorf("op %d: %w: %w", i, ErrInvalidArgument, err)
-				}
+			if err := e.validateRecord(op.Vector, op.Metadata); err != nil {
+				return nil, fmt.Errorf("op %d: %w", i, err)
 			}
 		}
 	}
-
-	e.mu.RLock()
-	if e.closed.Load() {
-		e.mu.RUnlock()
-		return nil, ErrClosed
+	e.mu.Lock()
+	defer e.finishWrite()
+	if err := e.writable(ctx); err != nil {
+		return nil, err
 	}
-
-	snap := e.current.Load()
-	resultIDs := make([]model.ID, n)
-
+	ids := make([]model.ID, n)
 	for i, op := range batch.ops {
-		lsn := e.lsn.Add(1)
-		var id model.ID
-
+		if err := ctx.Err(); err != nil {
+			return ids, err
+		}
+		var err error
 		if op.Type == OpInsert {
-			// Generate ID
-			id = model.ID(e.nextID.Add(1))
-			resultIDs[i] = id
+			ids[i], err = e.insertLocked(ctx, op.Vector, op.Metadata, op.Payload)
 		} else {
-			id = op.ID
-			// Deletes don't generate new IDs
+			err = e.deleteLocked(op.ID)
 		}
-
-		// Apply to Memory
-		if op.Type == OpInsert {
-			rowID, err := snap.active.InsertWithPayload(ctx, id, op.Vector, op.Metadata, op.Payload)
-			if err != nil {
-				e.mu.RUnlock()
-				return resultIDs, err
-			}
-
-			oldLoc, exists := e.pkIndex.Upsert(id, model.Location{
-				SegmentID: snap.active.ID(),
-				RowID:     rowID,
-			}, lsn)
-
-			if exists {
-				// Mark old location as deleted in tombstones
-				// Note: tombstones map is pre-populated for all known segments
-				e.tombstonesMu.RLock()
-				if vt, ok := e.tombstones[oldLoc.SegmentID]; ok {
-					vt.MarkDeleted(uint32(oldLoc.RowID), lsn)
-				}
-				e.tombstonesMu.RUnlock()
-			}
-
-			// Lexical Update
-			if e.lexicalIndex != nil && e.lexicalField != "" && op.Metadata != nil {
-				if val, ok := op.Metadata[e.lexicalField]; ok {
-					if str := val.StringValue(); str != "" {
-						_ = e.lexicalIndex.Add(id, str)
-					}
-				}
-			}
-		} else if op.Type == OpDelete {
-			// Delete logic
-			oldLoc, exists := e.pkIndex.Delete(id, lsn)
-			if exists {
-				e.tombstonesMu.RLock()
-				if vt, ok := e.tombstones[oldLoc.SegmentID]; ok {
-					vt.MarkDeleted(uint32(oldLoc.RowID), lsn)
-				}
-				e.tombstonesMu.RUnlock()
-				// Also remove from lexical index
-				if e.lexicalIndex != nil {
-					_ = e.lexicalIndex.Delete(id)
-				}
-			}
-			// ID not found is ok - idempotent delete
+		if err != nil {
+			return ids, fmt.Errorf("op %d: %w", i, err)
 		}
 	}
-
-	// Check triggers
-	memSize := snap.active.Size()
-	shouldFlush := memSize > e.flushConfig.MaxMemTableSize
-
-	if e.flushConfig.MaxMemTableSize > 0 {
-		e.metrics.OnMemTableStatus(memSize, float64(memSize)/float64(e.flushConfig.MaxMemTableSize))
-	}
-
-	e.mu.RUnlock()
-
-	if shouldFlush {
-		select {
-		case e.flushCh <- struct{}{}:
-		default:
-		}
-	}
-
-	return resultIDs, nil
+	return ids, nil
 }

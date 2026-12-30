@@ -3,12 +3,13 @@ package manifest
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
+	"strconv"
+	"strings"
+
 	"sync"
 	"time"
 
@@ -19,7 +20,7 @@ import (
 const (
 	ManifestFileName = "MANIFEST"
 	CurrentFileName  = "CURRENT"
-	CurrentVersion   = 3 // v3: Added Bloom filters for categorical fields
+	CurrentVersion   = 4
 )
 
 // Manifest describes the state of the engine at a specific point in time.
@@ -31,7 +32,7 @@ type Manifest struct {
 	Metric        string          `json:"metric"`
 	NextSegmentID model.SegmentID `json:"next_segment_id"`
 	Segments      []SegmentInfo   `json:"segments"`
-	PKIndex       PKIndexInfo     `json:"pk_index"`
+	MaxID         uint64          `json:"max_id"`
 	MaxLSN        uint64          `json:"max_lsn"`
 }
 
@@ -49,6 +50,9 @@ func New(dim int, metric string) *Manifest {
 
 // SegmentInfo describes a single segment.
 type SegmentInfo struct {
+	HasPayload bool
+	Deleted    []uint32 // Sorted physical row numbers in this version.
+
 	ID       model.SegmentID `json:"id"`
 	Level    int             `json:"level"`
 	RowCount uint32          `json:"row_count"`
@@ -63,11 +67,6 @@ type SegmentInfo struct {
 	// Enables skipping entire segments before opening them.
 	// Populated at flush/compaction time. May be nil for legacy segments.
 	Stats *SegmentStats `json:"stats,omitempty"`
-}
-
-// PKIndexInfo describes the persistent PK index.
-type PKIndexInfo struct {
-	Path string `json:"path"` // Relative to data dir
 }
 
 // Store manages the manifest file and atomic updates.
@@ -86,108 +85,94 @@ func (s *Store) Load(ctx context.Context) (*Manifest, error) {
 	return s.LoadVersion(ctx, 0)
 }
 
-// LoadVersion loads a specific version ID. 0 means latest.
-func (s *Store) LoadVersion(ctx context.Context, versionID uint64) (*Manifest, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	var manifestFilename string
-	if versionID == 0 {
-		b, err := s.store.Open(ctx, CurrentFileName)
-		if err != nil {
-			// If CURRENT file is missing, we must map underlying store "Not Found" error
-			// to manifest.ErrNotFound so engine can detect it and init new DB.
-			// blobstore.ErrNotFound is os.ErrNotExist.
-			if os.IsNotExist(err) || errors.Is(err, os.ErrNotExist) {
-				return nil, ErrNotFound
-			}
-			return nil, err
-		}
-		defer b.Close()
-		content, err := io.ReadAll(io.NewSectionReader(blobstore.ReaderAt(b), 0, b.Size()))
-		if err != nil {
-			return nil, err
-		}
-		manifestFilename = string(content)
-	} else {
-		manifestFilename = fmt.Sprintf("%s-%06d.bin", ManifestFileName, versionID)
+// Only versions at or below CURRENT have been published. A failed pointer
+// update can leave a perfectly readable higher-numbered staging file.
+func (s *Store) current(ctx context.Context) (uint64, error) {
+	b, err := s.store.Open(ctx, CurrentFileName)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, ErrNotFound
 	}
-
-	b, err := s.store.Open(ctx, manifestFilename)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open manifest %s: %w", manifestFilename, err)
+		return 0, err
 	}
 	defer b.Close()
-
-	var m *Manifest
-	if filepath.Ext(manifestFilename) == ".json" {
-		m = &Manifest{}
-		content, err := io.ReadAll(io.NewSectionReader(blobstore.ReaderAt(b), 0, b.Size()))
-		if err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(content, m); err != nil {
-			return nil, err
-		}
-	} else {
-		// Expect ReadBinary to be available (helper in binary.go)
-		// Assuming signature: func ReadBinary(r io.Reader) (*Manifest, error)
-		m, err = ReadBinary(io.NewSectionReader(blobstore.ReaderAt(b), 0, b.Size()))
-		if err != nil {
-			return nil, err
-		}
+	if b.Size() < 1 || b.Size() > 64 {
+		return 0, ErrInvalidManifest
 	}
-
-	return m, nil
+	raw := make([]byte, b.Size())
+	if _, err = b.ReadAt(ctx, raw, 0); err != nil {
+		return 0, err
+	}
+	return versionID(string(raw))
 }
 
-// ListVersions returns all available manifest versions.
-// Note: This method intentionally skips corrupted or unreadable manifests
-// to provide a best-effort listing of available versions.
-func (s *Store) ListVersions(ctx context.Context) ([]*Manifest, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func filename(id uint64) string { return fmt.Sprintf("%s-%06d.bin", ManifestFileName, id) }
+func versionID(name string) (uint64, error) {
+	id, err := strconv.ParseUint(strings.TrimSuffix(strings.TrimPrefix(name, ManifestFileName+"-"), ".bin"), 10, 64)
+	if err != nil || id == 0 || name != filename(id) {
+		return 0, ErrInvalidManifest
+	}
+	return id, nil
+}
 
-	files, err := s.store.List(ctx, ManifestFileName)
+func (s *Store) read(ctx context.Context, id uint64) (*Manifest, error) {
+	b, err := s.store.Open(ctx, filename(id))
+	if err != nil {
+		return nil, fmt.Errorf("open manifest %d: %w", id, err)
+	}
+	defer b.Close()
+	m, err := ReadBinary(io.NewSectionReader(blobstore.ReaderAt(b), 0, b.Size()))
 	if err != nil {
 		return nil, err
 	}
-	var manifests []*Manifest
-	for _, f := range files {
-		if filepath.Ext(f) != ".bin" && filepath.Ext(f) != ".json" {
+	if m.ID != id {
+		return nil, ErrInvalidManifest
+	}
+	return m, nil
+}
+
+func (s *Store) LoadVersion(ctx context.Context, id uint64) (*Manifest, error) {
+	head, err := s.current(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if id == 0 {
+		id = head
+	}
+	if id > head {
+		return nil, ErrNotFound
+	}
+	return s.read(ctx, id)
+}
+
+// ListVersions fails closed. Vacuum cannot infer reachability from a partial inventory.
+func (s *Store) ListVersions(ctx context.Context) ([]*Manifest, error) {
+	head, err := s.current(ctx)
+	if err != nil {
+		return nil, err
+	}
+	files, err := s.store.List(ctx, ManifestFileName+"-")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*Manifest, 0, len(files))
+	found := false
+	for _, name := range files {
+		id, err := versionID(name)
+		if err != nil || id > head {
 			continue
 		}
-		b, err := s.store.Open(ctx, f)
+		m, err := s.read(ctx, id)
 		if err != nil {
-			continue // Skip unreadable files
+			return nil, err
 		}
-		// In a real implementation we would only read the header (metrics, timestamp)
-		// For now we read full for simplicity.
-		var m *Manifest
-		if filepath.Ext(f) == ".json" {
-			m = &Manifest{}
-			content, err := io.ReadAll(io.NewSectionReader(blobstore.ReaderAt(b), 0, b.Size()))
-			if err != nil {
-				b.Close()
-				continue // Skip on read error
-			}
-			if err := json.Unmarshal(content, m); err != nil {
-				b.Close()
-				continue
-			}
-		} else {
-			m, err = ReadBinary(io.NewSectionReader(blobstore.ReaderAt(b), 0, b.Size()))
-			if err != nil {
-				b.Close()
-				continue // Skip corrupted binary manifests
-			}
-		}
-		b.Close()
-		if m != nil {
-			manifests = append(manifests, m)
-		}
+		out = append(out, m)
+		found = found || id == head
 	}
-	return manifests, nil
+	if !found {
+		return nil, ErrInvalidManifest
+	}
+	return out, nil
 }
 
 // Save atomically saves a new manifest.
@@ -195,14 +180,15 @@ func (s *Store) Save(ctx context.Context, m *Manifest) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	m.Version = CurrentVersion
-	m.ID++
-	m.CreatedAt = time.Now()
+	next := *m
+	next.Version = CurrentVersion
+	next.ID++
+	next.CreatedAt = time.Now()
 
-	filename := fmt.Sprintf("%s-%06d.bin", ManifestFileName, m.ID)
+	filename := filename(next.ID)
 
 	var buf bytes.Buffer
-	if err := m.WriteBinary(&buf); err != nil {
+	if err := next.WriteBinary(&buf); err != nil {
 		return err
 	}
 
@@ -214,7 +200,19 @@ func (s *Store) Save(ctx context.Context, m *Manifest) error {
 	// Atomic Update of CURRENT
 	// S3: Strong consistency on overwrites
 	// Local: Atomic rename in Create/Put
-	return s.store.Put(ctx, CurrentFileName, []byte(filename))
+	if err := s.store.Put(ctx, CurrentFileName, []byte(filename)); err != nil {
+		// A reply can be lost or directory sync can fail after replacement.
+		// Reusing staging names is safe only while the prior head is intact.
+		probe, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		head, probeErr := s.current(probe)
+		if (probeErr == nil && head == m.ID) || (m.ID == 0 && errors.Is(probeErr, ErrNotFound)) {
+			return err
+		}
+		return errors.Join(ErrPublicationUnknown, err, probeErr)
+	}
+	*m = next
+	return nil
 }
 
 // DeleteVersion deletes the manifest file for the given version.

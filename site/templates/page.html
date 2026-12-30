@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="wrap layout">
+  <nav class="sidebar" aria-label="Documentation">
+    <details open>
+      <summary>Documentation</summary>
+      {% set group = "" %}
+      {% for item in root.pages %}
+        {% if group != item.extra.group %}
+          {% set_global group = item.extra.group %}
+          <strong>{{ group }}</strong>
+        {% endif %}
+        <a href="{{ item.permalink | safe }}" {% if item.path == page.path %}aria-current="page"{% endif %}>{{ item.extra.nav }}</a>
+      {% endfor %}
+    </details>
+  </nav>
+  <article>
+    <p class="eyebrow"><a href="{{ home | safe }}">Vecgo</a> <span>/</span> {{ page.extra.group }}</p>
+    <h1>{{ page.title }}</h1>
+    <p class="lede">{{ page.description }}</p>
+    {{ page.content | safe }}
+    <nav class="pager" aria-label="Adjacent pages">
+      {% for item in root.pages %}
+      {% if item.path == page.path %}
+        {% if not loop.first %}{% set prev = loop.index0 - 1 %}<a href="{{ root.pages[prev].permalink | safe }}">← {{ root.pages[prev].extra.nav }}</a>{% endif %}
+        {% if not loop.last %}{% set next = loop.index %}<a class="next" href="{{ root.pages[next].permalink | safe }}">{{ root.pages[next].extra.nav }} →</a>{% endif %}
+      {% endif %}
+      {% endfor %}
+    </nav>
+  </article>
+  <aside>
+    <nav aria-label="On this page">
+      <strong>On this page</strong>
+      {% for h in page.toc %}<a href="#{{ h.id }}">{{ h.title }}</a>{% endfor %}
+    </nav>
+    <a class="source" href="{{ repo }}/blob/main/site/content/{{ page.relative_path }}">Page source ↗</a>
+  </aside>
+</div>
+{% endblock content %}

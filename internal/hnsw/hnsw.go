@@ -1843,9 +1843,10 @@ func (h *HNSW) prepareQuery(s *searcher.Searcher, q []float32) ([]float32, error
 
 	// Normalize
 	if h.opts.NormalizeVectors {
-		if len(s.ScratchVec) < len(q) {
+		if cap(s.ScratchVec) < len(q) {
 			s.ScratchVec = make([]float32, len(q))
 		}
+		s.ScratchVec = s.ScratchVec[:len(q)]
 		copy(s.ScratchVec, q)
 		if !distance.NormalizeL2InPlace(s.ScratchVec) {
 			return nil, fmt.Errorf("hnsw: zero query vector")

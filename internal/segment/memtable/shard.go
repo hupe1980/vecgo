@@ -3,13 +3,14 @@ package memtable
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
+	"unique"
 
 	"github.com/hupe1980/vecgo/distance"
 	"github.com/hupe1980/vecgo/internal/arena"
 	idxhnsw "github.com/hupe1980/vecgo/internal/hnsw"
-	imetadata "github.com/hupe1980/vecgo/internal/metadata"
 	"github.com/hupe1980/vecgo/internal/searcher"
 	"github.com/hupe1980/vecgo/internal/segment"
 	"github.com/hupe1980/vecgo/internal/vectorstore"
@@ -30,7 +31,6 @@ type shard struct {
 	ids      *PagedIDStore
 	metadata *PagedMetaStore
 	payloads *PagedPayloadStore
-	columns  map[string]Column
 }
 
 // Close releases resources held by the shard.
@@ -99,7 +99,6 @@ func newShard(_ context.Context, id model.SegmentID, shardIdx uint8, dim int, me
 		metric:   metric,
 		idx:      h,
 		vectors:  store,
-		columns:  make(map[string]Column),
 		ids:      NewPagedIDStore(),
 		metadata: NewPagedMetaStore(),
 		payloads: NewPagedPayloadStore(),
@@ -175,7 +174,7 @@ func (s *shard) InsertWithPayload(ctx context.Context, id model.ID, vec []float3
 	return s.commitInsert(rowID, id, md, payload)
 }
 
-// commitInsert completes an insert by storing metadata, payload, and columnar data.
+// commitInsert completes an insert by storing metadata and payload.
 // Must be called under s.mu lock.
 func (s *shard) commitInsert(rowID model.RowID, id model.ID, md metadata.Document, payload []byte) (model.RowID, error) {
 	// Intern metadata
@@ -209,44 +208,7 @@ func (s *shard) commitInsert(rowID model.RowID, id model.ID, md metadata.Documen
 	// Append to Paged Stores (O(1))
 	s.ids.Append(id)
 	s.metadata.Append(interned)
-	s.payloads.Append(payload)
-
-	// Sync columnar metadata
-	// 1. Sync existing columns
-	targetLen := idx + 1
-	for key, col := range s.columns {
-		val, hasVal := md[key]
-		var v metadata.Value
-		if hasVal {
-			v = val
-		}
-
-		// Ensure column catches up to targetLen - 1 (backfill if needed)
-		for col.Len() < targetLen-1 {
-			col.Append(metadata.Value{}) // Append nulls
-		}
-
-		if col.Len() == targetLen {
-			col.Set(idx, v)
-		} else {
-			col.Append(v)
-		}
-	}
-
-	// 2. Handle new columns
-	for key, val := range md {
-		if _, exists := s.columns[key]; !exists {
-			// Create new column with initial capacity hint
-			col, err := createColumn(val.Kind, 1024)
-			if err == nil {
-				// Grow to current index (fill nulls)
-				col.Grow(idx)
-				// Append current value
-				col.Append(val)
-				s.columns[key] = col
-			}
-		}
-	}
+	s.payloads.Append(slices.Clone(payload))
 
 	return rowID, nil
 }
@@ -290,11 +252,7 @@ func (s *shard) Metric() distance.Metric {
 	return s.metric
 }
 
-// NOTE: Contexts are checked at shard boundaries only.
-// Index internals (HNSW, heaps, filters) are context-free by design
-// to guarantee correctness, predictability, and zero-overhead hot paths.
-
-func (s *shard) Search(ctx context.Context, q []float32, k int, filter segment.Filter, opts model.SearchOptions, searcherCtx *searcher.Searcher) error {
+func (s *shard) search(ctx context.Context, q []float32, k int, filter segment.Filter, opts model.SearchOptions, keys []unique.Handle[string], searcherCtx *searcher.Searcher) error {
 	// Check context BEFORE acquiring lock - stratified cancellation principle
 	if err := ctx.Err(); err != nil {
 		return err
@@ -307,23 +265,52 @@ func (s *shard) Search(ctx context.Context, q []float32, k int, filter segment.F
 		return fmt.Errorf("memtable is closed")
 	}
 
-	// Map segment.Filter to HNSW filter
-	hnswFilter := filter
-
-	// Handle user metadata filter
-	if opts.Filter != nil {
-		hnswFilter = newColumnarFilterWrapper(filter, opts.Filter, s.columns, uint32(s.ids.Count()))
+	// The HNSW filter receives shard-local row numbers. Exact scans apply
+	// eligibility to the packed segment row before bounding the result set.
+	if opts.Exact || opts.Filter != nil || filter != nil {
+		score, err := distance.Provider(s.metric)
+		if err != nil {
+			return err
+		}
+	rows:
+		for row := range uint32(s.ids.Count()) {
+			if row&255 == 0 && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			global := uint32(s.shardIdx)<<28 | row
+			if id, ok := s.ids.Get(row); !ok || id == 0 || !s.idx.ContainsID(uint64(row)) {
+				continue
+			}
+			srStats := &searcherCtx.FilterGateStats
+			srStats.NodesVisited++
+			if filter != nil && !filter.Matches(global) {
+				continue
+			}
+			if len(keys) > 0 {
+				doc, _ := s.metadata.Get(row)
+				for i, key := range keys {
+					if value, ok := doc[key]; !ok || !opts.Filter.Filters[i].MatchesValue(value) {
+						continue rows
+					}
+				}
+			}
+			vec, ok := s.vectors.GetVector(model.RowID(row))
+			if !ok {
+				return fmt.Errorf("missing active vector at row %d", global)
+			}
+			srStats.NodesPassedFilter++
+			srStats.CandidatesEvaluated++
+			srStats.DistanceComputations++
+			searcherCtx.Heap.TryPushBounded(searcher.InternalCandidate{SegmentID: uint32(s.id), RowID: global, Score: score(q, vec)}, k)
+		}
+		return nil
 	}
 
 	hnswOpts := &idxhnsw.SearchOptions{
-		EFSearch:    opts.NProbes,
-		Filter:      hnswFilter,
-		Selectivity: opts.Selectivity, // Pass selectivity hint for adaptive traversal
+		EFSearch: opts.NProbes,
 	}
 	if hnswOpts.EFSearch == 0 {
-		// Default EFSearch logic:
-		// Ensure at least 200 for good recall, but scale with k.
-		hnswOpts.EFSearch = max(k+100, 200)
+		hnswOpts.EFSearch = defaultSearchBreadth(k)
 	}
 
 	var sr *searcher.Searcher
@@ -358,10 +345,17 @@ func (s *shard) Search(ctx context.Context, q []float32, k int, filter segment.F
 		// Track candidates evaluated
 		sr.FilterGateStats.CandidatesEvaluated++
 
+		score := item.Distance
+		switch s.metric {
+		case distance.MetricDot:
+			score = -score
+		case distance.MetricCosine:
+			score = 1 - score
+		}
 		sr.Heap.TryPushBounded(searcher.InternalCandidate{
 			SegmentID: uint32(s.id),
 			RowID:     globalRowID,
-			Score:     item.Distance,
+			Score:     score,
 			Approx:    true,
 		}, k)
 	}
@@ -727,249 +721,15 @@ func (s *shard) Size() int64 {
 	return size
 }
 
-func (s *shard) EvaluateFilter(ctx context.Context, filter *metadata.FilterSet) (*imetadata.LocalBitmap, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	if filter == nil || len(filter.Filters) == 0 {
-		return nil, nil // All
-	}
-
-	// Check context before potentially expensive filter evaluation
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	count := int(s.ids.Count())
-	result := imetadata.GetPooledBitmap() // Use pooled bitmap
-
-	first := true
-
-	for _, f := range filter.Filters {
-		col, ok := s.columns[f.Key]
-		if !ok {
-			// Column doesn't exist - return empty pooled bitmap
-			return imetadata.GetPooledBitmap(), nil
-		}
-
-		// Type-specific optimizations to avoid per-row overhead (e.g. handle resolution)
-		var matchFunc func(i int) bool
-
-		// Optimization for Int (Common)
-		if ic, ok := col.(*intColumn); ok && f.Value.Kind == metadata.KindInt && f.Operator == metadata.OpEqual {
-			val, _ := f.Value.AsInt64()
-			matchFunc = func(i int) bool {
-				return i < len(ic.data) && ic.valid[i] && ic.data[i] == val
-			}
-		}
-
-		if first {
-			for i := range count {
-				if matchFunc != nil {
-					if matchFunc(i) {
-						result.Add(uint32(i))
-					}
-				} else if col.Matches(i, f.Value, f.Operator) {
-					result.Add(uint32(i))
-				}
-			}
-			first = false
-		} else {
-			// Intersect with existing result - use ToArrayInto to avoid Iterator allocation
-			scratch := result.ToArrayInto(nil)
-			newResult := imetadata.GetPooledBitmap()
-
-			for _, id := range scratch {
-				idx := int(id)
-				if matchFunc != nil {
-					if matchFunc(idx) {
-						newResult.Add(id)
-					}
-				} else if col.Matches(idx, f.Value, f.Operator) {
-					newResult.Add(id)
-				}
-			}
-			// Return old result to pool and use new one
-			imetadata.PutPooledBitmap(result)
-			result = newResult
-		}
-
-		if result.IsEmpty() {
-			return result, nil
-		}
-	}
-
-	return result, nil
-}
-
-// EvaluateFilterResult returns filter results using the zero-alloc FilterResult type.
-// This is the optimized path that avoids roaring bitmaps for low cardinality.
-// Uses QueryScratch for scratch space (zero allocations in steady state).
-func (s *shard) EvaluateFilterResult(ctx context.Context, filter *metadata.FilterSet, qs *imetadata.QueryScratch) (imetadata.FilterResult, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	if filter == nil || len(filter.Filters) == 0 {
-		return imetadata.AllResult(), nil // No filter = match all
-	}
-
-	// Check context before potentially expensive filter evaluation
-	if err := ctx.Err(); err != nil {
-		return imetadata.EmptyResult(), err
-	}
-
-	count := int(s.ids.Count())
-
-	// Use TmpRowIDs from scratch as our accumulator
-	out := qs.TmpRowIDs[:0]
-
-	first := true
-
-	for _, f := range filter.Filters {
-		col, ok := s.columns[f.Key]
-		if !ok {
-			// Column doesn't exist - no matches
-			qs.TmpRowIDs = out[:0]
-			return imetadata.EmptyResult(), nil
-		}
-
-		// Type-specific optimizations
-		var matchFunc func(i int) bool
-
-		if ic, ok := col.(*intColumn); ok && f.Value.Kind == metadata.KindInt && f.Operator == metadata.OpEqual {
-			val, _ := f.Value.AsInt64()
-			matchFunc = func(i int) bool {
-				return i < len(ic.data) && ic.valid[i] && ic.data[i] == val
-			}
-		}
-
-		if first {
-			// First filter: scan and collect matching IDs
-			for i := range count {
-				if matchFunc != nil {
-					if matchFunc(i) {
-						out = append(out, uint32(i))
-					}
-				} else if col.Matches(i, f.Value, f.Operator) {
-					out = append(out, uint32(i))
-				}
-			}
-			first = false
-		} else {
-			// Intersect: filter existing IDs in-place
-			writeIdx := 0
-			for _, id := range out {
-				idx := int(id)
-				if matchFunc != nil {
-					if matchFunc(idx) {
-						out[writeIdx] = id
-						writeIdx++
-					}
-				} else if col.Matches(idx, f.Value, f.Operator) {
-					out[writeIdx] = id
-					writeIdx++
-				}
-			}
-			out = out[:writeIdx]
-		}
-
-		if len(out) == 0 {
-			qs.TmpRowIDs = out
-			return imetadata.EmptyResult(), nil
-		}
-	}
-
-	qs.TmpRowIDs = out
-	return imetadata.RowsResult(out), nil
-}
-
-// FilterCursor returns a push-based cursor for filter evaluation.
-// This is the zero-allocation hot path for streaming filtered search.
-// Unlike EvaluateFilterResult (which materializes results), FilterCursor
-// pushes matching row IDs directly to the consumer, enabling:
-//   - Zero roaring allocations
-//   - Early termination
-//   - Segment-local execution
-//
-// The cursor borrows shard state and is valid until the shard changes.
-func (s *shard) FilterCursor(filter *metadata.FilterSet) imetadata.FilterCursor {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	count := uint32(s.ids.Count())
-	if count == 0 {
-		return imetadata.GetEmptyCursor()
-	}
-
-	if filter == nil || len(filter.Filters) == 0 {
-		return imetadata.NewAllCursor(count)
-	}
-
-	// Check if all filter columns exist
-	for _, f := range filter.Filters {
-		if _, ok := s.columns[f.Key]; !ok {
-			return imetadata.GetEmptyCursor()
-		}
-	}
-
-	// Return a column-based cursor that evaluates filters lazily
-	// We need to copy the columns map reference since we're releasing the lock
-	// The actual column data is append-only, so this is safe
-	return &shardFilterCursor{
-		shard:   s,
-		filters: filter.Filters,
-		count:   count,
-	}
-}
-
-// shardFilterCursor is a push-based filter cursor for memtable shards.
-// It evaluates filters lazily during iteration, avoiding materialization.
-type shardFilterCursor struct {
-	shard   *shard
-	filters []metadata.Filter
-	count   uint32
-}
-
-func (c *shardFilterCursor) ForEach(fn func(rowID uint32) bool) {
-	c.shard.mu.RLock()
-	defer c.shard.mu.RUnlock()
-
-	count := int(c.count)
-	filters := c.filters
-	columns := c.shard.columns
-
-rowLoop:
-	for id := 0; id < count; id++ {
-		// Check all filters (AND logic) with short-circuit
-		for _, f := range filters {
-			col := columns[f.Key]
-			if col == nil || !col.Matches(id, f.Value, f.Operator) {
-				continue rowLoop
-			}
-		}
-		// Passed all filters
-		if !fn(uint32(id)) {
-			return
-		}
-	}
-}
-
-func (c *shardFilterCursor) EstimateCardinality() int {
-	// Rough heuristic: 10% selectivity per filter
-	estimate := int(c.count)
-	for range c.filters {
-		estimate = estimate * 10 / 100
-		if estimate < 1 {
-			return 1
-		}
-	}
-	return estimate
-}
-
-func (c *shardFilterCursor) IsEmpty() bool { return c.count == 0 }
-func (c *shardFilterCursor) IsAll() bool   { return len(c.filters) == 0 }
-
 // Advise is a no-op for MemTable.
 func (s *shard) Advise(pattern segment.AccessPattern) error {
 	return nil
+}
+
+func defaultSearchBreadth(k int) int { return max(k+100, 200) }
+
+// PreferScan avoids graph traversal when the default search budget covers
+// at least the average number of rows per shard.
+func PreferScan(rows uint32, k int) bool {
+	return uint64(rows) <= shardCount*uint64(defaultSearchBreadth(k))
 }

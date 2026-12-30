@@ -34,6 +34,9 @@ func (s *CachingStore) Open(ctx context.Context, name string) (Blob, error) {
 	if err != nil {
 		return nil, err
 	}
+	if name == "CURRENT" {
+		return b, nil
+	}
 	return &CachingBlob{
 		inner:     b,
 		cache:     s.cache,
@@ -43,26 +46,36 @@ func (s *CachingStore) Open(ctx context.Context, name string) (Blob, error) {
 }
 
 func (s *CachingStore) Create(ctx context.Context, name string) (WritableBlob, error) {
-	// We don't cache writes, only reads. Invalidating cache on write might be needed
-	// if we support mutable blobs, but Segments are immutable.
-	// However, if we overwrite an existing blob, we should probably invalidate.
-	// For now, simple pass-through.
-	return s.inner.Create(ctx, name)
+	w, err := s.inner.Create(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	return &invalidatingWriter{WritableBlob: w, store: s, name: name}, nil
+}
+
+type invalidatingWriter struct {
+	WritableBlob
+	store *CachingStore
+	name  string
+}
+
+func (w *invalidatingWriter) Close() error {
+	err := w.WritableBlob.Close()
+	w.store.invalidate(w.name)
+	return err
+}
+
+func (s *CachingStore) invalidate(name string) {
+	s.cache.Invalidate(func(key cache.CacheKey) bool { return key.Kind == cache.CacheKindBlob && key.Path == name })
 }
 
 func (s *CachingStore) Put(ctx context.Context, name string, data []byte) error {
-	// Invalidate cache entries for this blob
-	s.cache.Invalidate(func(key cache.CacheKey) bool {
-		return key.Kind == cache.CacheKindBlob && key.Path == name
-	})
+	defer s.invalidate(name)
 	return s.inner.Put(ctx, name, data)
 }
 
 func (s *CachingStore) Delete(ctx context.Context, name string) error {
-	// Invalidate cache entries for this blob
-	s.cache.Invalidate(func(key cache.CacheKey) bool {
-		return key.Kind == cache.CacheKindBlob && key.Path == name
-	})
+	defer s.invalidate(name)
 	return s.inner.Delete(ctx, name)
 }
 
@@ -87,76 +100,36 @@ func (b *CachingBlob) Size() int64 {
 }
 
 func (b *CachingBlob) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-
-	// Check context before starting
-	if err := ctx.Err(); err != nil {
+	length, err := rangeLength(ctx, b.Size(), off, int64(len(p)))
+	if err != nil || length == 0 {
 		return 0, err
 	}
-
+	short := length < int64(len(p))
+	p = p[:length]
 	totalRead := 0
-
-	// Align to block boundaries
-	startBlock := off / b.blockSize
 	endBlock := (off + int64(len(p)) - 1) / b.blockSize
-
-	// Prefetch/Coalesce missing blocks
+	startBlock := off / b.blockSize
 	if err := b.fillCache(ctx, startBlock, endBlock); err != nil {
 		return 0, err
 	}
-
 	for blk := startBlock; blk <= endBlock; blk++ {
-		// Calculate block range
-		blkStart := blk * b.blockSize
-		// Offset within the block for the *request* (not the block itself)
-		// For the first block, we might start in the middle.
-		// For subsequent blocks, we start at 0.
-
-		// Map block coordinates to output buffer coordinates
-		// Data from this block that intersects with [off, off+len(p))
-
-		// Intersection:
-		// [blkStart, blkStart+b.blockSize)
-		// [off, off+len(p))
-
-		intersectStart := max(blkStart, off)
-		intersectEnd := min(blkStart+b.blockSize, off+int64(len(p)))
-
-		if intersectEnd <= intersectStart {
-			continue // Should not happen given logic loop
-		}
-
-		copySize := int(intersectEnd - intersectStart)
-
-		// Where in 'p' does this go?
-		dstOffset := intersectStart - off
-
-		// Get block data (either from cache or read from inner)
-		blockData, err := b.dofetchBlock(ctx, blk)
+		data, err := b.dofetchBlock(ctx, blk)
 		if err != nil {
-			// If EOF on a block read, it might be partial?
-			// But specific block logic handles boundaries.
 			return totalRead, err
 		}
-
-		// Where in 'blockData' do we read from?
-		srcOffset := intersectStart - blkStart
-
-		// Safety check
-		if srcOffset+int64(copySize) > int64(len(blockData)) {
-			// This might happen if file size is not a multiple of block size
-			// and we are at the last block.
-			copySize = len(blockData) - int(srcOffset)
+		start := max(0, off-blk*b.blockSize)
+		if start >= int64(len(data)) {
+			return totalRead, io.ErrUnexpectedEOF
 		}
-
-		if copySize > 0 {
-			n := copy(p[dstOffset:dstOffset+int64(copySize)], blockData[srcOffset:])
-			totalRead += n
+		n := copy(p[totalRead:], data[start:])
+		totalRead += n
+		if totalRead < len(p) && int64(n) < b.blockSize-start {
+			return totalRead, io.ErrUnexpectedEOF
 		}
 	}
-
+	if short {
+		return totalRead, io.EOF
+	}
 	return totalRead, nil
 }
 
@@ -298,12 +271,12 @@ func (b *CachingBlob) dofetchBlock(ctx context.Context, blkIdx int64) ([]byte, e
 	return validData, nil
 }
 
-// ReadRange optimizes for larger reads by bypassing cache or pre-warming?
-// For now, simpler implementation: utilize the generic ReadRange which usually calls ReadAt.
-// OR, we can just use the default implementation or delegate to ReadAt loop.
+// ReadRange streams a bounded section through the block cache.
 func (b *CachingBlob) ReadRange(ctx context.Context, off, length int64) (io.ReadCloser, error) {
-	// TODO: For very large ranges, we might bypass cache to avoid thrashing?
-	// For now, just use SectionReader which calls ReadAt.
+	length, err := rangeLength(ctx, b.Size(), off, length)
+	if err != nil {
+		return nil, err
+	}
 	return io.NopCloser(&contextSectionReader{blob: b, ctx: ctx, off: off, limit: off + length}), nil
 }
 

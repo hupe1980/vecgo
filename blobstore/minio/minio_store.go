@@ -3,14 +3,12 @@ package minio
 import (
 	"bytes"
 	"context"
-	"errors"
 	"io"
-	"path"
 	"sort"
 	"strings"
-	"sync/atomic"
 
 	"github.com/hupe1980/vecgo/blobstore"
+	"github.com/hupe1980/vecgo/blobstore/internal/remote"
 	"github.com/minio/minio-go/v7"
 )
 
@@ -28,12 +26,12 @@ func NewStore(client *minio.Client, bucket, rootPrefix string) *Store {
 	return &Store{
 		client: client,
 		bucket: bucket,
-		prefix: rootPrefix,
+		prefix: remote.Prefix(rootPrefix),
 	}
 }
 
 func (s *Store) key(name string) string {
-	return path.Join(s.prefix, name)
+	return s.prefix + name
 }
 
 // Open opens an existing blob for reading.
@@ -50,12 +48,13 @@ func (s *Store) Open(ctx context.Context, name string) (blobstore.Blob, error) {
 		return nil, err
 	}
 
-	return &minioBlob{
-		client: s.client,
-		bucket: s.bucket,
-		key:    key,
-		size:   info.Size,
-	}, nil
+	return &remote.Blob{Length: info.Size, Fetch: func(ctx context.Context, start, end int64) (io.ReadCloser, error) {
+		opts := minio.GetObjectOptions{}
+		if err := opts.SetRange(start, end); err != nil {
+			return nil, err
+		}
+		return s.client.GetObject(ctx, s.bucket, key, opts)
+	}}, nil
 }
 
 // Put writes a blob atomically.
@@ -68,21 +67,10 @@ func (s *Store) Put(ctx context.Context, name string, data []byte) error {
 // Create creates a new blob for streaming writes.
 func (s *Store) Create(ctx context.Context, name string) (blobstore.WritableBlob, error) {
 	key := s.key(name)
-	pr, pw := io.Pipe()
-
-	blob := &minioWritableBlob{
-		pw:   pw,
-		done: make(chan error, 1),
-	}
-
-	// Start upload in background
-	go func() {
-		_, err := s.client.PutObject(ctx, s.bucket, key, pr, -1, minio.PutObjectOptions{})
-		_ = pr.CloseWithError(err)
-		blob.done <- err
-	}()
-
-	return blob, nil
+	return remote.Upload(ctx, func(r io.Reader) error {
+		_, err := s.client.PutObject(ctx, s.bucket, key, r, -1, minio.PutObjectOptions{})
+		return err
+	})
 }
 
 // Delete removes a blob.
@@ -111,98 +99,14 @@ func (s *Store) List(ctx context.Context, prefix string) ([]string, error) {
 		if obj.Err != nil {
 			return nil, obj.Err
 		}
-		// Strip our root prefix
-		name := strings.TrimPrefix(obj.Key, s.prefix)
-		name = strings.TrimPrefix(name, "/")
-		if name != "" {
+		if name, ok := strings.CutPrefix(obj.Key, s.prefix); ok && name != "" && strings.HasPrefix(name, prefix) {
 			names = append(names, name)
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	sort.Strings(names)
 	return names, nil
-}
-
-// minioBlob implements blobstore.Blob for MinIO.
-type minioBlob struct {
-	client *minio.Client
-	bucket string
-	key    string
-	size   int64
-}
-
-func (b *minioBlob) Size() int64 {
-	return b.size
-}
-
-func (b *minioBlob) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
-	opts := minio.GetObjectOptions{}
-	end := off + int64(len(p)) - 1
-	if end >= b.size {
-		end = b.size - 1
-	}
-	if err := opts.SetRange(off, end); err != nil {
-		return 0, err
-	}
-
-	obj, err := b.client.GetObject(ctx, b.bucket, b.key, opts)
-	if err != nil {
-		return 0, err
-	}
-	defer obj.Close()
-
-	return io.ReadFull(obj, p[:end-off+1])
-}
-
-func (b *minioBlob) ReadRange(ctx context.Context, off, length int64) (io.ReadCloser, error) {
-	opts := minio.GetObjectOptions{}
-	end := off + length - 1
-	if end >= b.size {
-		end = b.size - 1
-	}
-	if err := opts.SetRange(off, end); err != nil {
-		return nil, err
-	}
-
-	obj, err := b.client.GetObject(ctx, b.bucket, b.key, opts)
-	if err != nil {
-		return nil, err
-	}
-	return obj, nil
-}
-
-func (b *minioBlob) Close() error {
-	return nil
-}
-
-// minioWritableBlob implements blobstore.WritableBlob for MinIO.
-type minioWritableBlob struct {
-	pw       *io.PipeWriter
-	done     chan error
-	finished atomic.Bool
-}
-
-func (b *minioWritableBlob) Write(p []byte) (int, error) {
-	return b.pw.Write(p)
-}
-
-func (b *minioWritableBlob) Close() error {
-	if !b.finished.CompareAndSwap(false, true) {
-		return errors.New("already closed")
-	}
-	if err := b.pw.Close(); err != nil {
-		return err
-	}
-	return <-b.done
-}
-
-func (b *minioWritableBlob) Abort() error {
-	if !b.finished.CompareAndSwap(false, true) {
-		return nil
-	}
-	return b.pw.CloseWithError(errors.New("upload aborted"))
-}
-
-func (b *minioWritableBlob) Sync() error {
-	return nil // Streaming upload, no sync needed
 }

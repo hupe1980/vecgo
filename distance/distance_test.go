@@ -161,3 +161,14 @@ func TestMetric(t *testing.T) {
 		assert.Error(t, err, "Should error for byte provider with L2")
 	})
 }
+
+func TestNormalizeExtremeVectors(t *testing.T) {
+	for _, x := range []float32{math.SmallestNonzeroFloat32, 1e-22, math.MaxFloat32} {
+		v := []float32{x, -x}
+		require.True(t, NormalizeL2InPlace(v))
+		require.InDelta(t, 1, Dot(v, v), 1e-6)
+	}
+	for _, x := range []float32{0, float32(math.NaN()), float32(math.Inf(1))} {
+		require.False(t, NormalizeL2InPlace([]float32{x}))
+	}
+}

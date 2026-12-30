@@ -114,14 +114,14 @@ func TestEngine(t *testing.T) {
 	// Should find 1 and 3.
 	assert.Len(t, cands7, 2)
 
-	// Verify old segments are gone
+	// Older manifests still need these segments until vacuum.
 	for _, id := range segmentsToCompact {
 		filename := filepath.Join(dir, fmt.Sprintf("segment_%d.bin", id))
 		_, err := os.Stat(filename)
-		assert.True(t, os.IsNotExist(err), "segment %d should be deleted", id)
+		require.NoError(t, err)
 
 		payloadFilename := filepath.Join(dir, fmt.Sprintf("segment_%d.payload", id))
 		_, err = os.Stat(payloadFilename)
-		assert.True(t, os.IsNotExist(err), "segment %d payload should be deleted", id)
+		require.NoError(t, err)
 	}
 }

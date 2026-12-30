@@ -1,0 +1,102 @@
+{% set root = get_section(path="_index.md") %}
+{% set quickstart = get_url(path="@/quickstart.md") %}
+{% set home = get_url(path="@/_index.md") %}
+{% set repo = config.extra.repo %}
+{% set cover = get_url(path="assets/preview.png") %}
+{% if page %}
+  {% set title = page.title ~ " · Vecgo" %}
+  {% set summary = page.description %}
+  {% set canonical = page.permalink %}
+{% else %}
+  {% set title = root.title %}
+  {% set summary = config.description %}
+  {% set canonical = home %}
+{% endif %}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}{{ title }}{% endblock title %}</title>
+  <meta name="description" content="{{ summary }}">
+  <meta name="theme-color" content="#f9faf6">
+  <link rel="icon" href="{{ get_url(path='assets/mark.svg') }}" type="image/svg+xml">
+  <link rel="preload" href="{{ get_url(path='assets/dm-sans.woff2') }}" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="{{ get_url(path='assets/site.css', cachebust=true) }}">
+  {% block metadata %}
+  <link rel="canonical" href="{{ canonical | safe }}">
+  <meta property="og:url" content="{{ canonical | safe }}">
+  <meta property="og:site_name" content="Vecgo">
+  <meta property="og:type" content="{% if page %}article{% else %}website{% endif %}">
+  <meta property="og:title" content="{{ title }}">
+  <meta property="og:description" content="{{ summary }}">
+  <meta property="og:image" content="{{ cover | safe }}">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Vecgo, an embedded vector database for Go. A query connected to its three nearest neighbors.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="{{ title }}">
+  <meta name="twitter:description" content="{{ summary }}">
+  <meta name="twitter:image" content="{{ cover | safe }}">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {"@type":"WebSite","@id":"{{ home | safe }}#website","name":"Vecgo","url":"{{ home | safe }}","inLanguage":"en"},
+      {% if page %}
+      {"@type":"TechArticle","headline":{{ page.title | json_encode | safe }},"url":"{{ canonical | safe }}","inLanguage":"en",
+       "description":{{ summary | json_encode | safe }},"isPartOf":{"@id":"{{ home | safe }}#website"},
+       "about":{"@type":"SoftwareSourceCode","name":"Vecgo","codeRepository":"{{ repo | safe }}","programmingLanguage":"Go"}},
+      {"@type":"BreadcrumbList","itemListElement":[
+        {"@type":"ListItem","position":1,"name":"Vecgo","item":"{{ home | safe }}"},
+        {"@type":"ListItem","position":2,"name":{{ page.title | json_encode | safe }},"item":"{{ canonical | safe }}"}
+      ]}
+      {% else %}
+      {"@type":"SoftwareSourceCode","name":"Vecgo","url":"{{ home | safe }}",
+       "description":{{ summary | json_encode | safe }},"programmingLanguage":"Go","codeRepository":"{{ repo | safe }}",
+       "license":"https://www.apache.org/licenses/LICENSE-2.0","runtimePlatform":"Go 1.26 or newer",
+       "image":"{{ cover | safe }}","subjectOf":{"@type":"TechArticle","url":"{{ quickstart | safe }}"}}
+      {% endif %}
+    ]
+  }
+  </script>
+  {% endblock metadata %}
+  <script defer src="{{ get_url(path='assets/site.js',cachebust=true) }}"></script>
+</head>
+<body>
+  <a class="skip" href="#content">Skip to content</a>
+  <header class="mast">
+    <div class="wrap bar">
+      <a class="brand" href="{{ home | safe }}"><img alt="" width="34" height="34" src="{{ get_url(path='assets/mark.svg') }}">Vecgo</a>
+      <nav class="main-nav" aria-label="Primary">
+        <a href="{{ quickstart | safe }}">Docs</a>
+        <a href="{{ get_url(path='@/reference.md') }}">API</a>
+        <a href="{{ repo }}/tree/main/examples">Examples</a>
+      </nav>
+      <button class="find" data-search hidden aria-label="Search docs">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="6"/><path d="m13 13 5 5"/></svg>
+        <span>Search docs</span><kbd>/</kbd>
+      </button>
+      <a class="git" href="{{ repo }}">GitHub <span aria-hidden="true">↗</span></a>
+    </div>
+  </header>
+  <main id="content">{% block content %}{% endblock content %}</main>
+  <footer>
+    <div class="wrap bar">
+      <span>Vecgo · <a href="{{ repo }}/blob/main/LICENSE">Apache 2.0</a></span>
+      <a href="{{ get_url(path='@/faq.md') }}">FAQ</a>
+      <a href="{{ repo }}/blob/main/CHANGELOG.md">Changelog</a>
+      <a href="{{ repo }}/tree/main/benchmark_test">Benchmarks</a>
+      <a href="{{ repo }}/issues">Report an issue ↗</a>
+    </div>
+  </footer>
+  <dialog id="search" aria-label="Search documentation" data-index="{{ get_url(path='search_index.en.json') }}">
+    <form method="dialog">
+      <input type="search" placeholder="Search guides and Go methods" aria-label="Search terms" autocomplete="off" autofocus>
+      <button>Close</button>
+    </form>
+    <p role="status"></p>
+    <nav aria-label="Search results"></nav>
+  </dialog>
+</body>
+</html>

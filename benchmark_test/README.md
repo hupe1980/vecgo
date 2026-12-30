@@ -1,225 +1,41 @@
-# Benchmarks (Vecgo)
+# Vecgo benchmarks
 
-This folder contains the production-grade benchmark suite for performance testing and regression detection.
+Use the same machine, Go version, CPU settings, dataset, predicate and projection for each comparison. Record the commit and any local changes. Keep setup and verification outside the timed loop.
 
-## Quick Start (Fast Benchmarks with Fixtures)
+## Run without fixtures
 
-The benchmark suite uses **pre-built fixtures** for instant startup. This eliminates the massive overhead of rebuilding indexes (10-60 seconds) for each benchmark.
-
-```bash
-# One-time: Generate fixtures (~2 minutes)
-go test -tags=genfixtures -run=TestGenerateFixtures -v ./benchmark_test/...
-
-# Run fast benchmarks using fixtures
-go test -bench=BenchmarkFast -benchtime=1s -run=^$ ./benchmark_test/...
-
-# Quick CI benchmarks (small fixtures only)
-go test -tags=genfixtures -run=TestGenerateFixtures -short -v ./benchmark_test/...
-go test -bench=BenchmarkFast -benchtime=1s -short -run=^$ ./benchmark_test/...
+```sh
+go test ./benchmark_test -run '^TestRecallDenominator$'
+go test ./benchmark_test -run '^$' -bench '^BenchmarkSearchPaths$' -benchmem -count=5
+go test ./benchmark_test -run '^$' -bench '^BenchmarkHybridSearch$' -benchmem
 ```
 
-**Performance comparison:**
-| Benchmark Style | Time | CPU Usage | Notes |
-|-----------------|------|-----------|-------|
-| Old (rebuild each time) | 21s | 197s | Wastes 90% on index building |
-| New (fixtures) | 18s | 19s | **10x less CPU, instant startup** |
+SearchPaths generates 2,048 float32 vectors of dimension 32 with seed 42. The same 32 queries ask for ten IDs and scores on the active table and a single committed flat segment. It reports allocations, eligible rows and recall against an independent exhaustive top-k calculation. Equality selects bucket 2 and the range selects bucket 0. The conjunction selects bucket 2 using two bounds. The small active table uses an exact scan by default. Explicit probe counts exercise the graph.
 
-## Fixture System
+Recall counts each correct ID once and divides by the full number of eligible reference results up to k. The test treats an empty reference as zero. Report empty-reference cases separately. A short response cannot earn full credit by returning only the best match. ID-based evaluation is sensitive to ties at the cutoff.
 
-### The 5-Distribution Framework (Best-in-Class Methodology)
+HybridSearch compares vector recall and one-based reciprocal rank fusion. Its reference uses exhaustive vector scores and the same BM25 ranking. The lexical-only measurement reports hit count.
 
-Based on industry analysis (Snowflake, BigQuery, DuckDB), we benchmark against **5 targeted distributions**:
+## Generate persistent fixtures
 
-| Distribution | Fixture | What It Tests | Failure Mode |
-|--------------|---------|---------------|--------------|
-| **Uniform** | `uniform_*` | Baseline, algorithmic efficiency | Happy path, SIMD |
-| **Zipfian** | `zipfian_*` | Hot keys, cache behavior | Planner lies |
-| **Segment-local skew** | `seglocal_*` | Planner correctness | Global 1% vs per-segment 90% |
-| **Correlated vectors** | `correlated_*` | ANN + filter interaction | Graph pruning impact |
-| **Boolean adversarial** | `booladv_*` | Bitmap operations | Allocation cliffs |
-
-### Available Fixtures
-
-| Fixture | Dim | Vectors | Distribution | Use Case |
-|---------|-----|---------|--------------|----------|
-| `uniform_128d_10k` | 128 | 10K | Uniform | CI, quick iteration |
-| `zipfian_128d_10k` | 128 | 10K | Zipfian | CI, realistic |
-| `uniform_128d_50k` | 128 | 50K | Uniform | Standard benchmarks |
-| `zipfian_128d_50k` | 128 | 50K | Zipfian | Optimization validation |
-| `seglocal_128d_50k` | 128 | 50K | Segment-local skew | Planner testing |
-| `correlated_128d_50k` | 128 | 50K | Correlated | ANN+filter interaction |
-| `booladv_128d_50k` | 128 | 50K | Boolean adversarial | Bitmap stress |
-| `nofilter_128d_50k` | 128 | 50K | No filter | Unfiltered baseline |
-| `uniform_768d_50k` | 768 | 50K | Uniform | Production dimensions |
-| `zipfian_768d_50k` | 768 | 50K | Zipfian | Production + realistic |
-| `uniform_768d_100k` | 768 | 100K | Uniform | Large-scale testing |
-| `zipfian_768d_100k` | 768 | 100K | Zipfian | Production-scale |
-
-### Fixture Commands
-
-```bash
-# List fixture status
-go test -tags=genfixtures -run=TestListFixtures -v ./benchmark_test/...
-
-# Generate specific fixture
-go test -tags=genfixtures -run=TestGenerateFixture/uniform_768d_100k -v ./benchmark_test/...
-
-# Clean all fixtures
-go test -tags=genfixtures -run=TestCleanFixtures -v ./benchmark_test/...
+```sh
+go test -tags=genfixtures -run '^TestGenerateFixture$/^uniform_128d_(10k|50k)$' -timeout=10m ./benchmark_test
+go test -run '^$' -bench '^BenchmarkRecallQPSTradeoff$' -benchmem ./benchmark_test
+go test -tags=genfixtures -run '^TestListFixtures$' -v ./benchmark_test
 ```
 
-## Benchmark Categories
+Fixtures live under ignored `testdata/fixtures-v4/`. Generating a named fixture replaces that fixture. Benchmark readers open it read-only. The tradeoff benchmark uses k of 1, 5 and 10 and applies the same 1% bucket threshold as the stored top-ten reference. It reports the observed match fraction. Use `-short` to select the 10k fixture. Missing fixtures skip dependent benchmarks.
 
-### Fast Benchmarks (Recommended - uses fixtures)
-- `BenchmarkFastSearch` - Search across all 5 distributions with varying selectivity
-- `BenchmarkFastBatchSearch` - Batched search throughput
-- `BenchmarkFastConcurrentSearch` - Concurrent search scaling
-- `BenchmarkFastFiltered` - Filtered search at all selectivities
-- `BenchmarkFastDimensions` - Search across embedding dimensions
+These fixtures exercise flat storage. For graph quality, use active graph measurements or compact explicitly, check the per-segment path and encoding, then compare against `WithExact()`. Separate page-cache state, result materialization and predicate selectivity when reporting results.
 
-### Production Metrics Benchmarks (`metrics_bench_test.go`)
-Essential for SLA compliance and capacity planning:
-- `BenchmarkLatencyPercentiles` - P50/P95/P99/P99.9 search latency
-- `BenchmarkLatencyUnderLoad` - Latency percentiles under concurrent load
-- `BenchmarkMemoryFootprint` - Memory usage per vector (bytes/vec, overhead ratio)
-- `BenchmarkIndexBuildTime` - Time to build index from scratch
-- `BenchmarkColdStart` - First-query latency after Open() (serverless critical)
-- `BenchmarkRecallQPSTradeoff` - Recall vs throughput Pareto frontier
-- `BenchmarkDeletePerformance` - Delete throughput and post-delete search
-- `BenchmarkGCPressure` - Allocation patterns under sustained load
+## Compare runs
 
-### Algorithm Tuning Benchmarks (`tuning_bench_test.go`)
-For optimizing HNSW/DiskANN parameters:
-- `BenchmarkEfSearchTuning` - Effect of ef_search on recall/latency
-- `BenchmarkBuildQuality` - Build time vs search quality trade-off
-- `BenchmarkDimensionScaling` - Performance across embedding dimensions
-- `BenchmarkBatchSizeOptimal` - Find optimal batch size for insert throughput
+Save the output of the same benchmark command before and after the change. Use `benchstat before.txt after.txt` to inspect variation. The Justfile provides `bench-baseline`, `bench-current` and `bench-compare` for broader runs. Results are local to the workload.
 
-### Insert Benchmarks (`insert_bench_test.go`)
-- `BenchmarkInsert` - Single insert across dimensions (128, 768, 1536)
-- `BenchmarkBatchInsert` - Batch insert with varying batch sizes
-- `BenchmarkDeferredInsert` - Bulk load path (deferred indexing)
-- `BenchmarkConcurrentInsert` - Concurrent insert scaling (1-8 goroutines)
+## Filtered hybrid search
 
-### MemTable Search Benchmarks (`search_only_bench_test.go`)
-- `BenchmarkSearchOnly` - MemTable (L0) search path with proper methodology
-- `BenchmarkSearchOnlySelectivity` - Selectivity sweep on MemTable path
-
-### Workload Benchmarks (`workload_bench_test.go`)
-- `BenchmarkMixedWorkload` - Concurrent read/write at various ratios (50-99% reads)
-- `BenchmarkBurstWorkload` - Burst traffic simulation
-- `BenchmarkReadAfterWrite` - Memtable search path (real-time apps)
-- `BenchmarkThroughputUnderLoad` - Sustained load throughput
-
-### Hybrid Search (`hybrid_bench_test.go`)
-- `BenchmarkHybridSearch` - Vector/Hybrid/Lexical comparison
-
-### Other Benchmarks
-- `BenchmarkCompaction_Pressure` - Compaction under write load
-- `BenchmarkBinaryQuantizer_Distance` - Binary quantizer performance
-- `BenchmarkStorage_ReadRandom` - Storage layer random reads
-
-## Data Distributions
-
-| Distribution | Description | Activates |
-|--------------|-------------|-----------|
-| **Uniform** | Random vectors, modulo bucket | Adversarial baseline |
-| **Zipfian** | Clustered vectors, power-law buckets | Segment purity, HNSW locality, pruning |
-| **NoFilter** | No metadata | Pure vector search baseline |
-
-## Metrics Reported
-
-| Metric | Description |
-|--------|-------------|
-| `ns/op` | Latency per operation (lower is better) |
-| `allocs/op` | Allocations per operation (lower is better) |
-| `vectors/sec` | Insert throughput |
-| `qps` | Query throughput |
-| `ops/sec` | Combined operations throughput |
-| `recall@10` | Search quality (higher is better) |
-| `P50_μs` | Median latency in microseconds |
-| `P95_μs` | 95th percentile latency |
-| `P99_μs` | 99th percentile latency (tail latency) |
-| `P99.9_μs` | 99.9th percentile latency |
-| `bytes/vec` | Memory usage per vector |
-| `overhead_ratio` | Memory overhead vs raw vector size |
-| `open_ms` | Time to open database |
-| `cold_start_ms` | Open + first query latency |
-
-## Running Benchmarks
-
-```bash
-# RECOMMENDED: Fast benchmarks with fixtures
-go test -bench=BenchmarkFast -benchtime=1s -run=^$ ./benchmark_test/...
-
-# Production metrics (latency percentiles, memory, cold start)
-go test -bench='BenchmarkLatency|BenchmarkMemory|BenchmarkCold' -short -run=^$ ./benchmark_test/...
-
-# Algorithm tuning (dimension scaling, batch size optimization)
-go test -bench=BenchmarkDimension -short -run=^$ ./benchmark_test/...
-
-# All benchmarks (rebuilds indexes each run)
-just bench-current
-
-# Full benchmark suite (30+ minutes, requires significant RAM)
-just bench-full
-
-# Filtered search comparison
-go test -bench=BenchmarkFastFiltered -benchtime=3s -run=^$ ./benchmark_test/...
-
-# Run with memory profiling
-go test -bench=BenchmarkFastSearch -benchmem -memprofile=mem.out -run=^$ ./benchmark_test/...
-
-# CPU profiling
-go test -bench=BenchmarkFastSearch -cpuprofile=cpu.out -run=^$ ./benchmark_test/...
+```sh
+GOMAXPROCS=2 go test ./benchmark_test -run '^$' -bench '^BenchmarkFilteredHybrid$' -benchmem -count=5
 ```
 
-## Baseline Comparison
-
-```bash
-# Install benchstat (once)
-go install golang.org/x/perf/cmd/benchstat@latest
-
-# Record baseline
-just bench-baseline
-
-# Compare against baseline
-benchstat benchmark_test/baseline.txt benchmark_test/current.txt
-```
-
-## Profiling
-
-```bash
-# CPU profile
-go test -bench=BenchmarkConcurrentSearch -cpuprofile=cpu.out ./benchmark_test/...
-go tool pprof -http=:8080 cpu.out
-
-# Memory profile
-go test -bench=BenchmarkMixedWorkload -memprofile=mem.out ./benchmark_test/...
-go tool pprof -http=:8080 mem.out
-
-# Block profile (for concurrency analysis)
-go test -bench=BenchmarkConcurrentInsert -blockprofile=block.out ./benchmark_test/...
-```
-
-## Configuration
-
-Standard dimensions (matching real-world embeddings):
-- `128` - Fast CI benchmarks
-- `768` - OpenAI text-embedding-3-small, Cohere v3
-- `1536` - OpenAI text-embedding-3-large
-
-Standard dataset sizes:
-- `10K` - Quick iteration
-- `50K` - Default CI
-- `100K` - Production-scale
-
-## Methodology
-
-- **Single query per iteration** — Each `b.N` iteration executes exactly one query (not batched)
-- **Deterministic seed** (`benchSeed=42`) for reproducible comparisons
-- **Warmup** before search benchmarks
-- **Setup outside timed region** (`b.ResetTimer()` after data loading)
-- **Custom metrics** via `b.ReportMetric()`
-- **Parallel benchmarks** via `b.RunParallel()` for concurrency testing
-- **Memory limit** — Default 64MB memtable to prevent OOM during test runs
+All 10,000 records match one keyword. A range filter admits 1% or 50% of rows, either spread through insertion order or clustered at the end. Each case requests ten IDs and scores from 32-dimensional vectors, first in the active table and then after commit. Compare allocations as well as time. Check ranking equivalence separately with `go test ./lexical/bm25 -run TestFilteredRanking`.

@@ -111,36 +111,36 @@ func TestTypesHelper(t *testing.T) {
 		assert.Equal(t, "a:", Array([]Value{}).Key())
 	})
 
-	t.Run("NewValue", func(t *testing.T) {
-		v, err := NewValue(nil)
+	t.Run("FromAny", func(t *testing.T) {
+		v, err := FromAny(nil)
 		assert.NoError(t, err)
 		assert.Equal(t, KindNull, v.Kind)
 
-		v, err = NewValue(int(1))
+		v, err = FromAny(int(1))
 		assert.NoError(t, err)
 		assert.Equal(t, KindInt, v.Kind)
 
-		v, err = NewValue(int64(1))
+		v, err = FromAny(int64(1))
 		assert.NoError(t, err)
 		assert.Equal(t, KindInt, v.Kind)
 
-		v, err = NewValue(1.1)
+		v, err = FromAny(1.1)
 		assert.NoError(t, err)
 		assert.Equal(t, KindFloat, v.Kind)
 
-		v, err = NewValue("s")
+		v, err = FromAny("s")
 		assert.NoError(t, err)
 		assert.Equal(t, KindString, v.Kind)
 
-		v, err = NewValue(true)
+		v, err = FromAny(true)
 		assert.NoError(t, err)
 		assert.Equal(t, KindBool, v.Kind)
 
-		v, err = NewValue([]interface{}{1, "s"})
+		v, err = FromAny([]interface{}{1, "s"})
 		assert.NoError(t, err)
 		assert.Equal(t, KindArray, v.Kind)
 
-		_, err = NewValue(complex(1, 1))
+		_, err = FromAny(complex(1, 1))
 		assert.Error(t, err)
 	})
 }
