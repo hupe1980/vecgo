@@ -2,7 +2,10 @@ package minio
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"testing"
+	"time"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
@@ -26,7 +29,8 @@ func TestMinioStore_Integration(t *testing.T) {
 		t.Skipf("MinIO client creation failed: %v", err)
 	}
 
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
 
 	// Check if MinIO is reachable
 	_, err = client.ListBuckets(ctx)
@@ -42,7 +46,7 @@ func TestMinioStore_Integration(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	store := NewStore(client, bucket, "test-prefix/")
+	store := NewStore(client, bucket, fmt.Sprintf("test-vecgo-%d/", time.Now().UnixNano()))
 
 	// Test Put and Open
 	data := []byte("hello minio world")
@@ -65,8 +69,7 @@ func TestMinioStore_Integration(t *testing.T) {
 	require.NoError(t, err)
 	rc, err := blob2.ReadRange(ctx, 6, 5)
 	require.NoError(t, err)
-	partBuf := make([]byte, 5)
-	_, err = rc.Read(partBuf)
+	partBuf, err := io.ReadAll(rc)
 	require.NoError(t, err)
 	assert.Equal(t, "minio", string(partBuf))
 	require.NoError(t, rc.Close())
