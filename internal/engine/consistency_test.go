@@ -11,6 +11,7 @@ import (
 
 	"github.com/hupe1980/vecgo/blobstore"
 	"github.com/hupe1980/vecgo/distance"
+	"github.com/hupe1980/vecgo/internal/manifest"
 	"github.com/hupe1980/vecgo/metadata"
 	"github.com/hupe1980/vecgo/model"
 	"github.com/stretchr/testify/require"
@@ -72,8 +73,8 @@ func TestPayloadValidation(t *testing.T) {
 			for _, edit := range []func([]byte){
 				func(p []byte) { clear(p[:4]) },
 				func(p []byte) { p[4] = 1 },
-				func(p []byte) { binary.LittleEndian.PutUint64(p[20:], 1) },
-				func(p []byte) { binary.LittleEndian.PutUint64(p[68:], math.MaxUint64) },
+				func(p []byte) { binary.LittleEndian.PutUint64(p[12:], 1) },
+				func(p []byte) { binary.LittleEndian.PutUint64(p[7*12:], math.MaxUint64) },
 			} {
 				bad := append([]byte(nil), b...)
 				edit(bad)
@@ -199,7 +200,8 @@ func TestVersionErrors(t *testing.T) {
 	s := blobstore.NewMemoryStore()
 	_, err := OpenRemote(ctx, s, WithVersion(42))
 	require.ErrorIs(t, err, ErrNotFound)
-	require.NoError(t, s.Put(ctx, "CURRENT", []byte("MANIFEST-000002.bin")))
+	require.NoError(t, manifest.NewStore(s).Save(ctx, &manifest.Manifest{ID: 1}))
+	require.NoError(t, s.Delete(ctx, "MANIFEST-000002.bin"))
 	_, err = OpenRemote(ctx, s, WithDimension(2), WithMetric(distance.MetricL2))
 	require.ErrorIs(t, err, ErrCorrupt)
 	files, err := s.List(ctx, "")

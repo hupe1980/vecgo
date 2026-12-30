@@ -69,15 +69,12 @@ func (e *Engine) search(ctx context.Context, q []float32, o model.SearchOptions,
 		}
 		e.metrics.OnSearch(time.Since(start), strategy, o.K, len(out), err)
 	}()
-	if err := ctx.Err(); err != nil {
+	view, err := e.beginRead(ctx)
+	if err != nil {
 		return nil, err
 	}
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	if e.closed.Load() {
-		return nil, ErrClosed
-	}
-	return e.searchLocked(ctx, q, o, threshold, &strategy)
+	defer view.release()
+	return view.rank(ctx, q, o, threshold, &strategy)
 }
 
 // SearchIter releases the engine read lock before invoking caller code.
@@ -100,8 +97,9 @@ func (e *Engine) SearchIter(ctx context.Context, q []float32, k int, opts ...fun
 	}
 }
 
-// searchLocked uses one visibility boundary and one bounded heap across segments.
-func (e *Engine) searchLocked(ctx context.Context, q []float32, o model.SearchOptions, threshold *float32, strategy *string) ([]model.Candidate, error) {
+// rank uses one visibility boundary and one bounded heap across segments.
+func (view *readView) rank(ctx context.Context, q []float32, o model.SearchOptions, threshold *float32, strategy *string) ([]model.Candidate, error) {
+	e := view.engine
 	if err := e.validateVector(q); err != nil {
 		return nil, err
 	}
@@ -127,7 +125,7 @@ func (e *Engine) searchLocked(ctx context.Context, q []float32, o model.SearchOp
 	if o.Exact || o.Filter != nil {
 		pool = k
 	}
-	snap := e.current.Load()
+	snap := view.snap
 	s := searcher.Get()
 	defer searcher.Put(s)
 	descending := e.metric != distance.MetricL2
@@ -235,7 +233,7 @@ func (e *Engine) searchLocked(ctx context.Context, q []float32, o model.SearchOp
 			return r.Score > *threshold
 		})
 	}
-	if err := e.materialize(ctx, snap, s.Results, o, s); err != nil {
+	if err := view.materialize(ctx, s.Results, o, s); err != nil {
 		return nil, err
 	}
 	slices.SortFunc(s.Results, func(a, b model.Candidate) int {
@@ -318,8 +316,8 @@ func rerank(ctx context.Context, snap *Snapshot, q []float32, k int, s *searcher
 
 func bySegment(a, b model.Candidate) int { return cmp.Compare(a.Loc.SegmentID, b.Loc.SegmentID) }
 
-// materialize fetches only requested columns and copies all data out of pooled and mapped memory.
-func (e *Engine) materialize(ctx context.Context, snap *Snapshot, results []model.Candidate, o model.SearchOptions, s *searcher.Searcher) error {
+// Validate all winners together. Only the final field reads may outlive the lock.
+func (view *readView) materialize(ctx context.Context, results []model.Candidate, o model.SearchOptions, s *searcher.Searcher) error {
 	cols := s.ScratchCols[:0]
 	if o.IncludeVector {
 		cols = append(cols, "vector")
@@ -330,15 +328,25 @@ func (e *Engine) materialize(ctx context.Context, snap *Snapshot, results []mode
 	if o.IncludePayload {
 		cols = append(cols, "payload")
 	}
-	if len(cols) == 0 {
-		return e.checkLocations(results)
+	if err := view.engine.checkLocations(results); err != nil {
+		return err
 	}
+	if len(cols) == 0 || len(results) == 0 {
+		return nil
+	}
+	view.detach()
+	snap := view.snap
+	arena := segment.GetFetchArena()
+	defer segment.PutFetchArena(arena)
 	slices.SortFunc(results, bySegment)
 	for len(results) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		id := results[0].Loc.SegmentID
 		seg := snap.segment(id)
 		n := 1
-		for n < len(results) && results[n].Loc.SegmentID == id {
+		for n < min(256, len(results)) && results[n].Loc.SegmentID == id {
 			n++
 		}
 		rows := results[:n]
@@ -347,15 +355,15 @@ func (e *Engine) materialize(ctx context.Context, snap *Snapshot, results []mode
 		for _, row := range rows {
 			s.ScratchIDs = append(s.ScratchIDs, uint32(row.Loc.RowID))
 		}
-		arena := segment.GetFetchArena()
 		batch, err := seg.FetchInto(ctx, s.ScratchIDs, cols, arena)
+		if err == nil {
+			err = ctx.Err()
+		}
 		if err != nil {
-			segment.PutFetchArena(arena)
 			return err
 		}
 		for i := range rows {
 			if rows[i].ID != batch.ID(i) {
-				segment.PutFetchArena(arena)
 				return fmt.Errorf("%w: inconsistent row key", ErrCorrupt)
 			}
 			if o.IncludeVector {
@@ -365,21 +373,16 @@ func (e *Engine) materialize(ctx context.Context, snap *Snapshot, results []mode
 				rows[i].Metadata = batch.Metadata(i).Clone()
 			}
 			if o.IncludePayload {
-				rows[i].Payload = copyPayload(batch.Payload(i))
+				rows[i].Payload = batch.Payload(i)
 			}
-		}
-		segment.PutFetchArena(arena)
-		if err := e.checkLocations(rows); err != nil {
-			return err
 		}
 	}
 	return nil
 }
 
 func (e *Engine) checkLocations(rows []model.Candidate) error {
-	lsn := e.lsn.Load()
 	for _, row := range rows {
-		loc, ok := e.pkIndex.Get(row.ID, lsn)
+		loc, ok := e.pkIndex.Get(row.ID)
 		if !ok || loc != row.Loc {
 			return fmt.Errorf("%w: inconsistent record %d", ErrCorrupt, row.ID)
 		}

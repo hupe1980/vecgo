@@ -27,7 +27,7 @@ type BatchOp struct {
 }
 
 // ApplyBatch executes a batch of operations in order. A runtime error may leave a prefix applied.
-// It returns the IDs of inserted records (0 for non-inserts) and any error.
+// Each completed operation contributes one slot, zero for a deletion.
 func (e *Engine) ApplyBatch(ctx context.Context, ops []BatchOp) ([]model.ID, error) {
 	if err := e.writable(ctx); err != nil {
 		return nil, err
@@ -38,10 +38,18 @@ func (e *Engine) ApplyBatch(ctx context.Context, ops []BatchOp) ([]model.ID, err
 	}
 
 	for i, op := range ops {
-		if op.Type == OpInsert {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		switch op.Type {
+		case OpDelete:
+			continue
+		case OpInsert:
 			if err := e.validateRecord(op.Vector, op.Metadata); err != nil {
 				return nil, fmt.Errorf("op %d: %w", i, err)
 			}
+		default:
+			return nil, fmt.Errorf("op %d: %w: unknown operation %d", i, ErrInvalidArgument, op.Type)
 		}
 	}
 	e.mu.Lock()
@@ -52,7 +60,7 @@ func (e *Engine) ApplyBatch(ctx context.Context, ops []BatchOp) ([]model.ID, err
 	ids := make([]model.ID, n)
 	for i, op := range ops {
 		if err := ctx.Err(); err != nil {
-			return ids, err
+			return ids[:i:i], err
 		}
 		var err error
 		if op.Type == OpInsert {
@@ -61,7 +69,7 @@ func (e *Engine) ApplyBatch(ctx context.Context, ops []BatchOp) ([]model.ID, err
 			err = e.deleteLocked(op.ID)
 		}
 		if err != nil {
-			return ids, fmt.Errorf("op %d: %w", i, err)
+			return ids[:i:i], fmt.Errorf("op %d: %w", i, err)
 		}
 	}
 	return ids, nil

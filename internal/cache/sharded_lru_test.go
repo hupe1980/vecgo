@@ -9,7 +9,7 @@ import (
 )
 
 func TestShardedLRUBlockCache_BasicOperations(t *testing.T) {
-	cache := NewShardedLRUBlockCache(1024*1024, nil) // 1MB
+	cache := NewShardedLRUBlockCache(1024*1024, 4096, nil) // 1MB
 
 	ctx := context.Background()
 	key := CacheKey{SegmentID: 1, Offset: 0}
@@ -34,7 +34,7 @@ func TestShardedLRUBlockCache_BasicOperations(t *testing.T) {
 }
 
 func TestShardedLRUBlockCache_ShardDistribution(t *testing.T) {
-	cache := NewShardedLRUBlockCache(64*1024*1024, nil) // 64MB
+	cache := NewShardedLRUBlockCache(64*1024*1024, 4096, nil) // 64MB
 
 	ctx := context.Background()
 	data := make([]byte, 1024) // 1KB
@@ -46,10 +46,10 @@ func TestShardedLRUBlockCache_ShardDistribution(t *testing.T) {
 	}
 
 	// Check that items are distributed across shards
-	stats := cache.ShardStats()
+	stats := cache.shards
 	nonEmptyShards := 0
 	for _, s := range stats {
-		if s.Size > 0 {
+		if s.Size() > 0 {
 			nonEmptyShards++
 		}
 	}
@@ -61,7 +61,7 @@ func TestShardedLRUBlockCache_ShardDistribution(t *testing.T) {
 }
 
 func TestShardedLRUBlockCache_Concurrent(t *testing.T) {
-	cache := NewShardedLRUBlockCache(64*1024*1024, nil) // 64MB
+	cache := NewShardedLRUBlockCache(64*1024*1024, 4096, nil) // 64MB
 
 	ctx := context.Background()
 	data := make([]byte, 1024)
@@ -96,7 +96,7 @@ func TestShardedLRUBlockCache_Concurrent(t *testing.T) {
 }
 
 func TestShardedLRUBlockCache_Invalidate(t *testing.T) {
-	cache := NewShardedLRUBlockCache(64*1024*1024, nil)
+	cache := NewShardedLRUBlockCache(64*1024*1024, 4096, nil)
 
 	ctx := context.Background()
 	data := []byte("test")
@@ -140,7 +140,7 @@ func BenchmarkLRUBlockCache_Get(b *testing.B) {
 }
 
 func BenchmarkShardedLRUBlockCache_Get(b *testing.B) {
-	cache := NewShardedLRUBlockCache(64*1024*1024, nil)
+	cache := NewShardedLRUBlockCache(64*1024*1024, 4096, nil)
 	ctx := context.Background()
 	key := CacheKey{SegmentID: 1, Offset: 0}
 	cache.Set(ctx, key, make([]byte, 4096))
@@ -175,7 +175,7 @@ func BenchmarkLRUBlockCache_GetMixed(b *testing.B) {
 }
 
 func BenchmarkShardedLRUBlockCache_GetMixed(b *testing.B) {
-	cache := NewShardedLRUBlockCache(64*1024*1024, nil)
+	cache := NewShardedLRUBlockCache(64*1024*1024, 4096, nil)
 	ctx := context.Background()
 	data := make([]byte, 4096)
 
@@ -193,4 +193,21 @@ func BenchmarkShardedLRUBlockCache_GetMixed(b *testing.B) {
 			i++
 		}
 	})
+}
+
+func TestCacheBlockBudget(t *testing.T) {
+	const block = 4 << 10
+	c := NewShardedLRUBlockCache(2*block, 4096, nil)
+	keys := []CacheKey{{Path: "segment_1.bin", Kind: CacheKindBlob}, {Path: "segment_1.payload", Kind: CacheKindBlob}}
+	for _, k := range keys {
+		c.Set(t.Context(), k, make([]byte, block))
+	}
+	for _, k := range keys {
+		if _, ok := c.Get(t.Context(), k); !ok {
+			t.Errorf("%s was evicted", k.Path)
+		}
+	}
+	if err := c.Close(); err != nil || c.Size() != 0 {
+		t.Fatal(err, c.Size())
+	}
 }

@@ -2,9 +2,9 @@ package flat
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 	"unsafe"
 
@@ -36,8 +36,8 @@ type Segment struct {
 	numPartitions    int
 
 	// Quantization
-	sq    *quantization.ScalarQuantizer
-	pq    *quantization.ProductQuantizer
+	sq *quantization.ScalarQuantizer
+
 	codes []byte
 
 	// Metadata
@@ -45,14 +45,9 @@ type Segment struct {
 	metadataBlob    []byte
 	metadataIndex   scalarIndex
 
-	// Payload
-	payloadBlob    blobstore.Blob
-	payloadOffsets []uint64
-	payloadCount   uint32
-
-	// Block Stats
-	blockStats     []BlockStats
 	verifyChecksum bool
+	headerCRC      *uint32
+	payload        *segment.Payload
 	indexMetadata  bool // Build inverted index at open time
 }
 
@@ -74,12 +69,11 @@ func WithVerifyChecksum(verify bool) Option {
 	}
 }
 
-// WithPayloadBlob sets the payload blob for the segment.
-func WithPayloadBlob(blob blobstore.Blob) Option {
-	return func(s *Segment) {
-		s.payloadBlob = blob
-	}
-}
+// WithPayload transfers ownership of a checked payload directory to Open.
+func WithPayload(p *segment.Payload) Option { return func(s *Segment) { s.payload = p } }
+
+// WithHeaderCRC binds the layout to its published descriptor.
+func WithHeaderCRC(want uint32) Option { return func(s *Segment) { s.headerCRC = &want } }
 
 // WithMetadataIndex enables building an inverted index at segment open time.
 // This significantly speeds up filtered search at the cost of memory.
@@ -90,61 +84,52 @@ func WithMetadataIndex(index bool) Option {
 	}
 }
 
-// Open opens a flat segment from a blob.
-func Open(ctx context.Context, blob blobstore.Blob, opts ...Option) (*Segment, error) {
+// Open takes ownership of all supplied blobs, including on failure.
+func Open(ctx context.Context, blob blobstore.Blob, opts ...Option) (_ *Segment, err error) {
+	s := &Segment{blob: blob}
+	for _, opt := range opts {
+		opt(s)
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, s.Close())
+		}
+	}()
+	size := blob.Size()
+	if size < HeaderSize || int64(int(size)) != size {
+		return nil, fmt.Errorf("%w: invalid flat size", segment.ErrCorrupt)
+	}
 	var data []byte
 	if m, ok := blob.(blobstore.Mappable); ok {
-		var err error
 		data, err = m.Bytes()
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		// Fallback: read fully into memory
-		size := blob.Size()
+		// The resident flat file is its own cache. Stream directly into its final slice.
+		r, e := blob.ReadRange(ctx, 0, size)
+		if e != nil {
+			return nil, e
+		}
 		data = make([]byte, size)
-		if _, err := blob.ReadAt(ctx, data, 0); err != nil {
+		if err = errors.Join(segment.ReadFull(ctx, r, data), r.Close()); err != nil {
 			return nil, err
 		}
 	}
-
-	// Parse Header
+	if int64(len(data)) != size || s.headerCRC != nil && hash.CRC32C(data[:HeaderSize]) != *s.headerCRC {
+		return nil, fmt.Errorf("%w: flat header mismatch", segment.ErrCorrupt)
+	}
 	header, err := DecodeHeader(data)
 	if err != nil {
-		blob.Close()
 		return nil, err
 	}
-
-	s := &Segment{
-		header:        header,
-		blob:          blob,
-		data:          data,
-		numPartitions: int(header.NumPartitions),
+	if err = header.validate(size); err != nil {
+		return nil, err
 	}
-
-	for _, opt := range opts {
-		opt(s)
-	}
-
-	if s.payloadBlob != nil {
-		s.payloadCount = s.header.RowCount
-		s.payloadOffsets, err = segment.ReadPayloadOffsets(ctx, s.payloadBlob, s.payloadCount)
-		if err != nil {
-			blob.Close()
+	s.header, s.data, s.numPartitions = header, data, int(header.NumPartitions)
+	if s.verifyChecksum {
+		if err = segment.VerifyBody(ctx, blob, data, HeaderSize, header.Checksum); err != nil {
 			return nil, err
-		}
-	}
-
-	if s.verifyChecksum && header.Checksum != 0 {
-		// Verify checksum (CRC32C of body)
-		// Body starts after HeaderSize
-		if len(data) > HeaderSize {
-			body := data[HeaderSize:]
-			sum := hash.CRC32C(body)
-			if sum != header.Checksum {
-				blob.Close()
-				return nil, fmt.Errorf("checksum mismatch: expected %x, got %x", header.Checksum, sum)
-			}
 		}
 	}
 
@@ -156,21 +141,16 @@ func Open(ctx context.Context, blob blobstore.Blob, opts ...Option) (*Segment, e
 	if s.numPartitions > 0 {
 		cStart := header.CentroidOffset
 		cBytes := uint64(s.numPartitions) * uint64(header.Dim) * 4
-		if uint64(len(data)) < cStart+cBytes {
-			blob.Close()
-			return nil, errors.New("file too short for centroids")
-		}
 		cData := data[cStart : cStart+cBytes]
 		s.centroids = unsafe.Slice((*float32)(unsafe.Pointer(&cData[0])), len(cData)/4)
 
 		pStart := header.PartitionOffsetOffset
 		pBytes := uint64(s.numPartitions+1) * 4
-		if uint64(len(data)) < pStart+pBytes {
-			blob.Close()
-			return nil, errors.New("file too short for partition offsets")
-		}
 		pData := data[pStart : pStart+pBytes]
 		s.partitionOffsets = unsafe.Slice((*uint32)(unsafe.Pointer(&pData[0])), len(pData)/4)
+		if s.partitionOffsets[0] != 0 || s.partitionOffsets[s.numPartitions] != header.RowCount || !slices.IsSorted(s.partitionOffsets) {
+			return nil, fmt.Errorf("%w: invalid partition offsets", segment.ErrCorrupt)
+		}
 	}
 
 	// Quantization
@@ -178,10 +158,6 @@ func Open(ctx context.Context, blob blobstore.Blob, opts ...Option) (*Segment, e
 		qStart := header.QuantizationOffset
 		// Mins (dim * 4) + Maxs (dim * 4)
 		qBytes := uint64(header.Dim) * 4 * 2
-		if uint64(len(data)) < qStart+qBytes {
-			blob.Close()
-			return nil, errors.New("file too short for quantization metadata")
-		}
 
 		qData := data[qStart : qStart+qBytes]
 		mins := unsafe.Slice((*float32)(unsafe.Pointer(&qData[0])), header.Dim)
@@ -189,96 +165,28 @@ func Open(ctx context.Context, blob blobstore.Blob, opts ...Option) (*Segment, e
 
 		s.sq = quantization.NewScalarQuantizer(int(header.Dim))
 		if err := s.sq.SetBounds(mins, maxs); err != nil {
-			blob.Close()
 			return nil, err
 		}
 
 		cStart := header.CodesOffset
 		cBytes := uint64(header.RowCount) * uint64(header.Dim)
-		if uint64(len(data)) < cStart+cBytes {
-			blob.Close()
-			return nil, errors.New("file too short for codes")
-		}
-		s.codes = data[cStart : cStart+cBytes]
-	} else if header.QuantizationType == QuantizationPQ {
-		qStart := header.QuantizationOffset
-		// m (4) + k (4)
-		if uint64(len(data)) < qStart+8 {
-			blob.Close()
-			return nil, errors.New("file too short for PQ metadata")
-		}
-		m := int(binary.LittleEndian.Uint32(data[qStart:]))
-		k := int(binary.LittleEndian.Uint32(data[qStart+4:]))
-
-		// scales (m*4) + offsets (m*4) + codebooks (m*k*dsub*1)
-		dsub := int(header.Dim) / m
-		codebookSize := m * k * dsub
-		metaSize := 8 + m*4 + m*4 + codebookSize
-
-		if uint64(len(data)) < qStart+uint64(metaSize) {
-			blob.Close()
-			return nil, errors.New("file too short for PQ metadata")
-		}
-
-		scalesData := data[qStart+8 : qStart+8+uint64(m)*4]
-		scales := unsafe.Slice((*float32)(unsafe.Pointer(&scalesData[0])), m)
-
-		offsetsData := data[qStart+8+uint64(m)*4 : qStart+8+uint64(m)*8]
-		offsets := unsafe.Slice((*float32)(unsafe.Pointer(&offsetsData[0])), m)
-
-		codebooksData := data[qStart+8+uint64(m)*8 : qStart+uint64(metaSize)]
-		// Copy codebooks because we might need to cast to int8 and unsafe.Slice on []byte to []int8 is tricky?
-		// Actually unsafe.Slice works fine.
-		codebooks := unsafe.Slice((*int8)(unsafe.Pointer(&codebooksData[0])), len(codebooksData))
-
-		var err error
-		s.pq, err = quantization.NewProductQuantizer(int(header.Dim), m, k)
-		if err != nil {
-			blob.Close()
-			return nil, err
-		}
-		s.pq.SetCodebooks(codebooks, scales, offsets)
-
-		cStart := header.CodesOffset
-		cBytes := uint64(header.RowCount) * uint64(m)
-		if uint64(len(data)) < cStart+cBytes {
-			blob.Close()
-			return nil, errors.New("file too short for codes")
-		}
 		s.codes = data[cStart : cStart+cBytes]
 	}
 
 	// Vectors
 	vecStart := header.VectorOffset
 	vecBytes := uint64(header.RowCount) * uint64(header.Dim) * 4
-	if uint64(len(data)) < vecStart+vecBytes {
-		blob.Close()
-		return nil, errors.New("file too short for vectors")
-	}
 
-	// unsafe cast for vectors
-	// Note: This requires the data to be aligned. Mmap usually gives page-aligned data.
-	// float32 requires 4-byte alignment.
 	vecData := data[vecStart : vecStart+vecBytes]
 	if len(vecData) > 0 {
 		s.vectors = unsafe.Slice((*float32)(unsafe.Pointer(&vecData[0])), len(vecData)/4)
 	}
 
-	// PKs
 	// IDs
 	pkStart := header.PKOffset
-	pkSize := header.MetadataOffset - header.PKOffset
-	if uint64(len(data)) < pkStart+pkSize {
-		blob.Close()
-		return nil, errors.New("file too short for IDs")
-	}
 
 	if header.RowCount > 0 {
 		expectedSize := uint64(header.RowCount) * 8
-		if pkSize < expectedSize {
-			blob.Close()
-			return nil, errors.New("id section too small")
-		}
 
 		idData := data[pkStart : pkStart+expectedSize]
 		// model.ID is uint64, so we can use unsafe.Slice directly
@@ -291,8 +199,7 @@ func Open(ctx context.Context, blob blobstore.Blob, opts ...Option) (*Segment, e
 		// Offsets: (RowCount + 1) * 4
 		offsetBytes := (uint64(header.RowCount) + 1) * 4
 		if mdStart > uint64(len(data)) || offsetBytes > uint64(len(data))-mdStart {
-			blob.Close()
-			return nil, errors.New("file too short for metadata offsets")
+			return nil, fmt.Errorf("%w: short metadata offsets", segment.ErrCorrupt)
 		}
 
 		offsetData := data[mdStart : mdStart+offsetBytes]
@@ -300,68 +207,32 @@ func Open(ctx context.Context, blob blobstore.Blob, opts ...Option) (*Segment, e
 
 		for i, end := range s.metadataOffsets[1:] {
 			if end < s.metadataOffsets[i] {
-				_ = blob.Close()
-				return nil, errors.New("metadata offsets out of order")
+				return nil, fmt.Errorf("%w: metadata offsets out of order", segment.ErrCorrupt)
 			}
 		}
 
 		blobStart := mdStart + offsetBytes
 		blobSize := s.metadataOffsets[header.RowCount] // Last offset is total size
 
-		if uint64(len(data)) < blobStart+uint64(blobSize) {
-			blob.Close()
-			return nil, errors.New("file too short for metadata blob")
+		if s.metadataOffsets[0] != 0 || uint64(len(data)) != blobStart+uint64(blobSize) {
+			return nil, fmt.Errorf("%w: inconsistent metadata size", segment.ErrCorrupt)
 		}
 		s.metadataBlob = data[blobStart : blobStart+uint64(blobSize)]
-	}
-
-	// Block Stats
-	if header.BlockStatsOffset > 0 {
-		bsStart := header.BlockStatsOffset
-		if uint64(len(data)) <= bsStart {
-			blob.Close()
-			return nil, errors.New("file too short for block stats")
-		}
-		bsData := data[bsStart:]
-		if len(bsData) > 0 {
-			count, n := binary.Uvarint(bsData)
-			if n <= 0 {
-				blob.Close()
-				return nil, errors.New("invalid block stats count")
-			}
-			bsData = bsData[n:]
-			s.blockStats = make([]BlockStats, count)
-			for i := 0; i < int(count); i++ {
-				l, n := binary.Uvarint(bsData)
-				if n <= 0 {
-					blob.Close()
-					return nil, errors.New("invalid block stats length")
-				}
-				bsData = bsData[n:]
-				if uint64(len(bsData)) < l {
-					blob.Close()
-					return nil, errors.New("block stats too short")
-				}
-				if err := s.blockStats[i].UnmarshalBinary(bsData[:l]); err != nil {
-					blob.Close()
-					return nil, err
-				}
-				bsData = bsData[l:]
-			}
-		}
 	}
 
 	// Build metadata inverted index if enabled
 	if s.indexMetadata && len(s.metadataOffsets) > 0 {
 		s.metadataIndex = make(scalarIndex)
+		var md metadata.Document
 		for i := 0; i < int(s.header.RowCount); i++ {
+			if i%256 == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			start := s.metadataOffsets[i]
 			end := s.metadataOffsets[i+1]
 			if start < end {
 				mdBytes := s.metadataBlob[start:end]
-				var md metadata.Document
-				if err := md.UnmarshalBinary(mdBytes); err != nil {
-					_ = blob.Close()
+				if err := md.UnmarshalBinaryInto(mdBytes); err != nil {
 					return nil, err
 				}
 				if md != nil {
@@ -392,18 +263,7 @@ func (s *Segment) Size() int64 {
 }
 
 func (s *Segment) Close() error {
-	var errs []error
-	if s.payloadBlob != nil {
-		if err := s.payloadBlob.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if s.blob != nil {
-		if err := s.blob.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
+	return errors.Join(s.payload.Close(), s.blob.Close())
 }
 
 func (s *Segment) ID() model.SegmentID {
@@ -425,8 +285,7 @@ func (s *Segment) Encoding() string {
 	switch s.QuantizationType() {
 	case QuantizationSQ8:
 		return "SQ8"
-	case QuantizationPQ:
-		return "PQ"
+
 	default:
 		return "None"
 	}
@@ -464,7 +323,7 @@ func (s *Segment) Search(ctx context.Context, q []float32, k int, filter segment
 
 	dim := int(s.header.Dim)
 
-	if opts.Exact || opts.Filter != nil || filter != nil || (descending && s.pq != nil) {
+	if opts.Exact || opts.Filter != nil || filter != nil {
 		score, err := distance.Provider(s.Metric())
 		if err != nil {
 			return err
@@ -517,16 +376,6 @@ func (s *Segment) Search(ctx context.Context, q []float32, k int, filter segment
 		return nil
 	}
 
-	// Precompute PQ table if needed
-	var pqTable []float32
-	if s.pq != nil {
-		var err error
-		pqTable, err = s.pq.BuildDistanceTable(q)
-		if err != nil {
-			return err
-		}
-	}
-
 	// Scratch buffer for SQ8 batch processing
 	var batchScores []float32
 	const batchSize = 256
@@ -567,9 +416,6 @@ func (s *Segment) Search(ctx context.Context, q []float32, k int, filter segment
 			switch {
 			case s.sq != nil:
 				d, err = s.sq.DotProduct(q, s.codes[i*dim:(i+1)*dim])
-			case s.pq != nil:
-				m := s.pq.NumSubvectors()
-				d, err = s.pq.AdcDistance(pqTable, s.codes[i*m:(i+1)*m])
 			case descending:
 				d = distance.Dot(q, s.vectors[i*dim:(i+1)*dim])
 			default:
@@ -579,7 +425,7 @@ func (s *Segment) Search(ctx context.Context, q []float32, k int, filter segment
 				return err
 			}
 			if h.Competitive(d, k) {
-				h.TryPushBounded(searcher.InternalCandidate{ID: s.ids[i], SegmentID: s.ID(), RowID: uint32(i), Score: d, Approx: s.sq != nil || s.pq != nil}, k)
+				h.TryPushBounded(searcher.InternalCandidate{ID: s.ids[i], SegmentID: s.ID(), RowID: uint32(i), Score: d, Approx: s.sq != nil}, k)
 			}
 			i++
 		}
@@ -649,23 +495,7 @@ func (s *Segment) Rerank(ctx context.Context, q []float32, cands []model.Candida
 }
 
 func (s *Segment) Fetch(ctx context.Context, rows []uint32, cols []string) (segment.RecordBatch, error) {
-	fetchVectors := cols == nil
-	fetchMetadata := cols == nil
-	fetchPayloads := cols == nil
-
-	if cols != nil {
-		fetchVectors = false
-		for _, c := range cols {
-			switch c {
-			case "vector":
-				fetchVectors = true
-			case "metadata":
-				fetchMetadata = true
-			case "payload":
-				fetchPayloads = true
-			}
-		}
-	}
+	fetchVectors, fetchMetadata, fetchPayloads := segment.SelectedColumns(cols)
 
 	batch := &segment.SimpleRecordBatch{
 		IDs: make([]model.ID, len(rows)),
@@ -694,7 +524,6 @@ func (s *Segment) Fetch(ctx context.Context, rows []uint32, cols []string) (segm
 		// Fetch ID
 		batch.IDs[i] = s.ids[rowID]
 
-		// Fetch Vector
 		if fetchVectors {
 			vec := s.vectors[int(rowID)*dim : (int(rowID)+1)*dim]
 			// Use backing array
@@ -719,15 +548,9 @@ func (s *Segment) Fetch(ctx context.Context, rows []uint32, cols []string) (segm
 		}
 
 		// Fetch Payload
-		if fetchPayloads && s.payloadBlob != nil && rowID < s.payloadCount {
-			start := s.payloadOffsets[rowID]
-			end := s.payloadOffsets[rowID+1]
-			size := end - start
-			// Offset in file is 4 (count) + (count+1)*8 (offsets) + start
-			dataOffset := 4 + (uint64(s.payloadCount)+1)*8 + start
-
-			p := make([]byte, size)
-			if _, err := s.payloadBlob.ReadAt(ctx, p, int64(dataOffset)); err != nil {
+		if fetchPayloads {
+			p, err := s.payload.Read(ctx, rowID)
+			if err != nil {
 				return nil, err
 			}
 			batch.Payloads[i] = p
@@ -737,73 +560,22 @@ func (s *Segment) Fetch(ctx context.Context, rows []uint32, cols []string) (segm
 	return batch, nil
 }
 
-// FetchInto populates the provided FetchArena with data for the given rows.
-// This is the zero-allocation hot path for batch fetch operations.
-//
-// The arena must be Reset() and have sufficient capacity before calling.
-// The returned RecordBatch shares memory with the arena and is only valid
-// until the arena is Reset() or returned to the pool.
-//
-// This method eliminates per-batch allocations by:
-//  1. Reusing slice headers from the arena
-//  2. Reusing backing arrays for vectors
-//  3. Reusing pooled Metadata maps via UnmarshalBinaryInto
-//  4. Sharing payload data from the arena's backing buffer
+// FetchInto borrows vectors while the segment is pinned. Each payload is owned.
 func (s *Segment) FetchInto(ctx context.Context, rows []uint32, cols []string, arena *segment.FetchArena) (*segment.SimpleRecordBatch, error) {
-	fetchVectors := cols == nil
-	fetchMetadata := cols == nil
-	fetchPayloads := cols == nil
-
-	if cols != nil {
-		fetchVectors = false
-		for _, c := range cols {
-			switch c {
-			case "vector":
-				fetchVectors = true
-			case "metadata":
-				fetchMetadata = true
-			case "payload":
-				fetchPayloads = true
-			}
-		}
-	}
-
 	dim := int(s.header.Dim)
-	batchSize := len(rows)
-
-	// Ensure arena has capacity and reset for this batch
-	arena.Prepare(batchSize, dim, fetchVectors)
-
-	// Pre-size slices
-	arena.IDs = arena.IDs[:batchSize]
-	if fetchVectors {
-		arena.Vectors = arena.Vectors[:batchSize]
-	}
-	if fetchMetadata {
-		arena.Metadatas = arena.Metadatas[:batchSize]
-	}
-	if fetchPayloads {
-		arena.Payloads = arena.Payloads[:batchSize]
-	}
+	fetchVectors, fetchMetadata, fetchPayloads := arena.PrepareColumns(len(rows), 0, cols)
 
 	for i, rowID := range rows {
 		if rowID >= s.header.RowCount {
 			return nil, fmt.Errorf("rowID %d out of bounds", rowID)
 		}
 
-		// Fetch ID (zero-copy from mmap)
 		arena.IDs[i] = s.ids[rowID]
 
-		// Fetch Vector
 		if fetchVectors {
-			vec := s.vectors[int(rowID)*dim : (int(rowID)+1)*dim]
-			// Use arena's backing array
-			v := arena.AllocVectorSlice(i)
-			copy(v, vec)
-			arena.Vectors[i] = v
+			arena.Vectors[i] = s.vectors[int(rowID)*dim : (int(rowID)+1)*dim]
 		}
 
-		// Fetch Metadata (zero-alloc via pooled map)
 		if fetchMetadata && len(s.metadataOffsets) > 0 && rowID < uint32(len(s.metadataOffsets)-1) {
 			start := s.metadataOffsets[rowID]
 			end := s.metadataOffsets[rowID+1]
@@ -819,17 +591,9 @@ func (s *Segment) FetchInto(ctx context.Context, rows []uint32, cols []string, a
 			}
 		}
 
-		// Fetch Payload (zero-alloc via arena backing)
-		if fetchPayloads && s.payloadBlob != nil && rowID < s.payloadCount {
-			start := s.payloadOffsets[rowID]
-			end := s.payloadOffsets[rowID+1]
-			size := end - start
-			// Offset in file is 4 (count) + (count+1)*8 (offsets) + start
-			dataOffset := 4 + (uint64(s.payloadCount)+1)*8 + start
-
-			// Use arena's backing array instead of allocating
-			p := arena.AllocPayloadSlice(int(size))
-			if _, err := s.payloadBlob.ReadAt(ctx, p, int64(dataOffset)); err != nil {
+		if fetchPayloads {
+			p, err := s.payload.Read(ctx, rowID)
+			if err != nil {
 				return nil, err
 			}
 			arena.Payloads[i] = p
@@ -892,6 +656,11 @@ func (s *Segment) FetchVectorDirect(rowID uint32) []float32 {
 // Iterate iterates over all vectors in the segment.
 // The context is used for cancellation during long iterations.
 func (s *Segment) Iterate(ctx context.Context, fn func(rowID uint32, id model.ID, vec []float32, md metadata.Document, payload []byte) error) error {
+	if s.headerCRC != nil {
+		if err := segment.VerifyBody(ctx, s.blob, s.data, HeaderSize, s.header.Checksum); err != nil {
+			return err
+		}
+	}
 	dim := int(s.header.Dim)
 	for i := 0; i < int(s.header.RowCount); i++ {
 		// Periodic context check (every 256 rows)
@@ -918,17 +687,9 @@ func (s *Segment) Iterate(ctx context.Context, fn func(rowID uint32, id model.ID
 			}
 		}
 
-		var payload []byte
-		if s.payloadBlob != nil && uint32(i) < s.payloadCount {
-			start := s.payloadOffsets[i]
-			end := s.payloadOffsets[i+1]
-			size := end - start
-			dataOffset := 4 + (uint64(s.payloadCount)+1)*8 + start
-
-			payload = make([]byte, size)
-			if _, err := s.payloadBlob.ReadAt(ctx, payload, int64(dataOffset)); err != nil {
-				return err
-			}
+		payload, err := s.payload.Read(ctx, uint32(i))
+		if err != nil {
+			return err
 		}
 
 		if err := fn(uint32(i), id, vec, md, payload); err != nil {

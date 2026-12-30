@@ -3,6 +3,7 @@ package diskann
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"io"
 	"os"
 	"testing"
@@ -453,4 +454,30 @@ func TestDisconnectedGraph(t *testing.T) {
 	require.NoError(t, mapped.Search(t.Context(), q, 10, nil, model.SearchOptions{Exact: true}, b))
 	require.Equal(t, b.Heap.Candidates, a.Heap.Candidates)
 	require.Equal(t, 1, a.FilterGateStats.BruteForceSegments)
+}
+
+type keyCounter struct {
+	*nonMappableBlob
+	reads int
+}
+
+func (b *keyCounter) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
+	b.reads++
+	return b.nonMappableBlob.ReadAt(ctx, p, off)
+}
+
+func TestRemoteKeyPage(t *testing.T) {
+	raw := make([]byte, 8)
+	for i := range 5 {
+		raw = binary.LittleEndian.AppendUint64(raw, uint64(i+1))
+	}
+	b := &keyCounter{nonMappableBlob: &nonMappableBlob{data: raw}}
+	s := &Segment{blob: b, header: &FileHeader{RowCount: 5, PKOffset: 8}}
+	dst := make([]model.ID, 3)
+	require.NoError(t, s.FetchIDs(t.Context(), []uint32{1, 2, 3}, dst))
+	require.Equal(t, 1, b.reads)
+	require.Equal(t, []model.ID{2, 3, 4}, dst)
+	require.NoError(t, s.FetchIDs(t.Context(), []uint32{3, 1, 3}, dst))
+	require.Equal(t, []model.ID{4, 2, 4}, dst)
+	require.Error(t, s.FetchIDs(t.Context(), []uint32{3, 4, 5}, dst))
 }

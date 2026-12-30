@@ -428,3 +428,82 @@ func BenchmarkArena_ConcurrentAllocs(b *testing.B) {
 		}
 	})
 }
+
+type singleChunk struct{ calls int }
+
+func (s *singleChunk) AcquireMemory(int64) error {
+	s.calls++
+	if s.calls > 1 {
+		return ErrMaxChunksExceeded
+	}
+	return nil
+}
+func (*singleChunk) ReleaseMemory(int64) {}
+
+func TestArenaAdmission(t *testing.T) {
+	budget := &singleChunk{}
+	a, err := New(1<<16, WithMemoryAcquirer(budget))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Free()
+	if _, _, err = a.Alloc(1<<16 + 1); err != ErrAllocationFailed {
+		t.Fatal(err)
+	}
+	maxInt := int(^uint(0) >> 1)
+	if _, err = a.AllocUint32Slice(maxInt); err != ErrAllocationFailed {
+		t.Fatal(err)
+	}
+	if _, err = a.AllocFloat32Slice(maxInt); err != ErrAllocationFailed {
+		t.Fatal(err)
+	}
+	if p, err := a.AllocPointer(0); err != nil || p != nil {
+		t.Fatal(p, err)
+	}
+	if budget.calls != 1 {
+		t.Fatalf("oversize request acquired another chunk")
+	}
+	checkAllocations(t, a, 4096)
+	if budget.calls != 1 {
+		t.Fatalf("contention wasted a chunk")
+	}
+}
+
+func TestArenaPublication(t *testing.T) {
+	a, err := New(256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Free()
+	checkAllocations(t, a, 8192)
+}
+
+func checkAllocations(t *testing.T, a *Arena, n int) {
+	t.Helper()
+	var wg sync.WaitGroup
+	offsets := make(chan uint64, n)
+	for range 64 {
+		wg.Go(func() {
+			for range n / 64 {
+				off, buf, err := a.Alloc(8)
+				if err != nil || off == 0 || a.Get(off) != unsafe.Pointer(&buf[0]) {
+					t.Errorf("offset %d: %v", off, err)
+					return
+				}
+				offsets <- off
+			}
+		})
+	}
+	wg.Wait()
+	close(offsets)
+	seen := make(map[uint64]bool)
+	for off := range offsets {
+		if seen[off] || a.Get(off) == nil {
+			t.Fatalf("duplicate or lost offset %d", off)
+		}
+		seen[off] = true
+	}
+	if len(seen) != n {
+		t.Errorf("got %d of %d", len(seen), n)
+	}
+}

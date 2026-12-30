@@ -43,7 +43,7 @@ func run(ctx context.Context) error {
 		return err
 	}
 
-	old, err := vecgo.Open(ctx, vecgo.Local(dir), vecgo.WithVersion(version))
+	old, err := vecgo.Open(ctx, vecgo.Local(dir), vecgo.WithVersion(version), vecgo.WithVerification())
 	if err != nil {
 		return err
 	}

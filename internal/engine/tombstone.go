@@ -70,8 +70,8 @@ func (tf *TombstoneFilter) MatchesBatch(ids []uint32, out []bool) {
 		out[i] = tf.Matches(row)
 	}
 }
-func (tf *TombstoneFilter) MatchesBlock(map[string]segment.FieldStats) bool { return true }
-func (tf *TombstoneFilter) AsBitmap() segment.Bitmap                        { return nil }
+
+func (tf *TombstoneFilter) AsBitmap() segment.Bitmap { return nil }
 func (e *Engine) acquireTombstoneFilter(v *VersionedTombstones, lsn uint64) segment.Filter {
 	v.mu.RLock()
 	empty := len(v.deleted) == 0

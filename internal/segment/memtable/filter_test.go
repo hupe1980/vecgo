@@ -25,8 +25,7 @@ func (m *mockFilter) MatchesBatch(ids []uint32, out []bool) {
 	}
 }
 
-func (m *mockFilter) AsBitmap() segment.Bitmap                              { return nil }
-func (m *mockFilter) MatchesBlock(stats map[string]segment.FieldStats) bool { return true }
+func (m *mockFilter) AsBitmap() segment.Bitmap { return nil }
 
 // The parent selector uses packed segment rows, including the shard prefix.
 func TestSearchCombinesRowAndDocumentFilters(t *testing.T) {

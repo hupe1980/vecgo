@@ -53,7 +53,7 @@ func TestCachingIntegration(t *testing.T) {
 	ctx := t.Context()
 	store := blobstore.NewMemoryStore()
 	require.NoError(t, store.Put(ctx, "graph", buf))
-	c := cache.NewShardedLRUBlockCache(1<<20, nil)
+	c := cache.NewShardedLRUBlockCache(1<<20, 4096, nil)
 	cached := blobstore.NewCachingStore(store, c, 4096)
 	blob, err := cached.Open(ctx, "graph")
 	require.NoError(t, err)

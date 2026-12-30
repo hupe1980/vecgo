@@ -46,7 +46,9 @@ func TestBatchDelete(t *testing.T) {
 		model.ID(99),
 	}
 
-	require.NoError(t, e.BatchDelete(context.Background(), toDelete))
+	n, err := e.BatchDelete(context.Background(), toDelete)
+	require.NoError(t, err)
+	require.Equal(t, len(toDelete), n)
 
 	// Verify deletions
 	for _, id := range toDelete {

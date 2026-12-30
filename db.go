@@ -2,18 +2,22 @@ package vecgo
 
 import (
 	"context"
-	"github.com/hupe1980/vecgo/metadata"
 	"iter"
+
+	"github.com/hupe1980/vecgo/metadata"
 )
 
-// Scan iterates over owned records visible when iteration starts. Callbacks may write, commit or vacuum.
+// Scan yields owned records in ascending ID order from one view taken at
+// iteration start. Callbacks can write, commit, vacuum or close the handle.
+// An active scan retains its view until iteration stops.
 func (db *DB) Scan(ctx context.Context, opts ...ScanOption) iter.Seq2[*Record, error] {
 	return db.engine.Scan(ctx, opts...)
 }
 
-// Get returns an owned record or ErrNotFound for an absent ID.
-func (db *DB) Get(ctx context.Context, id ID) (rec *Record, err error) {
-	return db.engine.Get(ctx, id)
+// Get returns an owned record or ErrNotFound for an absent ID. With no
+// fields it returns every column. ID is included with any selection.
+func (db *DB) Get(ctx context.Context, id ID, fields ...Field) (rec *Record, err error) {
+	return db.engine.Get(ctx, id, fields...)
 }
 
 // Stats reports the current state of this handle.
@@ -21,7 +25,8 @@ func (db *DB) Stats() EngineStats {
 	return db.engine.Stats()
 }
 
-// Close releases resources. Commit pending writes before closing.
+// Close stops new requests without committing pending writes. In-flight
+// reads keep their storage alive until they finish.
 func (db *DB) Close() error {
 	return db.engine.Close()
 }
@@ -76,7 +81,10 @@ func (db *DB) HybridSearch(ctx context.Context, q []float32, text string, k, rrf
 	return db.engine.HybridSearch(ctx, q, text, k, rrfK, opts...)
 }
 
-// ApplyBatch validates a batch before executing it in order. A runtime error may leave a prefix applied.
+// ApplyBatch validates the entire batch, then runs it in order. It returns
+// one slot per completed operation, including zero for each deletion. On
+// error, len(ids) is the completed prefix on this handle. A background
+// flush can publish that prefix. The batch itself is unchanged.
 func (db *DB) ApplyBatch(ctx context.Context, batch *WriteBatch) ([]ID, error) {
 	if batch == nil {
 		return nil, ErrInvalidArgument
@@ -94,7 +102,9 @@ func (db *DB) Insert(ctx context.Context, vec []float32, doc metadata.Document, 
 	return db.engine.Insert(ctx, vec, doc, payload)
 }
 
-// BatchInsert inserts vectors in order. Optional metadata and payload slices must match the vector count when provided.
+// BatchInsert makes the group visible together and returns IDs in input
+// order. On error no new record is visible, though IDs may be consumed.
+// Optional metadata and payload slices must match the vector count.
 func (db *DB) BatchInsert(ctx context.Context, vectors [][]float32, mds []metadata.Document, payloads [][]byte) ([]ID, error) {
 	return db.engine.BatchInsert(ctx, vectors, mds, payloads)
 }
@@ -109,8 +119,9 @@ func (db *DB) Delete(ctx context.Context, id ID) (err error) {
 	return db.engine.Delete(ctx, id)
 }
 
-// BatchDelete deletes IDs from the live view. Commit to publish the deletions.
-func (db *DB) BatchDelete(ctx context.Context, ids []ID) error {
+// BatchDelete returns the number of completed requests, including misses.
+// On error, ids[n:] is the unfinished suffix. Commit to publish deletions.
+func (db *DB) BatchDelete(ctx context.Context, ids []ID) (int, error) {
 	return db.engine.BatchDelete(ctx, ids)
 }
 

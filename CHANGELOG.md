@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.3.0](https://github.com/hupe1980/vecgo/compare/v0.2.0...v0.3.0) · 2026-12-30
+
+### Breaking changes
+
+- **Storage format 6 requires a rebuild in a fresh directory or bucket prefix.** Keep the original index until you have verified the new copy.
+- `BatchDelete` returns the completed count and an error. `ApplyBatch` returns one ID per completed operation, zero for deletes. Use `batch.DiscardPrefix(len(ids))` before retrying the suffix on the same handle.
+- `Get(ctx, id, fields...)` accepts optional fields. Two-argument calls still work. Update interfaces and method values to accept `...vecgo.Field`.
+
+### Reads and recovery
+
+- Select fields with `Get`, `GetMany` and `WithScanFields`. Use `IDField` for keys alone. Scans yield ascending IDs and evaluate filters before fetching payloads.
+- Lookups and searches release the engine read lock before fetching selected fields. `GetMany` fetches each distinct row once and returns independent copies. Vacuum protects files in use by reads on the same handle.
+- Scans share unchanged location pages. Compaction releases obsolete locations. Remote flat segments open in one stream. Segments without payloads omit the payload file.
+- Open checks the publication pointer, segment headers, graph IDs, flat data and payload directories. Reads check individual payloads. Use `WithVerification()` to check all referenced data on open. Compaction checks inputs before rewriting them.
+- Fixed extreme ID lookups, counter exhaustion, partial remote reads and cancellation during reads and bulk writes.
+
+### Rebuilding for format 6
+
+1. Keep the existing index and its matching binary. Stop writes and commit. Use the original records or export the desired version with the previous release’s `Scan`.
+2. Create a fresh directory or bucket prefix with the same dimension and metric. Import and commit. IDs are assigned again, so update external references using an application key.
+3. Reopen with `ReadOnly()` and `WithVerification()`. Compare counts, payloads and representative searches before switching. Keep the old copy for historical versions.
+
 ## [0.2.0](https://github.com/hupe1980/vecgo/compare/v0.1.0...v0.2.0) · 2026-12-30
 
 ### Breaking changes

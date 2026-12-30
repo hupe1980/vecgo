@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"iter"
 	"log/slog"
 	"maps"
 	"math"
@@ -44,6 +43,7 @@ type Engine struct {
 	maintenance  chan struct{} // Serializes manifest publication, vacuum and shutdown.
 	cacheRoot    string
 	dirtyDeletes bool
+	verify       bool
 
 	mu               sync.RWMutex
 	dir              string
@@ -55,11 +55,12 @@ type Engine struct {
 	manifest *manifest.Manifest
 	pkIndex  *pk.Index
 	lsn      atomic.Uint64
-	// nextID is the next auto-increment ID to assign.
-	nextID atomic.Uint64
+	lastID   uint64 // Protected by mu. Failed operations may consume IDs.
 
-	current  atomic.Pointer[Snapshot]
-	scanPins map[*Snapshot]int
+	current atomic.Pointer[Snapshot]
+	// pinsMu comes after mu. Final fetches can release a pin without mu.
+	pinsMu   sync.Mutex
+	readPins map[*Snapshot]int
 
 	invalidSelector bool
 	optionError     error
@@ -304,6 +305,9 @@ func WithCacheDir(dir string) Option {
 	}
 }
 
+// WithVerification checks all referenced bodies and graph data at open.
+func WithVerification() Option { return func(e *Engine) { e.verify = true } }
+
 // WithVersion opens the database at a specific version ID (Time Travel).
 // The engine will be in Read-Only mode.
 func WithVersion(v uint64) Option {
@@ -508,8 +512,7 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 		}
 	}
 
-	// Use sharded LRU for ~6x better performance under concurrent load
-	e.blockCache = cache.NewShardedLRUBlockCache(e.blockCacheSize, e.resourceController)
+	e.blockCache = cache.NewShardedLRUBlockCache(e.blockCacheSize, e.blockCacheBlockSize, e.resourceController)
 	if e.isCloud {
 		e.store = blobstore.NewCachingStore(e.store, e.blockCache, e.blockCacheBlockSize)
 	}
@@ -629,6 +632,12 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 	if e.retentionPolicy.KeepVersions < 0 || e.retentionPolicy.KeepDuration < 0 {
 		return nil, fmt.Errorf("%w: negative retention", ErrInvalidArgument)
 	}
+	if !e.readOnly && m.NextSegmentID == math.MaxUint64 {
+		return nil, ErrIDExhausted
+	}
+	if m.NextSegmentID == 0 {
+		return nil, fmt.Errorf("%w: invalid segment watermark", ErrCorrupt)
+	}
 	e.pkIndex = pk.New()
 	e.tombstones = make(map[model.SegmentID]*VersionedTombstones)
 	segments := make(map[model.SegmentID]*RefCountedSegment, len(m.Segments))
@@ -646,7 +655,7 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 		if info.ID == 0 || info.ID >= m.NextSegmentID || segments[info.ID] != nil || info.Path != fmt.Sprintf("segment_%d.bin", info.ID) {
 			return nil, ErrCorrupt
 		}
-		seg, err := e.openStored(ctx, info)
+		seg, err := e.openStored(ctx, info, e.verify)
 		if err != nil {
 			return nil, fmt.Errorf("open segment %d: %w", info.ID, err)
 		}
@@ -656,14 +665,14 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 		for _, r := range info.Deleted {
 			vt.MarkDeleted(r, m.MaxLSN)
 		}
-		err = walkIDs(ctx, seg, func(row uint32, id model.ID) error {
+		err = walkIDs(ctx, seg, info, func(row uint32, id model.ID) error {
 			if id == 0 || uint64(id) > m.MaxID {
 				return ErrCorrupt
 			}
 			if vt.IsDeleted(row, m.MaxLSN) {
 				return nil
 			}
-			if _, exists := e.pkIndex.Upsert(id, model.Location{SegmentID: info.ID, RowID: model.RowID(row)}, m.MaxLSN); exists {
+			if exists := e.pkIndex.Upsert(id, model.Location{SegmentID: info.ID, RowID: model.RowID(row)}); exists {
 				return ErrCorrupt
 			}
 			return nil
@@ -686,7 +695,6 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 	if !e.readOnly {
 		m.NextSegmentID++
 	}
-	// 5. Initial Snapshot
 
 	e.manifest = m
 	e.lsn.Store(m.MaxLSN)
@@ -701,7 +709,7 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 	e.current.Store(snap)
 
 	if !e.readOnly {
-		e.nextID.Store(m.MaxID)
+		e.lastID = m.MaxID
 		e.wg.Add(2)
 		workers, cancel := context.WithCancel(context.Background())
 		e.cancelWorkers = cancel
@@ -732,111 +740,6 @@ func (e *Engine) validateVector(vec []float32) error {
 		return fmt.Errorf("%w: zero cosine vector", ErrInvalidArgument)
 	}
 	return nil
-}
-
-// ScanOption configures a record scan.
-type ScanOption func(*ScanConfig)
-type ScanConfig struct{ Filter *metadata.FilterSet }
-
-func WithScanFilter(f *metadata.FilterSet) ScanOption {
-	return func(c *ScanConfig) { c.Filter = combineFilters(c.Filter, f) }
-}
-
-// Scan pins the selected segments and the primary-key sequence at iteration start.
-// Caller code runs without engine locks and may commit or mutate the database.
-func (e *Engine) Scan(ctx context.Context, opts ...ScanOption) iter.Seq2[*model.Record, error] {
-	return func(yield func(*model.Record, error) bool) {
-		var cfg ScanConfig
-		for _, opt := range opts {
-			if opt == nil {
-				yield(nil, ErrInvalidArgument)
-				return
-			}
-			opt(&cfg)
-		}
-		if err := cfg.Filter.Validate(); err != nil {
-			yield(nil, fmt.Errorf("%w: %w", ErrInvalidArgument, err))
-			return
-		}
-		if err := ctx.Err(); err != nil {
-			yield(nil, err)
-			return
-		}
-		cfg.Filter = cfg.Filter.Clone()
-		e.mu.Lock()
-		if e.closed.Load() {
-			e.mu.Unlock()
-			yield(nil, ErrClosed)
-			return
-		}
-		snap := e.current.Load()
-		snap.IncRef()
-		if e.scanPins == nil {
-			e.scanPins = make(map[*Snapshot]int)
-		}
-		e.scanPins[snap]++
-		lsn := e.lsn.Load()
-		e.mu.Unlock()
-		defer func() {
-			e.mu.Lock()
-			e.scanPins[snap]--
-			if e.scanPins[snap] == 0 {
-				delete(e.scanPins, snap)
-			}
-			e.mu.Unlock()
-			snap.DecRef()
-		}()
-		for id, loc := range e.pkIndex.Scan(lsn) {
-			rec, err := snap.readRecord(ctx, id, loc)
-			if err != nil {
-				yield(nil, err)
-				return
-			}
-			if cfg.Filter != nil && !cfg.Filter.Matches(rec.Metadata) {
-				continue
-			}
-			if !yield(rec, nil) {
-				return
-			}
-		}
-	}
-}
-
-// Get returns an owned copy of one visible record.
-func (e *Engine) Get(ctx context.Context, id model.ID) (rec *model.Record, err error) {
-	start := time.Now()
-	defer func() { e.metrics.OnGet(time.Since(start), err) }()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	if e.closed.Load() {
-		return nil, ErrClosed
-	}
-	loc, ok := e.pkIndex.Get(id, e.lsn.Load())
-	if !ok {
-		return nil, fmt.Errorf("%w: id %d", ErrNotFound, id)
-	}
-	return e.current.Load().readRecord(ctx, id, loc)
-}
-
-func (snap *Snapshot) readRecord(ctx context.Context, id model.ID, loc model.Location) (*model.Record, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	seg := snap.segment(loc.SegmentID)
-	if seg == nil {
-		return nil, fmt.Errorf("%w: segment %d missing", ErrCorrupt, loc.SegmentID)
-	}
-	batch, err := seg.Fetch(ctx, []uint32{uint32(loc.RowID)}, []string{"vector", "metadata", "payload"})
-	if err != nil {
-		return nil, err
-	}
-	if batch.ID(0) != id {
-		return nil, fmt.Errorf("%w: wrong key at %v", ErrCorrupt, loc)
-	}
-	return copyRecord(batch, 0), nil
 }
 
 // EngineStats contains runtime statistics for the engine.
@@ -893,7 +796,7 @@ func (e *Engine) rebuildText(ctx context.Context, seg segment.Segment, deleted *
 		}
 		for i, row := range rows {
 			id := batch.ID(i)
-			loc, ok := e.pkIndex.Get(id, seq)
+			loc, ok := e.pkIndex.Get(id)
 			if !ok || loc.SegmentID != seg.ID() || uint32(loc.RowID) != row {
 				return ErrCorrupt
 			}
@@ -920,16 +823,31 @@ func (e *Engine) Close() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.current.Load().DecRef()
-	e.closeCache()
-	if e.lexicalIndex != nil {
-		return e.lexicalIndex.Close()
+	e.pinsMu.Lock()
+	e.current.Store(nil)
+	if len(e.readPins) == 0 {
+		e.closeCache()
+	}
+	e.pinsMu.Unlock()
+	e.pkIndex = nil
+	e.tombstones = nil
+	e.store = nil
+	e.manifest = nil
+	if idx := e.lexicalIndex; idx != nil {
+		e.lexicalIndex = nil
+		return idx.Close()
 	}
 	return nil
 }
 
 func (e *Engine) closeCache() {
+	if e.blockCache != nil {
+		_ = e.blockCache.Close()
+		e.blockCache = nil
+	}
 	if e.diskCache != nil {
 		_ = e.diskCache.Close()
+		e.diskCache = nil
 	}
 	if e.cacheRoot != "" {
 		_ = os.RemoveAll(e.cacheRoot)
@@ -938,6 +856,8 @@ func (e *Engine) closeCache() {
 
 // CacheStats returns the combined statistics of the block caches.
 func (e *Engine) CacheStats() (hits, misses int64) {
+	e.pinsMu.Lock()
+	defer e.pinsMu.Unlock()
 	if e.blockCache != nil {
 		h, m := e.blockCache.Stats()
 		hits += h
@@ -955,7 +875,9 @@ func (e *Engine) CacheStats() (hits, misses int64) {
 func (e *Engine) SegmentInfo() []manifest.SegmentInfo {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	// Return a copy to avoid races if manifest changes
+	if e.closed.Load() {
+		return nil
+	}
 	infos := make([]manifest.SegmentInfo, len(e.manifest.Segments))
 	copy(infos, e.manifest.Segments)
 	for i := range infos {

@@ -11,7 +11,6 @@ var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
 
 // CRC32C computes the CRC32-Castagnoli checksum of data.
 // Uses hardware acceleration when available (SSE4.2, ARM CRC).
-// Throughput: ~20 GB/s on modern x86, ~10 GB/s on ARM.
 func CRC32C(data []byte) uint32 {
 	return crc32.Checksum(data, crc32cTable)
 }
@@ -21,3 +20,6 @@ func CRC32C(data []byte) uint32 {
 func NewCRC32C() hash.Hash32 {
 	return crc32.New(crc32cTable)
 }
+
+// ExtendCRC32C includes the next chunk in a running checksum. Start with zero.
+func ExtendCRC32C(crc uint32, data []byte) uint32 { return crc32.Update(crc, crc32cTable, data) }

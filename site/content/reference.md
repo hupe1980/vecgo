@@ -1,6 +1,6 @@
 +++
 title = "Go API reference"
-description = "Open a Vecgo index, insert records, run vector and hybrid searches, and handle storage errors in Go."
+description = "Use Vecgo’s Go API to open an index, batch writes, fetch selected fields, search by vector or text, and handle storage errors."
 path = "reference"
 weight = 80
 
@@ -19,15 +19,19 @@ db, err := vecgo.Open(ctx, vecgo.Local(dir), vecgo.Create(384, vecgo.MetricCosin
 
 Check `err` before calling `defer db.Close()`. For an existing index, omit `Create` to load its dimension and metric. Use `vecgo.Remote(store)` to supply a BlobStore.
 
+Use `ReadOnly()` for the latest publication or `WithVersion(id)` for a retained one. Add `WithVerification()` to [check every referenced file](@/deployment.md#verify-a-backup) before using the handle.
+
 ## Write
 
 | Method | Use |
 | --- | --- |
 | `Insert(ctx, vector, metadata, payload)` | Assign an ID and update the live graph. |
-| `BatchInsert(ctx, vectors, documents, payloads)` | Insert a group. Supply nil or a matching length for each optional column. |
+| `BatchInsert(ctx, vectors, documents, payloads)` | Make the group visible together. Supply nil or a matching length for each optional column. |
 | `BatchInsertDeferred(...)` | Skip graph construction for imports. Searches scan the active table until publication. |
-| `NewWriteBatch()` and `ApplyBatch(ctx, batch)` | AddInsert copies its inputs. ApplyBatch validates before writing. Runtime failures may leave an applied prefix. |
-| `Delete(ctx, id)`, `BatchDelete(ctx, ids)` | Hide records in the writer. Commit to publish the changes. |
+| `NewWriteBatch()` and `ApplyBatch(ctx, batch)` | AddInsert copies its inputs. ApplyBatch returns one ID per completed operation and zero for each deletion. |
+| `batch.DiscardPrefix(n)` | Remove n completed operations before [retrying](@/deployment.md#how-do-i-resume-a-partial-write). |
+| `Delete(ctx, id)` | Hide the record in the writer. Commit to publish the change. |
+| `BatchDelete(ctx, ids)` | Return the completed count and an error. Missing IDs count as complete. |
 | `Commit(ctx)` | Publish changes and retain prior versions. |
 | `Vacuum(ctx)` | Recompute retention and remove expired versions and unreferenced files. |
 | `Close()` | Release the handle. Pending changes are discarded. |
@@ -36,10 +40,10 @@ Check `err` before calling `defer db.Close()`. For an existing index, omit `Crea
 
 | Method | Use |
 | --- | --- |
-| `PreviewVacuum(ctx, policy)` | Inspect retained versions, active scan pins and reclaimable files without writing. |
-| `Get(ctx, id)` | Read a caller-owned record. |
+| `PreviewVacuum(ctx, policy)` | Inspect retained versions, files held by active reads and reclaimable files without writing. |
+| `Get(ctx, id, fields...)` | Read an owned record or return `ErrNotFound`. |
 | `GetMany(ctx, ids, fields...)` | Read one view in request order. Missing or deleted IDs have nil slots. |
-| `Scan(ctx, opts...)` | Iterate record and error pairs. Pass `WithScanFilter(filter)` with a `*metadata.FilterSet`. |
+| `Scan(ctx, opts...)` | Iterate in ascending ID order. Combine `WithScanFilter(filter)` and `WithScanFields(fields...)`. |
 | `Search(ctx, vector, k, opts...)` | Return best-first candidates. |
 | `SearchIter(...)` | Iterate the ranked result after the search completes. |
 | `BatchSearch(ctx, queries, k, opts...)` | Return groups in query order. WithStats describes the last query. |
@@ -49,7 +53,13 @@ Check `err` before calling `defer db.Close()`. For an existing index, omit `Crea
 ## How do I fetch just the fields I need?
 
 ```go
-rows, err := db.GetMany(ctx, ids, vecgo.MetadataField, vecgo.PayloadField)
+item, err := db.Get(ctx, id, vecgo.PayloadField)
+if err != nil {
+    return err
+}
+fmt.Printf("%s\n", item.Payload)
+
+rows, err := db.GetMany(ctx, ids, vecgo.MetadataField)
 if err != nil {
     return err
 }
@@ -60,7 +70,20 @@ for i, row := range rows {
 }
 ```
 
-Omit the field arguments for full records. Use `VectorField` for embeddings. A present record always has its ID, even if a selected column is empty. Duplicate IDs produce independent copies. A failed call returns no partial page.
+GetMany fetches each distinct record once. Duplicate IDs receive independent copies. On error it returns no partial page.
+
+Get, GetMany and Scan return full records by default. Choose any combination of `VectorField`, `MetadataField` and `PayloadField`. IDs are always included. Pass `IDField` alone to list keys. Repeated field selections combine. Omitted columns are nil.
+
+```go
+for record, err := range db.Scan(ctx, vecgo.WithScanFilter(filter), vecgo.WithScanFields(vecgo.IDField)) {
+    if err != nil {
+        return err
+    }
+    fmt.Println(record.ID)
+}
+```
+
+A scan captures the live view at the start of iteration. It checks metadata before fetching matching records. Earlier results remain valid if a later read fails. Break out of the loop to release the view.
 
 ## Handle errors
 
@@ -73,6 +96,7 @@ Match errors with `errors.Is`. Propagate cancellation and storage errors to the 
 | `vecgo.ErrReadOnly` | Use the designated writer for mutations. |
 | `vecgo.ErrClosed` | Open a new handle. |
 | `vecgo.ErrBackpressure` | Commit pending rows or increase the managed memory budget. |
+| `vecgo.ErrIDExhausted` | An ID or sequence number would exceed the available range. Rebuild in a new location to reset allocation. |
 | `vecgo.ErrPublicationUnknown` | Wait for writes to settle, reopen and inspect published IDs before retrying. |
 | `vecgo.ErrCorrupt` | Preserve the files and verify a backup before recovery. |
 | `vecgo.ErrIncompatibleFormat` | Rebuild from source records in a fresh location. |

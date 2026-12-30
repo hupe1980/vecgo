@@ -193,7 +193,8 @@ func TestBatchCRUD(t *testing.T) {
 		idsToDelete = append(idsToDelete, ids[i])
 	}
 
-	err = e.BatchDelete(context.Background(), idsToDelete)
+	n, err := e.BatchDelete(context.Background(), idsToDelete)
+	require.Equal(t, len(idsToDelete), n)
 	require.NoError(t, err)
 
 	// Verify

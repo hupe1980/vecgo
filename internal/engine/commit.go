@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"time"
 
@@ -80,9 +81,12 @@ func (e *Engine) Commit(ctx context.Context) (err error) {
 		e.logger.Info("Flush started", "segmentID", active.ID(), "rowCount", count)
 	}
 
+	if e.lsn.Load() == math.MaxUint64 || count > 0 && e.manifest.NextSegmentID == math.MaxUint64 {
+		return ErrIDExhausted
+	}
 	next := *e.manifest
 	next.Segments = slices.Clone(next.Segments)
-	next.MaxID = e.nextID.Load()
+	next.MaxID = e.lastID
 	next.MaxLSN = e.lsn.Load() + 1
 	if e.dirtyDeletes {
 		for i, info := range next.Segments {
@@ -152,11 +156,11 @@ func (e *Engine) install(next *manifest.Manifest, out *stagedSegment, fresh *mem
 		vt := NewVersionedTombstones(0)
 		for row, id := range out.ids {
 			// A delete during compaction belongs to the live view only until commit.
-			if _, ok := e.pkIndex.Get(id, lsn); !ok {
+			if _, ok := e.pkIndex.Get(id); !ok {
 				vt.MarkDeleted(uint32(row), lsn)
 				continue
 			}
-			e.pkIndex.Upsert(id, model.Location{SegmentID: sid, RowID: model.RowID(row)}, lsn)
+			e.pkIndex.Upsert(id, model.Location{SegmentID: sid, RowID: model.RowID(row)})
 		}
 		e.tombstones[sid] = vt
 	}

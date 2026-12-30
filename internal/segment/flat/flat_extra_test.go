@@ -8,6 +8,7 @@ import (
 
 	"github.com/hupe1980/vecgo/blobstore"
 	"github.com/hupe1980/vecgo/distance"
+	"github.com/hupe1980/vecgo/internal/hash"
 	"github.com/hupe1980/vecgo/internal/searcher"
 	"github.com/hupe1980/vecgo/internal/segment"
 	"github.com/hupe1980/vecgo/metadata"
@@ -59,7 +60,6 @@ func TestFlatSegment_Extra_Coverage(t *testing.T) {
 	buf := new(bytes.Buffer)
 	payloadBuf := new(bytes.Buffer)
 
-	// NewWriter(w, payloadW, segID, dim, metric, k, quantType) // 0=None for quantType
 	w := NewWriter(buf, payloadBuf, model.SegmentID(1), dim, distance.MetricL2, 1, 0)
 
 	// Add data
@@ -81,7 +81,9 @@ func TestFlatSegment_Extra_Coverage(t *testing.T) {
 	payloadBlob := &bytesBlob{data: payloadBuf.Bytes()}
 
 	// Open Segment
-	s, err := Open(context.Background(), mainBlob, WithPayloadBlob(payloadBlob), WithVerifyChecksum(true))
+	payload, err := segment.OpenPayload(ctx, payloadBlob, 1, hash.CRC32C(payloadBlob.data[:segment.PayloadEntrySize]), true)
+	require.NoError(t, err)
+	s, err := Open(ctx, mainBlob, WithPayload(payload))
 	require.NoError(t, err)
 	defer s.Close()
 
@@ -176,9 +178,9 @@ func TestFlatSegment_SQ8_Coverage(t *testing.T) {
 	require.NoError(t, err)
 
 	mainBlob := &bytesBlob{data: buf.Bytes()}
-	payloadBlob := &bytesBlob{data: payloadBuf.Bytes()}
+	require.Empty(t, payloadBuf.Bytes())
 
-	s, err := Open(context.Background(), mainBlob, WithPayloadBlob(payloadBlob))
+	s, err := Open(context.Background(), mainBlob)
 	require.NoError(t, err)
 	defer s.Close()
 
@@ -208,8 +210,8 @@ func TestFlatSegment_ErrorCases(t *testing.T) {
 	_ = w.Flush(context.Background())
 
 	mainBlob := &bytesBlob{data: buf.Bytes()}
-	payloadBlob := &bytesBlob{data: payloadBuf.Bytes()}
-	s, mdErr := Open(context.Background(), mainBlob, WithPayloadBlob(payloadBlob))
+	require.Empty(t, payloadBuf.Bytes())
+	s, mdErr := Open(context.Background(), mainBlob)
 	require.NoError(t, mdErr)
 	defer s.Close()
 
@@ -236,8 +238,7 @@ func TestFlatSegment_Large_Coverage(t *testing.T) {
 	// Create writer
 	w := NewWriter(buf, payloadBuf, model.SegmentID(4), dim, distance.MetricL2, 1, 0)
 
-	// Add 1100 items to ensure at least one block boundary (assuming 1024 default)
-	// We need metadata on them to generate stats.
+	// Exercise both metadata values in one segment.
 	for i := 0; i < 1100; i++ {
 		id := model.ID(uint64(i))
 		vec := []float32{float32(i), float32(i)}
@@ -252,14 +253,10 @@ func TestFlatSegment_Large_Coverage(t *testing.T) {
 	require.NoError(t, w.Flush(context.Background()))
 
 	mainBlob := &bytesBlob{data: buf.Bytes()}
-	payloadBlob := &bytesBlob{data: payloadBuf.Bytes()}
-	s, err := Open(context.Background(), mainBlob, WithPayloadBlob(payloadBlob))
+	require.Empty(t, payloadBuf.Bytes())
+	s, err := Open(context.Background(), mainBlob)
 	require.NoError(t, err)
 	defer s.Close()
-
-	// Search with FilterSet that matches "large" (only last 100 items)
-	// This should allow checking block stats for the first block (all "small") and skipping it?
-	// Block 0: 0-1023 (all "small"). Filter "large". -> Should Skip Block 0.
 
 	fs := metadata.NewFilterSet(metadata.Filter{
 		Key:      "size",
@@ -274,7 +271,7 @@ func TestFlatSegment_Large_Coverage(t *testing.T) {
 
 	err = s.Search(ctx, query, k, nil, model.SearchOptions{Filter: fs}, srch)
 	require.NoError(t, err)
-	assert.Greater(t, h.Len(), 0)
+	assert.Equal(t, k, h.Len())
 
 	// Check results are >= 1000
 	for _, c := range h.Candidates {

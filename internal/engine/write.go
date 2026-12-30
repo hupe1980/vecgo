@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/hupe1980/vecgo/metadata"
@@ -67,9 +68,24 @@ func (e *Engine) Insert(ctx context.Context, vec []float32, doc metadata.Documen
 	return e.insertLocked(ctx, vec, doc, payload)
 }
 
+// All callers hold the writer lock. Check the entire range before
+// advancing the watermark, including for parallel imports.
+func (e *Engine) reserveIDs(n uint64) (model.ID, error) {
+	// Leave one sequence number for publishing the completed prefix.
+	if n > ^uint64(0)-e.lastID || e.lsn.Load() >= math.MaxUint64-1 {
+		return 0, ErrIDExhausted
+	}
+	first := e.lastID + 1
+	e.lastID += n
+	return model.ID(first), nil
+}
+
 func (e *Engine) insertLocked(ctx context.Context, vec []float32, doc metadata.Document, payload []byte) (model.ID, error) {
 	active := e.current.Load().active
-	id := model.ID(e.nextID.Add(1))
+	id, err := e.reserveIDs(1)
+	if err != nil {
+		return 0, err
+	}
 	row, err := active.InsertWithPayload(ctx, id, vec, doc, payload)
 	if err != nil {
 		return 0, err
@@ -79,7 +95,7 @@ func (e *Engine) insertLocked(ctx context.Context, vec []float32, doc metadata.D
 		e.tombstones[active.ID()].MarkDeleted(uint32(row), lsn)
 		return 0, err
 	}
-	e.pkIndex.Upsert(id, model.Location{SegmentID: active.ID(), RowID: row}, lsn)
+	e.pkIndex.Upsert(id, model.Location{SegmentID: active.ID(), RowID: row})
 	return id, nil
 }
 
@@ -109,6 +125,9 @@ func (e *Engine) insertMany(ctx context.Context, vectors [][]float32, mds []meta
 		return nil, nil
 	}
 	for i, vec := range vectors {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var doc metadata.Document
 		if mds != nil {
 			doc = mds[i]
@@ -123,26 +142,42 @@ func (e *Engine) insertMany(ctx context.Context, vectors [][]float32, mds []meta
 		return nil, err
 	}
 	active := e.current.Load().active
+	first, err := e.reserveIDs(uint64(n))
+	if err != nil {
+		return nil, err
+	}
 	ids := make([]model.ID, n)
-	first := e.nextID.Add(uint64(n)) - uint64(n) + 1
 	for i := range ids {
-		ids[i] = model.ID(first + uint64(i))
+		ids[i] = first + model.ID(i)
 	}
 	rows, err := active.InsertBatch(ctx, ids, vectors, mds, payloads, deferred)
 	lsn := e.lsn.Add(1)
-	if err == nil && e.lexicalIndex != nil && mds != nil {
+	indexed := 0
+	if err == nil && e.lexicalIndex != nil {
 		for i, doc := range mds {
-			if err = e.indexText(ids[i], doc); err != nil {
-				for _, id := range ids[:i] {
-					if undo := e.lexicalIndex.Delete(id); undo != nil {
-						err = errors.Join(err, undo)
-					}
-				}
+			if err = ctx.Err(); err != nil {
 				break
 			}
+			if err = e.indexText(ids[i], doc); err != nil {
+				break
+			}
+			indexed++
 		}
 	}
+	// This is the last cancellation point. Once publication to the live
+	// map starts, the entire group must become visible together.
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
+		for i, id := range ids[:indexed] {
+			if mds[i][e.lexicalField].StringValue() == "" {
+				continue
+			}
+			if undo := e.lexicalIndex.Delete(id); undo != nil {
+				err = errors.Join(err, fmt.Errorf("undo text for %d: %w", id, undo))
+			}
+		}
 		// Other shards may already have completed. Exclude every inserted row
 		// before making the table available for queries or a subsequent flush.
 		for i, row := range rows {
@@ -153,7 +188,7 @@ func (e *Engine) insertMany(ctx context.Context, vectors [][]float32, mds []meta
 		return nil, err
 	}
 	for i, id := range ids {
-		e.pkIndex.Upsert(id, model.Location{SegmentID: active.ID(), RowID: rows[i]}, lsn)
+		e.pkIndex.Upsert(id, model.Location{SegmentID: active.ID(), RowID: rows[i]})
 	}
 	return ids, nil
 }
@@ -162,31 +197,38 @@ func (e *Engine) insertMany(ctx context.Context, vectors [][]float32, mds []meta
 func (e *Engine) Delete(ctx context.Context, id model.ID) (err error) {
 	start := time.Now()
 	defer func() { e.metrics.OnDelete(time.Since(start), err) }()
-	return e.BatchDelete(ctx, []model.ID{id})
+	_, err = e.BatchDelete(ctx, []model.ID{id})
+	return err
 }
 
-// BatchDelete removes records in order. Missing IDs are skipped.
-func (e *Engine) BatchDelete(ctx context.Context, ids []model.ID) error {
+// BatchDelete counts completed requests, including missing and repeated IDs.
+func (e *Engine) BatchDelete(ctx context.Context, ids []model.ID) (int, error) {
+	if err := e.writable(ctx); err != nil {
+		return 0, err
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if err := e.writable(ctx); err != nil {
-		return err
+		return 0, err
 	}
-	for _, id := range ids {
+	for i, id := range ids {
 		if err := ctx.Err(); err != nil {
-			return err
+			return i, err
 		}
 		if err := e.deleteLocked(id); err != nil {
-			return err
+			return i, fmt.Errorf("delete %d: %w", i, err)
 		}
 	}
-	return nil
+	return len(ids), nil
 }
 
 func (e *Engine) deleteLocked(id model.ID) error {
-	loc, exists := e.pkIndex.Get(id, e.lsn.Load())
+	loc, exists := e.pkIndex.Get(id)
 	if !exists {
 		return nil
+	}
+	if e.lsn.Load() >= math.MaxUint64-1 {
+		return ErrIDExhausted
 	}
 	if e.lexicalIndex != nil {
 		if err := e.lexicalIndex.Delete(id); err != nil {
@@ -195,7 +237,7 @@ func (e *Engine) deleteLocked(id model.ID) error {
 	}
 	lsn := e.lsn.Add(1)
 	e.tombstones[loc.SegmentID].MarkDeleted(uint32(loc.RowID), lsn)
-	e.pkIndex.Delete(id, lsn)
+	e.pkIndex.Delete(id)
 	e.dirtyDeletes = true
 	return nil
 }

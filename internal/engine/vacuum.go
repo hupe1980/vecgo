@@ -35,7 +35,7 @@ func (v VersionRetention) Reclaimable() bool {
 	return !v.Current && !v.ByCount && !v.ByAge && !v.KeepAll
 }
 
-// FileRetention counts references from retained versions and same-handle scans.
+// FileRetention counts references from retained versions and active reads on this handle.
 type FileRetention struct {
 	Name       string
 	References int
@@ -132,13 +132,13 @@ func (e *Engine) planVacuum(ctx context.Context, p RetentionPolicy, now time.Tim
 	}
 	slices.Sort(names)
 	pins := make(map[model.SegmentID]int)
-	e.mu.RLock()
-	for snap, count := range e.scanPins {
+	e.pinsMu.Lock()
+	for snap, count := range e.readPins {
 		for id := range snap.segments {
 			pins[id] += count
 		}
 	}
-	e.mu.RUnlock()
+	e.pinsMu.Unlock()
 	keepAll := p == (RetentionPolicy{})
 	files := make(map[string]int, len(names))
 	for _, name := range names {

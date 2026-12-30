@@ -25,10 +25,14 @@ Yes. Configure a text field with `WithLexicalIndex` and call `HybridSearch`. An 
 
 Yes, if you want to keep pending changes. Call `db.Commit(ctx)` and check the returned error. Close releases resources. When publication is uncertain, [inspect the stored version](@/deployment.md) before replaying writes.
 
+## Can reads block writes?
+
+Yes. Resolving live IDs and ranking search results can delay a writer. Once Vecgo has chosen the rows, it releases the read lock before fetching the requested fields. Use `WithoutData()` for scores and IDs alone, or [select fields](@/reference.md#how-do-i-fetch-just-the-fields-i-need) by ID.
+
 ## Why are there fewer than k results?
 
 Fewer live records may satisfy the predicate. A threshold can also exclude matches. Compare the same vector, filter and version with `WithExact()`, then [inspect the execution statistics](@/tuning.md) to separate eligibility from approximate recall.
 
 ## Why does an old index fail to open?
 
-Vecgo reads manifest format 5. For `ErrIncompatibleFormat`, rebuild from the original records in a new directory or prefix. Verify row counts, payloads and representative searches before switching readers.
+Vecgo uses storage format 6. `ErrIncompatibleFormat` means the index needs a different reader. Export records with the matching release or rebuild from source data in a fresh directory or prefix. Remap generated IDs, [verify the new copy](@/deployment.md#verify-a-backup) and compare sample queries before switching readers.

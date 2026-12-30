@@ -1,51 +1,12 @@
 package segment_test
 
 import (
-	"context"
 	"testing"
 
 	"github.com/hupe1980/vecgo/internal/segment"
 	"github.com/hupe1980/vecgo/metadata"
 	"github.com/hupe1980/vecgo/model"
 )
-
-// mockSegment implements segment.Segment for benchmarking FetchArena
-type mockSegment struct {
-	dim int
-}
-
-func (m *mockSegment) ID() model.SegmentID { return 1 }
-func (m *mockSegment) RowCount() uint32    { return 10000 }
-func (m *mockSegment) Metric() any         { return nil }
-func (m *mockSegment) HasGraphIndex() bool { return false }
-func (m *mockSegment) Search(ctx context.Context, q []float32, k int, filter any, opts model.SearchOptions, s any) error {
-	return nil
-}
-func (m *mockSegment) GetID(ctx context.Context, rowID uint32) (model.ID, bool) {
-	return model.ID(rowID), true
-}
-func (m *mockSegment) Rerank(ctx context.Context, q []float32, cands []model.Candidate, dst []model.Candidate) ([]model.Candidate, error) {
-	return dst, nil
-}
-func (m *mockSegment) FetchIDs(ctx context.Context, rows []uint32, dst []model.ID) error {
-	for i, r := range rows {
-		dst[i] = model.ID(r)
-	}
-	return nil
-}
-func (m *mockSegment) FetchVectorsInto(ctx context.Context, rows []uint32, dim int, dst []float32) ([]bool, error) {
-	return nil, nil
-}
-func (m *mockSegment) FetchVectorDirect(rowID uint32) []float32 { return nil }
-func (m *mockSegment) Iterate(ctx context.Context, fn func(rowID uint32, id model.ID, vec []float32, md metadata.Document, payload []byte) error) error {
-	return nil
-}
-func (m *mockSegment) EvaluateFilter(ctx context.Context, filter any) (any, error) {
-	return nil, nil
-}
-func (m *mockSegment) Advise(pattern segment.AccessPattern) error { return nil }
-func (m *mockSegment) Size() int64                                { return 0 }
-func (m *mockSegment) Close() error                               { return nil }
 
 // BenchmarkFetchArena_Reuse benchmarks the FetchArena with pooling
 func BenchmarkFetchArena_Reuse(b *testing.B) {
@@ -150,4 +111,20 @@ func itoa(i int) string {
 		i /= 10
 	}
 	return s
+}
+
+func TestArenaReuse(t *testing.T) {
+	a := segment.NewFetchArena()
+	a.Prepare(2, 32, true)
+	m := a.AcquireMetadata(1)
+	(*m)["large"] = metadata.String("previous")
+	a.Payloads = append(a.Payloads, make([]byte, 2<<20))
+	a.Reset(0)
+	if len(*m) != 0 || a.Payloads[:1][0] != nil {
+		t.Fatal("retained large batch")
+	}
+	a.Prepare(1, 1, false)
+	if len(a.Payloads) != 0 {
+		t.Fatal("inherited payloads")
+	}
 }

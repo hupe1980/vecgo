@@ -29,14 +29,11 @@ func (e *Engine) HybridSearch(ctx context.Context, q []float32, text string, k, 
 	if rrfK < 0 {
 		return nil, fmt.Errorf("%w: negative rank constant", ErrInvalidArgument)
 	}
-	if err := ctx.Err(); err != nil {
+	view, err := e.beginRead(ctx)
+	if err != nil {
 		return nil, err
 	}
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	if e.closed.Load() {
-		return nil, ErrClosed
-	}
+	defer view.release()
 	if e.lexicalIndex == nil {
 		return nil, fmt.Errorf("%w: lexical index not configured", ErrInvalidArgument)
 	}
@@ -56,14 +53,13 @@ func (e *Engine) HybridSearch(ctx context.Context, q []float32, text string, k, 
 	vector.K = window
 	vector.IncludeVector, vector.IncludeMetadata, vector.IncludePayload = false, false, false
 	var strategy string
-	vec, err := e.searchLocked(ctx, q, vector, nil, &strategy)
+	vec, err := view.rank(ctx, q, vector, nil, &strategy)
 	if err != nil || k == 0 {
 		return nil, err
 	}
-	lsn := e.lsn.Load()
-	snap := e.current.Load()
+	snap := view.snap
 	eligible := func(id model.ID) (bool, error) {
-		loc, ok := e.pkIndex.Get(id, lsn)
+		loc, ok := e.pkIndex.Get(id)
 		if !ok || o.Filter == nil {
 			return ok, nil
 		}
@@ -130,7 +126,7 @@ func (e *Engine) HybridSearch(ctx context.Context, q []float32, text string, k, 
 	}
 	rows = make([]model.Candidate, 0, len(scores))
 	for id, score := range scores {
-		loc, ok := e.pkIndex.Get(id, lsn)
+		loc, ok := e.pkIndex.Get(id)
 		if ok {
 			rows = append(rows, model.Candidate{ID: id, Loc: loc, Score: score.value(uint64(rrfK))})
 		}
@@ -145,7 +141,7 @@ func (e *Engine) HybridSearch(ctx context.Context, q []float32, text string, k, 
 	rows = rows[:min(len(rows), k)]
 	s := searcher.Get()
 	defer searcher.Put(s)
-	if err := e.materialize(ctx, snap, rows, o, s); err != nil {
+	if err := view.materialize(ctx, rows, o, s); err != nil {
 		return nil, err
 	}
 	slices.SortFunc(rows, compareFused)

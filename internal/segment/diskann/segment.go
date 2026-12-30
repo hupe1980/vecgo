@@ -22,11 +22,13 @@ import (
 
 // Segment implements an immutable DiskANN segment.
 type Segment struct {
-	header         *FileHeader
-	blob           blobstore.Blob
-	payloadBlob    blobstore.Blob
+	header *FileHeader
+	blob   blobstore.Blob
+
 	data           []byte
 	verifyChecksum bool
+	headerCRC      *uint32
+	payload        *segment.Payload
 
 	// Data pointers
 	vectors []float32  // Full precision vectors
@@ -36,10 +38,6 @@ type Segment struct {
 
 	// Metadata
 	metadataOffsets []uint64
-
-	// Payload
-	payloadCount   uint32
-	payloadOffsets []uint64
 
 	// Helpers
 	pq       *quantization.ProductQuantizer
@@ -64,104 +62,66 @@ func WithVerifyChecksum(verify bool) Option {
 	}
 }
 
-// WithPayloadBlob sets the payload blob for the segment.
-func WithPayloadBlob(blob blobstore.Blob) Option {
-	return func(s *Segment) {
-		s.payloadBlob = blob
-	}
-}
+// WithPayload transfers ownership of a checked payload directory to Open.
+func WithPayload(p *segment.Payload) Option { return func(s *Segment) { s.payload = p } }
 
-// Open opens a DiskANN segment from a blob.
-func Open(ctx context.Context, blob blobstore.Blob, opts ...Option) (*Segment, error) {
-	var data []byte
-	// Prefer MMap for local files
-	if m, ok := blob.(blobstore.Mappable); ok {
-		var err error
-		data, err = m.Bytes()
-		if err != nil {
-			return nil, err
-		}
-	}
+// WithHeaderCRC binds the layout to its published descriptor.
+func WithHeaderCRC(want uint32) Option { return func(s *Segment) { s.headerCRC = &want } }
 
-	s := &Segment{
-		blob: blob,
-		data: data,
-	}
-
+// Open takes ownership of all supplied blobs, including on failure.
+func Open(ctx context.Context, blob blobstore.Blob, opts ...Option) (_ *Segment, err error) {
+	s := &Segment{blob: blob}
 	for _, opt := range opts {
 		opt(s)
 	}
-
-	if err := s.load(ctx); err != nil {
-		s.Close()
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, s.Close())
+		}
+	}()
+	if m, ok := blob.(blobstore.Mappable); ok {
+		s.data, err = m.Bytes()
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(s.data)) != blob.Size() {
+			return nil, segment.ErrCorrupt
+		}
+	}
+	if err = s.load(ctx); err != nil {
 		return nil, err
 	}
-
 	return s, nil
 }
 
 func (s *Segment) load(ctx context.Context) error {
-	var err error
-	if s.data != nil {
-		if len(s.data) < HeaderSize {
-			return errors.New("file too small")
-		}
-		s.header, err = DecodeHeader(s.data)
-	} else {
-		// Lazy load: read only header
-		headerBytes := make([]byte, HeaderSize)
-		if _, err := s.blob.ReadAt(ctx, headerBytes, 0); err != nil {
-			return fmt.Errorf("failed to read header: %w", err)
-		}
-		s.header, err = DecodeHeader(headerBytes)
+	if s.blob.Size() < HeaderSize {
+		return fmt.Errorf("%w: file too small", segment.ErrCorrupt)
 	}
+	var data []byte
+	if s.data != nil {
+		data = s.data[:HeaderSize]
+	} else {
+		data = make([]byte, HeaderSize)
+		if err := readInto(ctx, s.blob, data, 0); err != nil {
+			return fmt.Errorf("read graph header: %w", err)
+		}
+	}
+	if s.headerCRC != nil && hash.CRC32C(data) != *s.headerCRC {
+		return fmt.Errorf("%w: graph header mismatch", segment.ErrCorrupt)
+	}
+	var err error
+	s.header, err = DecodeHeader(data)
 	if err != nil {
 		return err
 	}
-
-	if s.payloadBlob != nil {
-		s.payloadCount = s.header.RowCount
-		s.payloadOffsets, err = segment.ReadPayloadOffsets(ctx, s.payloadBlob, s.payloadCount)
-		if err != nil {
+	if s.verifyChecksum {
+		if err = segment.VerifyBody(ctx, s.blob, s.data, HeaderSize, s.header.Checksum); err != nil {
 			return err
 		}
 	}
-
-	if s.verifyChecksum && s.header.Checksum != 0 {
-		var sum uint32
-		if s.data != nil {
-			sum = hash.CRC32C(s.data[HeaderSize:])
-		} else {
-			size := s.blob.Size() - HeaderSize
-			if size < 0 {
-				return io.ErrUnexpectedEOF
-			}
-			body, err := s.blob.ReadRange(ctx, HeaderSize, size)
-			if err != nil {
-				return err
-			}
-			h := hash.NewCRC32C()
-			_, err = io.CopyN(h, body, size)
-			closeErr := body.Close()
-			if err != nil {
-				return err
-			}
-			if closeErr != nil {
-				return closeErr
-			}
-			sum = h.Sum32()
-		}
-		if sum != s.header.Checksum {
-			return fmt.Errorf("checksum mismatch: expected %x, got %x", s.header.Checksum, sum)
-		}
-	}
-
-	// Validate size if data is loaded
-	if s.data != nil {
-		minSize := s.header.PKOffset + uint64(s.header.RowCount)*8
-		if uint64(len(s.data)) < minSize {
-			return fmt.Errorf("file size too small: expected at least %d, got %d", minSize, len(s.data))
-		}
+	if err = s.header.validate(s.blob.Size()); err != nil {
+		return err
 	}
 
 	// Setup vectors pointer if data is loaded
@@ -275,7 +235,7 @@ func (s *Segment) loadPQ(ctx context.Context) error {
 			return s.data[off : off+size], nil
 		}
 		buf := make([]byte, size)
-		if _, err := s.blob.ReadAt(ctx, buf, int64(off)); err != nil {
+		if err := readInto(ctx, s.blob, buf, int64(off)); err != nil {
 			return nil, err
 		}
 		return buf, nil
@@ -334,8 +294,8 @@ func (s *Segment) loadINT4(ctx context.Context) error {
 		return errors.New("missing INT4 params")
 	}
 
-	size := int64(s.header.PKOffset - s.header.PQCodebookOffset)
-	if size <= 0 {
+	size := 4 + 8*int64(s.header.Dim)
+	if s.header.PQCodebookOffset > s.header.PKOffset || uint64(size) > s.header.PKOffset-s.header.PQCodebookOffset {
 		return errors.New("invalid INT4 params size")
 	}
 
@@ -346,7 +306,7 @@ func (s *Segment) loadINT4(ctx context.Context) error {
 		}
 		copy(params, s.data[s.header.PQCodebookOffset:][:size])
 	} else {
-		if _, err := s.blob.ReadAt(ctx, params, int64(s.header.PQCodebookOffset)); err != nil {
+		if err := readInto(ctx, s.blob, params, int64(s.header.PQCodebookOffset)); err != nil {
 			return err
 		}
 	}
@@ -743,23 +703,7 @@ func (s *Segment) readMetadata(ctx context.Context, rowID uint32) (metadata.Docu
 
 // Fetch resolves RowIDs to payload columns.
 func (s *Segment) Fetch(ctx context.Context, rows []uint32, cols []string) (segment.RecordBatch, error) {
-	fetchVectors := cols == nil
-	fetchMetadata := cols == nil
-	fetchPayloads := cols == nil
-
-	if cols != nil {
-		fetchVectors = false
-		for _, c := range cols {
-			switch c {
-			case "vector":
-				fetchVectors = true
-			case "metadata":
-				fetchMetadata = true
-			case "payload":
-				fetchPayloads = true
-			}
-		}
-	}
+	fetchVectors, fetchMetadata, fetchPayloads := segment.SelectedColumns(cols)
 
 	batch := &segment.SimpleRecordBatch{
 		IDs: make([]model.ID, len(rows)),
@@ -824,15 +768,9 @@ func (s *Segment) Fetch(ctx context.Context, rows []uint32, cols []string) (segm
 		}
 
 		// Fetch Payload
-		if fetchPayloads && s.payloadBlob != nil && rowID < s.payloadCount {
-			start := s.payloadOffsets[rowID]
-			end := s.payloadOffsets[rowID+1]
-			size := end - start
-			// Offset in file is 4 (count) + (count+1)*8 (offsets) + start
-			dataOffset := 4 + (uint64(s.payloadCount)+1)*8 + start
-
-			p := make([]byte, size)
-			if _, err := s.payloadBlob.ReadAt(ctx, p, int64(dataOffset)); err != nil {
+		if fetchPayloads {
+			p, err := s.payload.Read(ctx, rowID)
+			if err != nil {
 				return nil, err
 			}
 			batch.Payloads[i] = p
@@ -842,44 +780,13 @@ func (s *Segment) Fetch(ctx context.Context, rows []uint32, cols []string) (segm
 	return batch, nil
 }
 
-// FetchInto resolves RowIDs to payload columns using a pre-allocated arena.
-// Vector and metadata storage can be reused between batches.
+// FetchInto borrows vectors while the segment is pinned. Each payload is owned.
 func (s *Segment) FetchInto(ctx context.Context, rows []uint32, cols []string, arena *segment.FetchArena) (*segment.SimpleRecordBatch, error) {
-	fetchVectors := cols == nil
-	fetchMetadata := cols == nil
-	fetchPayloads := cols == nil
-
-	if cols != nil {
-		fetchVectors = false
-		for _, c := range cols {
-			switch c {
-			case "vector":
-				fetchVectors = true
-			case "metadata":
-				fetchMetadata = true
-			case "payload":
-				fetchPayloads = true
-			}
-		}
+	dim := 0
+	if s.vectors == nil {
+		dim = int(s.header.Dim)
 	}
-
-	dim := int(s.header.Dim)
-	batchSize := len(rows)
-
-	// Ensure arena has capacity and reset for this batch
-	arena.Prepare(batchSize, dim, fetchVectors)
-
-	// Pre-size slices
-	arena.IDs = arena.IDs[:batchSize]
-	if fetchVectors {
-		arena.Vectors = arena.Vectors[:batchSize]
-	}
-	if fetchMetadata {
-		arena.Metadatas = arena.Metadatas[:batchSize]
-	}
-	if fetchPayloads {
-		arena.Payloads = arena.Payloads[:batchSize]
-	}
+	fetchVectors, fetchMetadata, fetchPayloads := arena.PrepareColumns(len(rows), dim, cols)
 
 	for i, rowID := range rows {
 		// Periodic context check (every 64 rows)
@@ -903,13 +810,14 @@ func (s *Segment) FetchInto(ctx context.Context, rows []uint32, cols []string, a
 		arena.IDs[i] = id
 
 		if fetchVectors {
-			dst := arena.AllocVectorSlice(i)
-			if src := s.FetchVectorDirect(rowID); src != nil {
-				copy(dst, src)
-			} else if err := s.readVector(ctx, rowID, dst); err != nil {
-				return nil, err
+			vec := s.FetchVectorDirect(rowID)
+			if vec == nil {
+				vec = arena.AllocVectorSlice(i)
+				if err := s.readVector(ctx, rowID, vec); err != nil {
+					return nil, err
+				}
 			}
-			arena.Vectors[i] = dst
+			arena.Vectors[i] = vec
 		}
 		if fetchMetadata {
 			raw, err := s.metadataBytes(ctx, rowID, nil, nil)
@@ -926,17 +834,10 @@ func (s *Segment) FetchInto(ctx context.Context, rows []uint32, cols []string, a
 		}
 
 		// Fetch Payload
-		if fetchPayloads && s.payloadBlob != nil && rowID < s.payloadCount {
-			start := s.payloadOffsets[rowID]
-			end := s.payloadOffsets[rowID+1]
-			size := end - start
-			dataOffset := 4 + (uint64(s.payloadCount)+1)*8 + start
-
-			p := arena.AllocPayloadSlice(int(size))
-			if size > 0 {
-				if err := readInto(ctx, s.payloadBlob, p, int64(dataOffset)); err != nil {
-					return nil, err
-				}
+		if fetchPayloads {
+			p, err := s.payload.Read(ctx, rowID)
+			if err != nil {
+				return nil, err
 			}
 			arena.Payloads[i] = p
 		}
@@ -948,6 +849,26 @@ func (s *Segment) FetchInto(ctx context.Context, rows []uint32, cols []string, a
 func (s *Segment) FetchIDs(ctx context.Context, rows []uint32, dst []model.ID) error {
 	if len(dst) != len(rows) {
 		return fmt.Errorf("dst length mismatch")
+	}
+	// Recovery requests consecutive pages. Fetch each in one read.
+	if s.ids == nil && len(rows) > 1 && s.header.PKOffset != 0 && uint64(rows[0])+uint64(len(rows)) <= uint64(s.header.RowCount) {
+		contiguous := true
+		for i, row := range rows {
+			if row != rows[0]+uint32(i) {
+				contiguous = false
+				break
+			}
+		}
+		if contiguous {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			data := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(dst))), len(dst)*8)
+			if err := readInto(ctx, s.blob, data, int64(s.header.PKOffset)+int64(rows[0])*8); err != nil {
+				return err
+			}
+			return ctx.Err()
+		}
 	}
 	for i, rowID := range rows {
 		// Periodic context check (every 256 rows)
@@ -1019,6 +940,13 @@ func (s *Segment) FetchVectorDirect(rowID uint32) []float32 {
 // Iterate iterates over all vectors in the segment.
 // The context is used for cancellation during long iterations.
 func (s *Segment) Iterate(ctx context.Context, fn func(rowID uint32, id model.ID, vec []float32, md metadata.Document, payload []byte) error) error {
+	// A maintenance rewrite must not bless damaged bytes with a fresh checksum.
+	if s.headerCRC != nil {
+		if err := segment.VerifyBody(ctx, s.blob, s.data, HeaderSize, s.header.Checksum); err != nil {
+			return err
+		}
+	}
+
 	for i := 0; i < int(s.header.RowCount); i++ {
 		// Periodic context check (every 256 rows)
 		if i&255 == 0 {
@@ -1038,21 +966,9 @@ func (s *Segment) Iterate(ctx context.Context, fn func(rowID uint32, id model.ID
 			return err
 		}
 
-		var payload []byte
-		if s.payloadBlob != nil && i < int(s.payloadCount) {
-			start := s.payloadOffsets[i]
-			end := s.payloadOffsets[i+1]
-			size := end - start
-			if size > 0 {
-				payload = make([]byte, size)
-				// Offset is relative to start of payload data (after header + offsets)
-				// Header: 4 bytes
-				// Offsets: (count + 1) * 8 bytes
-				dataStart := 4 + (int64(s.payloadCount)+1)*8
-				if _, err := s.payloadBlob.ReadAt(ctx, payload, dataStart+int64(start)); err != nil {
-					return err
-				}
-			}
+		payload, err := s.payload.Read(ctx, uint32(i))
+		if err != nil {
+			return err
 		}
 
 		md, err := s.readMetadata(ctx, uint32(i))
@@ -1102,18 +1018,7 @@ func (s *Segment) Size() int64 {
 
 // Close closes the segment.
 func (s *Segment) Close() error {
-	var errs []error
-	if s.payloadBlob != nil {
-		if err := s.payloadBlob.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if s.blob != nil {
-		if err := s.blob.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
+	return errors.Join(s.payload.Close(), s.blob.Close())
 }
 
 // Advise hints the kernel about access patterns.

@@ -28,7 +28,7 @@ The ID matches the inserted record. The squared distance is zero because the two
 
 ## Use it in your project
 
-Start in an empty directory. In an existing module, run just the `go get` command.
+Start in an empty directory. In an existing Go module, run only the `go get` command.
 
 ```sh
 mkdir vecgo-demo && cd vecgo-demo

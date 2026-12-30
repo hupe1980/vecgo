@@ -3,15 +3,13 @@ package flat
 import (
 	"encoding/binary"
 	"errors"
-	"math"
 
 	"github.com/hupe1980/vecgo/internal/segment"
 )
 
 const (
 	MagicNumber = 0x56454331 // "VEC1"
-	Version     = 1
-	BlockSize   = 1024
+	Version     = 2          // Aligned vectors and IDs, followed by metadata.
 )
 
 var (
@@ -22,7 +20,6 @@ var (
 const (
 	QuantizationNone = 0
 	QuantizationSQ8  = 1
-	QuantizationPQ   = 2
 )
 
 // FileHeader describes the layout of a flat segment file.
@@ -36,7 +33,7 @@ type FileHeader struct {
 	Metric                uint8
 	_                     [3]byte // Padding
 	NumPartitions         uint32
-	QuantizationType      uint8   // 0 = None, 1 = SQ8, 2 = PQ
+	QuantizationType      uint8
 	_                     [7]byte // Padding to align offsets to 8 bytes
 	CentroidOffset        uint64
 	PartitionOffsetOffset uint64
@@ -45,69 +42,13 @@ type FileHeader struct {
 	VectorOffset          uint64   // Offset to start of vector data
 	PKOffset              uint64   // Offset to start of PK data (uint64 array)
 	MetadataOffset        uint64   // Offset to start of metadata (offsets + data)
-	BlockStatsOffset      uint64   // Offset to start of block statistics
+	_                     uint64   // Reserved.
 	Checksum              uint32   // CRC32C of the body (everything after header)
-	_                     [44]byte // Reserved for future use
-}
-
-// BlockStats stores statistics for a block of rows.
-type BlockStats struct {
-	Fields map[string]segment.FieldStats `json:"fields"`
-}
-
-func (bs *BlockStats) MarshalBinary() ([]byte, error) {
-	var buf []byte
-	// Count
-	buf = binary.AppendUvarint(buf, uint64(len(bs.Fields)))
-	for k, v := range bs.Fields {
-		// Key
-		buf = binary.AppendUvarint(buf, uint64(len(k)))
-		buf = append(buf, k...)
-		// Min/Max
-		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(v.Min))
-		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(v.Max))
-	}
-	return buf, nil
-}
-
-func (bs *BlockStats) UnmarshalBinary(data []byte) error {
-	if len(data) == 0 {
-		return nil
-	}
-	count, n := binary.Uvarint(data)
-	if n <= 0 {
-		return errors.New("invalid block stats count")
-	}
-	data = data[n:]
-	bs.Fields = make(map[string]segment.FieldStats, count)
-	for i := 0; i < int(count); i++ {
-		// Key
-		kLen, n := binary.Uvarint(data)
-		if n <= 0 {
-			return errors.New("invalid key length")
-		}
-		data = data[n:]
-		if uint64(len(data)) < kLen {
-			return errors.New("key too short")
-		}
-		key := string(data[:kLen])
-		data = data[kLen:]
-
-		// Min/Max
-		if len(data) < 16 {
-			return errors.New("stats too short")
-		}
-		minVal := math.Float64frombits(binary.LittleEndian.Uint64(data[:8]))
-		maxVal := math.Float64frombits(binary.LittleEndian.Uint64(data[8:16]))
-		data = data[16:]
-
-		bs.Fields[key] = segment.FieldStats{Min: minVal, Max: maxVal}
-	}
-	return nil
+	_                     [20]byte // Reserved for future use
 }
 
 // Size of the header in bytes.
-const HeaderSize = 4 + 4 + 8 + 4 + 4 + 1 + 3 + 4 + 1 + 7 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 48
+const HeaderSize = 128
 
 func (h *FileHeader) Encode() []byte {
 	buf := make([]byte, HeaderSize)
@@ -127,7 +68,6 @@ func (h *FileHeader) Encode() []byte {
 	binary.LittleEndian.PutUint64(buf[72:], h.VectorOffset)
 	binary.LittleEndian.PutUint64(buf[80:], h.PKOffset)
 	binary.LittleEndian.PutUint64(buf[88:], h.MetadataOffset)
-	binary.LittleEndian.PutUint64(buf[96:], h.BlockStatsOffset)
 	binary.LittleEndian.PutUint32(buf[104:], h.Checksum)
 	return buf
 }
@@ -159,7 +99,45 @@ func DecodeHeader(buf []byte) (*FileHeader, error) {
 	h.VectorOffset = binary.LittleEndian.Uint64(buf[72:])
 	h.PKOffset = binary.LittleEndian.Uint64(buf[80:])
 	h.MetadataOffset = binary.LittleEndian.Uint64(buf[88:])
-	h.BlockStatsOffset = binary.LittleEndian.Uint64(buf[96:])
 	h.Checksum = binary.LittleEndian.Uint32(buf[104:])
 	return h, nil
+}
+
+// Validate section boundaries before constructing typed views. Divide the
+// remaining space by the stride to avoid overflowing a byte count.
+func (h *FileHeader) validate(size int64) error {
+	if h.Dim == 0 || h.NumPartitions > h.RowCount || h.QuantizationType > QuantizationSQ8 {
+		return segment.ErrCorrupt
+	}
+	pos := uint64(HeaderSize)
+	section := func(off, n, stride uint64) bool {
+		if off != pos || pos > uint64(size) || n > (uint64(size)-pos)/stride {
+			return false
+		}
+		pos += n * stride
+		return true
+	}
+	n, d, k := uint64(h.RowCount), uint64(h.Dim), uint64(h.NumPartitions)
+	parts := uint64(0)
+	if k > 0 {
+		parts = k + 1
+	}
+	var quant, codes uint64
+	if h.QuantizationType == QuantizationSQ8 {
+		quant = 2
+		codes = n
+	}
+	if !section(h.CentroidOffset, k, 4*d) || !section(h.PartitionOffsetOffset, parts, 4) ||
+		!section(h.QuantizationOffset, quant, d*4) || !section(h.CodesOffset, codes, d) {
+		return segment.ErrCorrupt
+	}
+	pos = (pos + 3) &^ 3
+	if !section(h.VectorOffset, n, d*4) {
+		return segment.ErrCorrupt
+	}
+	pos = (pos + 7) &^ 7
+	if !section(h.PKOffset, n, 8) || !section(h.MetadataOffset, n+1, 4) {
+		return segment.ErrCorrupt
+	}
+	return nil
 }

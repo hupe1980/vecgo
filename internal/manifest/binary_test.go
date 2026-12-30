@@ -2,6 +2,7 @@ package manifest
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
 	"time"
 
@@ -12,7 +13,7 @@ import (
 
 func TestBinaryRoundTrip(t *testing.T) {
 	m := &Manifest{
-		Version:       1,
+		Version:       CurrentVersion,
 		ID:            1,
 		CreatedAt:     time.Now(),
 		Dim:           2,
@@ -21,13 +22,19 @@ func TestBinaryRoundTrip(t *testing.T) {
 		MaxLSN:        123,
 		Segments: []SegmentInfo{
 			{
-				ID:       1,
-				Level:    0,
-				RowCount: 10, Deleted: []uint32{1, 8}, HasPayload: true,
-				Size:  1024,
-				MinID: 1,
-				MaxID: 10,
-				Path:  "segment_1.bin",
+				ID:           1,
+				Level:        0,
+				RowCount:     10,
+				Deleted:      []uint32{1, 8},
+				HasPayload:   true,
+				Graph:        true,
+				HeaderCRC:    123,
+				KeysCRC:      321,
+				DirectoryCRC: 0xaabbccdd,
+				Size:         1024,
+				MinID:        1,
+				MaxID:        10,
+				Path:         "segment_1.bin",
 			},
 		},
 		MaxID: 42,
@@ -46,7 +53,7 @@ func TestBinaryRoundTrip(t *testing.T) {
 	assert.Equal(t, m.Metric, m2.Metric)
 	assert.Equal(t, m.NextSegmentID, m2.NextSegmentID)
 	assert.Equal(t, m.MaxLSN, m2.MaxLSN)
-	assert.Equal(t, len(m.Segments), len(m2.Segments))
+	require.Equal(t, m.Segments, m2.Segments)
 
 	if len(m2.Segments) > 0 {
 		s := m2.Segments[0]
@@ -61,4 +68,8 @@ func TestBinaryRoundTrip(t *testing.T) {
 	assert.Equal(t, m.MaxID, m2.MaxID)
 	assert.Equal(t, m.Segments[0].Deleted, m2.Segments[0].Deleted)
 	assert.True(t, m2.Segments[0].HasPayload)
+	require.EqualValues(t, 6, binary.LittleEndian.Uint32(buf.Bytes()[4:]))
+	binary.LittleEndian.PutUint32(buf.Bytes()[4:], 5)
+	_, err = decodeBinary(buf.Bytes())
+	require.ErrorIs(t, err, ErrIncompatibleFormat)
 }

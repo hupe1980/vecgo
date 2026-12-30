@@ -4,7 +4,7 @@
   <div class="pitch">
     <p class="eyebrow"><i></i> Embedded vector database</p>
     <h1>Vector search,<br>built into <em>Go.</em></h1>
-    <p class="lede">Vecgo is an embedded vector database for Go. Combine vector search with BM25 and metadata filters. Save versions on disk or in object storage.</p>
+    <p class="lede">Vecgo is an embedded vector database for Go. Search embeddings and text together, filter by metadata and reopen any retained version on disk or S3.</p>
     <div class="actions">
       <a class="button" href="{{ quickstart | safe }}">Get started <span aria-hidden="true">→</span></a>
       <a class="outline" href="{{ get_url(path='@/reference.md') }}">Explore the API</a>
@@ -47,7 +47,7 @@
   <a href="{{ get_url(path='@/deployment.md') }}">
     <svg viewBox="0 0 32 32" aria-hidden="true"><path d="m2 10 14-7 14 7-14 7zM2 16l14 7 14-7M2 22l14 7 14-7"/></svg>
     <h2>Versioned storage <span>↗</span></h2>
-    <p>Reopen a version by ID or timestamp. Preview which files vacuum would remove.</p>
+    <p>Reopen a version by ID or timestamp. Check a backup before serving it.</p>
   </a>
 </section>
 <section class="walk">
@@ -72,8 +72,8 @@ hits, err := db.Search(ctx, []float32{1, 0}, 1,
 <section class="wrap basics">
   <h2>Before you build</h2>
   <div>
-    <h3>What does Vecgo run on?</h3>
-    <p>Vecgo runs in your Go process. Use Go 1.26 or newer and supply your own embeddings. The local backend needs a directory and one writer.</p>
+    <h3>Do I need a database server?</h3>
+    <p>No. Vecgo runs in your Go process. Use Go 1.26 or newer, supply your own embeddings and coordinate one writer per index.</p>
     <h3>What survives a restart?</h3>
     <p>Call <code>Commit</code> and check the result before acknowledging writes. A new reader opens the published version. Closing a handle discards pending changes.</p>
     <a href="{{ get_url(path='@/faq.md') }}">Read the FAQ →</a>

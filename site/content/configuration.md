@@ -16,6 +16,7 @@ group = "Operate"
 | `Create(dim, metric)` | Supply the shape of a new index. Existing shape must match. |
 | `WithSchema(schema)` | Check types of declared metadata keys when present. Declare it again on reopen. |
 | `WithLexicalIndex(index, field)` | Use a fresh text index for the named string field. |
+| `WithVerification()` | Read and check every segment and payload in the selected version before returning. |
 | `ReadOnly()` | Reject inserts, deletes, commit, compaction and vacuum. |
 | `WithCacheDir(path)` | Put disposable remote cache subdirectories under this root. |
 | `WithMemoryLimit(bytes)` | Limit managed allocations. The default is 1 GiB. Zero disables the limit. |
@@ -33,7 +34,13 @@ Newly flushed segments store full vectors. A quantized segment keeps full vector
 
 Shards allocate vector and graph capacity on demand. A first insert can require more space than later inserts. The managed budget excludes some allocations, including payloads, so allow headroom for process memory. The automatic flush estimate includes payload bytes.
 
-If an insert returns `ErrBackpressure`, commit pending rows before retrying. If even an empty table cannot admit a row, reopen with a larger budget.
+If an insert returns `ErrBackpressure`, commit pending rows before retrying. For an ordered batch, [resume at the first unfinished operation](@/deployment.md#how-do-i-resume-a-partial-write). If even an empty table cannot admit a row, reopen with a larger budget.
+
+## When does remote storage read payloads?
+
+A segment without payloads has no payload file. Otherwise, a normal open reads a directory of 12 bytes per physical row in a single range. Metadata-only scans skip bodies. Requesting a body can bring neighboring bytes into the cache. Vecgo checks the selected body before returning it.
+
+Flat files stream into memory once per open. Graph reads use the block cache. [Verifying a backup](@/deployment.md#verify-a-backup) also reads the entire graph and all payloads. Budget for those reads separately.
 
 ## On each query
 

@@ -10,9 +10,8 @@ import (
 )
 
 // LRUBlockCache implements a simple LRU BlockCache.
-// Uses RWMutex to allow concurrent reads on cache hits.
 type LRUBlockCache struct {
-	mu        sync.RWMutex
+	mu        sync.Mutex
 	capacity  int64
 	size      int64
 	items     map[CacheKey]*list.Element
@@ -39,32 +38,18 @@ func NewLRUBlockCache(capacity int64, rc *resource.Controller) *LRUBlockCache {
 	}
 }
 
-// Get returns a cached block.
-// Uses read lock for lookup, upgrades to write lock only for LRU update on hit.
-func (c *LRUBlockCache) Get(ctx context.Context, key CacheKey) ([]byte, bool) {
-	// Fast path: read lock for lookup
-	c.mu.RLock()
+// Get promotes each hit under the same lock as lookup and eviction.
+func (c *LRUBlockCache) Get(_ context.Context, key CacheKey) ([]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	ent, ok := c.items[key]
 	if !ok {
-		c.mu.RUnlock()
 		c.misses.Add(1)
 		return nil, false
 	}
-	// Cache hit - get value before releasing read lock
-	value := ent.Value.(*entry).value
-	c.mu.RUnlock()
-
-	// Upgrade to write lock for LRU update (MoveToFront)
-	// Note: Another goroutine might have evicted this entry between RUnlock and Lock.
-	// We still return the value we read (it's valid), but skip the LRU update if evicted.
-	c.mu.Lock()
-	if _, stillThere := c.items[key]; stillThere {
-		c.evictList.MoveToFront(ent)
-	}
-	c.mu.Unlock()
-
+	c.evictList.MoveToFront(ent)
 	c.hits.Add(1)
-	return value, true
+	return ent.Value.(*entry).value, true
 }
 
 // Set caches a block.
@@ -117,22 +102,9 @@ func (c *LRUBlockCache) Set(ctx context.Context, key CacheKey, b []byte) {
 		c.removeElement(ent)
 	}
 
-	// Acquire memory from RC
-	if c.rc != nil {
-		// We use non-blocking acquire here to avoid blocking on cache set
-		if c.rc.AcquireMemory(itemSize) != nil {
-			// If we can't acquire, we might need to evict to make space in RC?
-			// Or just don't cache.
-			// But RC tracks GLOBAL memory. If we are within cache capacity but global limit is hit,
-			// we should probably respect global limit.
-			// However, if we evict from cache, we release memory to RC.
-			// So we can try to evict until we can acquire.
-
-			// For now, simple strategy: if RC says no, don't cache.
-			return
-		}
+	if c.rc != nil && c.rc.AcquireMemory(itemSize) != nil {
+		return
 	}
-
 	ent := &entry{key, b}
 	element := c.evictList.PushFront(ent)
 	c.items[key] = element
@@ -144,20 +116,10 @@ func (c *LRUBlockCache) Invalidate(predicate func(key CacheKey) bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// Capture keys to remove to avoid modifying map while iterating (if map semantics require it)
-	// Go maps are safe to delete during iteration, but modifying list in loop requires care.
-	// However, removeElement modifies the list.
-	// So we should collect elements first.
-	var toRemove []*list.Element
-
 	for key, element := range c.items {
 		if predicate(key) {
-			toRemove = append(toRemove, element)
+			c.removeElement(element)
 		}
-	}
-
-	for _, e := range toRemove {
-		c.removeElement(e)
 	}
 }
 
@@ -174,6 +136,14 @@ func (c *LRUBlockCache) evict() {
 }
 
 func (c *LRUBlockCache) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.rc != nil && c.size > 0 {
+		c.rc.ReleaseMemory(c.size)
+	}
+	c.size = 0
+	clear(c.items)
+	c.evictList.Init()
 	return nil
 }
 

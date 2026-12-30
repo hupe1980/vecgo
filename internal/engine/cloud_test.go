@@ -8,6 +8,7 @@ import (
 
 	"github.com/hupe1980/vecgo/blobstore"
 	"github.com/hupe1980/vecgo/distance"
+	"github.com/hupe1980/vecgo/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -138,7 +139,7 @@ func TestRemote_WithDiskCache(t *testing.T) {
 
 	// Create index
 	writer, err := OpenRemote(ctx, store,
-		WithDimension(4),
+		WithDimension(4), WithDiskANNThreshold(1),
 		WithMetric(distance.MetricL2),
 	)
 	require.NoError(t, err)
@@ -150,6 +151,7 @@ func TestRemote_WithDiskCache(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.NoError(t, writer.Commit(ctx))
+	require.NoError(t, writer.Compact([]model.SegmentID{1}, 1))
 	require.NoError(t, writer.Close())
 
 	// Open with disk cache
@@ -174,7 +176,8 @@ func TestRemote_WithDiskCache(t *testing.T) {
 
 	// Verify cache stats show hits
 	hits, misses := reader.CacheStats()
-	assert.Greater(t, hits+misses, int64(0), "cache should have activity")
+	assert.Positive(t, misses)
+	assert.Positive(t, hits)
 }
 
 // TestRemote_ConcurrentReaders verifies multiple readers can share the same store.

@@ -44,7 +44,7 @@
     "@graph": [
       {"@type":"WebSite","@id":"{{ home | safe }}#website","name":"Vecgo","url":"{{ home | safe }}","inLanguage":"en","about":{"@id":"{{ home | safe }}#software"}},
       {% if page %}
-      {"@type":"TechArticle","headline":{{ page.title | json_encode | safe }},"url":"{{ canonical | safe }}","inLanguage":"en",
+      {"@type":"TechArticle","mainEntityOfPage":"{{ canonical | safe }}","headline":{{ page.title | json_encode | safe }},"url":"{{ canonical | safe }}","inLanguage":"en",
        "description":{{ summary | json_encode | safe }},"isPartOf":{"@id":"{{ home | safe }}#website"},
        "about":{"@type":"SoftwareSourceCode","@id":"{{ home | safe }}#software","name":"Vecgo","codeRepository":"{{ repo | safe }}","programmingLanguage":"Go"}},
       {"@type":"BreadcrumbList","itemListElement":[
@@ -54,6 +54,7 @@
       {% else %}
       {"@type":"SoftwareSourceCode","@id":"{{ home | safe }}#software","name":"Vecgo","url":"{{ home | safe }}",
        "description":{{ summary | json_encode | safe }},"programmingLanguage":"Go","codeRepository":"{{ repo | safe }}",
+       "inLanguage":"en","mainEntityOfPage":"{{ home | safe }}",
        "license":"https://www.apache.org/licenses/LICENSE-2.0","runtimePlatform":"Go 1.26 or newer",
        "image":"{{ cover | safe }}","subjectOf":{"@type":"TechArticle","url":"{{ quickstart | safe }}"}}
       {% endif %}

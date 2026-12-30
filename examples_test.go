@@ -104,3 +104,35 @@ func TestBatchOwnership(t *testing.T) {
 	require.True(t, preview.Versions[1].Reclaimable())
 	require.False(t, preview.Files[0].Reclaimable())
 }
+
+func TestResumeBatch(t *testing.T) {
+	c := t.Context()
+	db, err := vecgo.Open(c, vecgo.Local(t.TempDir()), vecgo.Create(2, vecgo.MetricL2), vecgo.WithMemoryLimit(400<<10))
+	require.NoError(t, err)
+	defer db.Close()
+	batch := vecgo.NewWriteBatch()
+	for i := range 3 {
+		batch.AddInsert([]float32{float32(i), 1}, nil, nil)
+	}
+	require.ErrorIs(t, batch.DiscardPrefix(-1), vecgo.ErrInvalidArgument)
+	require.ErrorIs(t, batch.DiscardPrefix(4), vecgo.ErrInvalidArgument)
+	require.Equal(t, 3, batch.Len())
+	var ids []vecgo.ID
+	for batch.Len() > 0 {
+		done, err := db.ApplyBatch(c, batch)
+		if err != nil {
+			require.ErrorIs(t, err, vecgo.ErrBackpressure)
+		}
+		require.NotEmpty(t, done)
+		ids = append(ids, done...)
+		require.NoError(t, batch.DiscardPrefix(len(done)))
+		require.NoError(t, db.Commit(c))
+	}
+	require.Len(t, ids, 3)
+	require.Equal(t, 3, db.Stats().RowCount)
+	for i, id := range ids {
+		r, err := db.Get(c, id)
+		require.NoError(t, err)
+		require.Equal(t, float32(i), r.Vector[0])
+	}
+}

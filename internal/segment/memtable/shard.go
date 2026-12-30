@@ -28,9 +28,9 @@ type shard struct {
 	metric       distance.Metric
 	idx          *idxhnsw.HNSW
 	vectors      vectorstore.VectorStore
-	ids          *PagedIDStore
-	metadata     *PagedMetaStore
-	payloads     *PagedPayloadStore
+	ids          column[model.ID]
+	metadata     column[metadata.InternedDocument]
+	payloads     column[[]byte]
 }
 
 // Close releases resources held by the shard.
@@ -69,7 +69,6 @@ func newShard(_ context.Context, id model.SegmentID, shardIdx uint8, dim int, me
 
 	return &shard{
 		id: id, shardIdx: shardIdx, dim: dim, metric: metric, acquirer: acquirer, vectors: store,
-		ids: NewPagedIDStore(), metadata: NewPagedMetaStore(), payloads: NewPagedPayloadStore(),
 	}, nil
 }
 
@@ -384,23 +383,7 @@ func (s *shard) Fetch(ctx context.Context, rows []uint32, cols []string) (segmen
 		return nil, fmt.Errorf("memtable is closed")
 	}
 
-	fetchVectors := cols == nil
-	fetchMetadata := cols == nil
-	fetchPayload := cols == nil
-
-	if cols != nil {
-		fetchVectors = false
-		for _, c := range cols {
-			switch c {
-			case segment.ColVector:
-				fetchVectors = true
-			case segment.ColMetadata:
-				fetchMetadata = true
-			case segment.ColPayload:
-				fetchPayload = true
-			}
-		}
-	}
+	fetchVectors, fetchMetadata, fetchPayload := segment.SelectedColumns(cols)
 
 	batch := &segment.SimpleRecordBatch{
 		IDs: make([]model.ID, len(rows)),
@@ -450,10 +433,7 @@ func (s *shard) Fetch(ctx context.Context, rows []uint32, cols []string) (segmen
 	return batch, nil
 }
 
-// FetchInto resolves RowIDs to payload columns using a pre-allocated arena.
-// For memtable, this is similar to Fetch since the data is already in-memory.
-// The arena is used for consistency with the interface but memtable benefits less
-// from arena pooling since vectors are already zero-copy from columnar storage.
+// FetchInto borrows vectors while the segment is pinned. Each payload is owned.
 func (s *shard) FetchInto(ctx context.Context, rows []uint32, cols []string, arena *segment.FetchArena) (*segment.SimpleRecordBatch, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -462,42 +442,7 @@ func (s *shard) FetchInto(ctx context.Context, rows []uint32, cols []string, are
 		return nil, fmt.Errorf("memtable is closed")
 	}
 
-	fetchVectors := cols == nil
-	fetchMetadata := cols == nil
-	fetchPayload := cols == nil
-
-	if cols != nil {
-		fetchVectors = false
-		for _, c := range cols {
-			switch c {
-			case segment.ColVector:
-				fetchVectors = true
-			case segment.ColMetadata:
-				fetchMetadata = true
-			case segment.ColPayload:
-				fetchPayload = true
-			}
-		}
-	}
-
-	batchSize := len(rows)
-
-	// Ensure arena has capacity
-	arena.EnsureCapacity(batchSize, s.dim)
-	arena.Reset(batchSize)
-	arena.SetDimension(s.dim)
-
-	// Pre-size slices
-	arena.IDs = arena.IDs[:batchSize]
-	if fetchVectors {
-		arena.Vectors = arena.Vectors[:batchSize]
-	}
-	if fetchMetadata {
-		arena.Metadatas = arena.Metadatas[:batchSize]
-	}
-	if fetchPayload {
-		arena.Payloads = arena.Payloads[:batchSize]
-	}
+	fetchVectors, fetchMetadata, fetchPayload := arena.PrepareColumns(len(rows), 0, cols)
 
 	for i, rowID := range rows {
 		if id, ok := s.ids.Get(rowID); ok {
@@ -528,7 +473,9 @@ func (s *shard) FetchInto(ctx context.Context, rows []uint32, cols []string, are
 
 		if fetchPayload {
 			if pl, ok := s.payloads.Get(rowID); ok {
-				arena.Payloads[i] = pl
+				if len(pl) > 0 {
+					arena.Payloads[i] = slices.Clone(pl)
+				}
 			}
 		}
 	}
@@ -684,8 +631,8 @@ func (s *shard) Size() int64 {
 		return 0
 	}
 
-	// Estimate row headers separately from the retained payload data.
-	size := s.idx.Size() + s.payloadBytes + int64(s.ids.Count())*40
+	// Account for allocated ID, metadata and payload slots.
+	size := s.idx.Size() + s.payloadBytes + int64((s.ids.Count()+pageSize-1)/pageSize)*pageSize*40
 	if v, ok := s.vectors.(interface{ Size() int64 }); ok {
 		size += v.Size()
 	}

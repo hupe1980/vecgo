@@ -50,10 +50,15 @@ func (b *Blob) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer r.Close()
 	n, err := io.ReadFull(r, p)
 	if errors.Is(err, io.ErrUnexpectedEOF) && int64(n) == b.Length-off {
 		err = io.EOF
+	}
+	if closeErr := r.Close(); closeErr != nil {
+		return n, errors.Join(err, closeErr)
+	}
+	if err == nil {
+		err = ctx.Err()
 	}
 	return n, err
 }

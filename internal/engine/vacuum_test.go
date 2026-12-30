@@ -14,8 +14,9 @@ import (
 
 type inventoryStore struct {
 	*faultStore
-	fault  string
-	cancel context.CancelFunc
+	oldHead []byte
+	fault   string
+	cancel  context.CancelFunc
 }
 
 func (s *inventoryStore) List(ctx context.Context, prefix string) ([]string, error) {
@@ -32,7 +33,7 @@ func (s *inventoryStore) List(ctx context.Context, prefix string) ([]string, err
 		case "cancel":
 			s.cancel()
 		case "switch":
-			err = s.BlobStore.Put(ctx, "CURRENT", []byte("MANIFEST-000001.bin"))
+			err = s.BlobStore.Put(ctx, "CURRENT", s.oldHead)
 		}
 	}
 	return names, err
@@ -47,6 +48,7 @@ func vacuumFixture(t *testing.T) (*Engine, *inventoryStore) {
 	_, err = db.Insert(ctx, []float32{1, 2}, nil, []byte("original"))
 	require.NoError(t, err)
 	require.NoError(t, db.Commit(ctx))
+	s.oldHead = (recoveryFixture{store: s}).read(t, "CURRENT")
 	require.NoError(t, db.Compact([]model.SegmentID{1}, 1))
 	require.NoError(t, db.Close())
 	db, err = OpenRemote(ctx, s, WithRetentionPolicy(RetentionPolicy{KeepVersions: 1}))

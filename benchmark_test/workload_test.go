@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"flag"
+	"io"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -159,7 +160,27 @@ func (s *filterMeter) Open(ctx context.Context, key string) (blobstore.Blob, err
 	return meteredRange{b, s}, nil
 }
 
-// The remote cache fills its blocks through ReadAt.
+// Measure bytes consumed through both streaming and random reads.
+type meteredStream struct {
+	io.ReadCloser
+	meter *filterMeter
+}
+
+func (s meteredStream) Read(p []byte) (int, error) {
+	n, err := s.ReadCloser.Read(p)
+	s.meter.bytes.Add(int64(n))
+	return n, err
+}
+
+func (b meteredRange) ReadRange(ctx context.Context, off, length int64) (io.ReadCloser, error) {
+	r, err := b.Blob.ReadRange(ctx, off, length)
+	b.meter.requests.Add(1)
+	if err != nil {
+		return nil, err
+	}
+	return meteredStream{r, b.meter}, nil
+}
+
 func (b meteredRange) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
 	n, err := b.Blob.ReadAt(ctx, p, off)
 	b.meter.bytes.Add(int64(n))

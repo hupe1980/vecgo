@@ -99,10 +99,9 @@ type Segment interface {
 	// Fetch resolves RowIDs to payload columns.
 	Fetch(ctx context.Context, rows []uint32, cols []string) (RecordBatch, error)
 
-	// FetchInto resolves RowIDs to payload columns using a pre-allocated arena.
-	// This is the zero-allocation hot path for batch fetch operations.
-	// The returned RecordBatch shares memory with the arena and is only valid
-	// until the arena is Reset() or returned to the pool.
+	// FetchInto lends the batch, vectors and metadata until the next reset.
+	// Each requested nonempty payload has its own backing array and may be
+	// transferred to one caller. An empty body is nil.
 	FetchInto(ctx context.Context, rows []uint32, cols []string, arena *FetchArena) (*SimpleRecordBatch, error)
 
 	// FetchIDs resolves RowIDs to IDs.
@@ -159,12 +158,6 @@ type Bitmap interface {
 	ToArrayInto(dst []uint32) []uint32
 }
 
-// FieldStats stores min/max values for a numeric field in a block.
-type FieldStats struct {
-	Min float64 `json:"min"`
-	Max float64 `json:"max"`
-}
-
 // Filter abstracts bitmap or predicate logic.
 type Filter interface {
 	// Matches checks if a RowID passes the filter.
@@ -178,7 +171,4 @@ type Filter interface {
 	// AsBitmap returns a bitmap view if the filter can be represented that way.
 	// Implementations may still expose richer types via type assertions.
 	AsBitmap() Bitmap
-
-	// MatchesBlock checks if the filter might match any row in a block with the given stats.
-	MatchesBlock(stats map[string]FieldStats) bool
 }

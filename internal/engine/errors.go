@@ -5,6 +5,7 @@ import (
 
 	"github.com/hupe1980/vecgo/internal/manifest"
 	"github.com/hupe1980/vecgo/internal/resource"
+	"github.com/hupe1980/vecgo/internal/segment"
 )
 
 var (
@@ -16,13 +17,16 @@ var (
 	ErrInvalidArgument = errors.New("invalid argument")
 
 	// ErrCorrupt is returned when data corruption is detected (checksum mismatch, etc.).
-	ErrCorrupt = errors.New("data corruption detected")
+	ErrCorrupt = segment.ErrCorrupt
 
 	// ErrIncompatibleFormat is returned when the on-disk format is not supported.
 	ErrIncompatibleFormat = manifest.ErrIncompatibleFormat
 
 	// ErrBackpressure is returned when the system is under heavy load and rejects the operation.
 	ErrBackpressure = resource.ErrMemoryLimitExceeded
+
+	// ErrIDExhausted means a record, segment or sequence number would wrap.
+	ErrIDExhausted = errors.New("ID range exhausted")
 
 	// ErrNotFound is returned when a requested ID is not found.
 	ErrNotFound = errors.New("not found")

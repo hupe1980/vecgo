@@ -71,6 +71,22 @@ func (b *WriteBatch) Len() int {
 	return len(b.ops)
 }
 
+// DiscardPrefix removes the first n operations. After ApplyBatch returns
+// ids and an error, DiscardPrefix(len(ids)) keeps just the unfinished work.
+// Invalid lengths leave the batch unchanged.
+func (b *WriteBatch) DiscardPrefix(n int) error {
+	if n < 0 || n > len(b.ops) {
+		return ErrInvalidArgument
+	}
+	if n == len(b.ops) {
+		b.Clear()
+		return nil
+	}
+	clear(b.ops[:n])
+	b.ops = b.ops[n:]
+	return nil
+}
+
 // Clear resets the batch for reuse.
 func (b *WriteBatch) Clear() {
 	clear(b.ops)

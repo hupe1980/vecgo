@@ -438,7 +438,3 @@ func (f *excludeFilter) MatchesBatch(ids []uint32, out []bool) {
 func (f *excludeFilter) AsBitmap() segment.Bitmap {
 	return nil
 }
-
-func (f *excludeFilter) MatchesBlock(stats map[string]segment.FieldStats) bool {
-	return true
-}

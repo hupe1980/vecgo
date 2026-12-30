@@ -31,13 +31,7 @@ func TestManifestVersioning(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, CurrentVersion, loaded.Version)
 
-	// 3. Corrupt version
-	// Find the manifest file
-	currentContent, err := os.ReadFile(filepath.Join(dir, CurrentFileName))
-	require.NoError(t, err)
-	manifestPath := filepath.Join(dir, string(currentContent))
-
-	// Read Binary
+	manifestPath := filepath.Join(dir, filename(loaded.ID))
 	data, err := os.ReadFile(manifestPath)
 	require.NoError(t, err)
 

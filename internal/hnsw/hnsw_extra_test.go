@@ -100,40 +100,25 @@ func TestHNSW_Extra_Apply(t *testing.T) {
 	// ApplyDelete
 	err = h.ApplyDelete(201)
 	require.NoError(t, err)
-	// ApplyDelete keeps node in graph but marks tombstone?
-	// ContainsID checks tombstone?
-	// Let's check ContainsID implementation:
-	// if g.tombstones.Test(idU32) { return false }
 	assert.False(t, h.ContainsID(201))
 
 	// Size should be > 0
 	assert.Greater(t, h.Size(), int64(0))
 }
 
-func TestHNSW_Sharded_Stub(t *testing.T) {
-	h, err := NewSharded(0, 4, func(o *Options) { o.Dimension = 2 })
-	require.NoError(t, err)
-	defer h.Close()
-	assert.NotNil(t, h)
-	// ShardID and NumShards are hardcoded to 0/1 in current stub?
-	// Check impl: ShardID() returns 0, NumShards() returns 1.
-	// But NewSharded calls New().
-	// Just verify no panic.
-	_ = h.ShardID()
-	_ = h.NumShards()
-}
-
-func TestHNSW_Reset(t *testing.T) {
+func TestDeferredSegments(t *testing.T) {
 	h, err := New(func(o *Options) { o.Dimension = 2 })
 	require.NoError(t, err)
 	defer h.Close()
-
-	_, err = h.Insert([]float32{1, 1})
-	require.NoError(t, err)
-	assert.Equal(t, 1, h.VectorCount())
-
-	require.NoError(t, h.Reset())
-	assert.Equal(t, 0, h.VectorCount())
+	for i := range 2*nodeSegmentSize + 1 {
+		id, err := h.InsertDeferred([]float32{float32(i), 1})
+		require.NoError(t, err)
+		require.True(t, h.ContainsID(uint64(id)))
+		require.False(t, h.ContainsID(uint64(id)+1<<32))
+	}
+	for _, i := range []int{0, nodeSegmentSize - 1, nodeSegmentSize, 2 * nodeSegmentSize} {
+		require.True(t, h.ContainsID(uint64(i)))
+	}
 }
 
 func TestHNSW_Errors(t *testing.T) {

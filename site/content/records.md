@@ -44,6 +44,7 @@ For example, the squared L2 distance from `[1, 2]` to `[4, 6]` is `3² + 4² = 2
 1. Insert and Delete change the writer’s live view. A size-triggered flush may publish pending changes.
 2. Commit publishes changes, including a deletion with no new rows. An empty commit leaves the version unchanged.
 3. A separate reader opens a published version and keeps that view. Compaction may publish a new version while retaining old ones.
-4. Close frees the handle. Call Commit before closing to preserve pending work.
+4. A lookup or search keeps its selected rows even if a concurrent write deletes them. A scan keeps its view until iteration ends.
+5. Close stops new requests. In-flight reads can finish after Close returns. Commit first to preserve pending changes.
 
 See [publishing and retention](@/deployment.md) for retry behavior and storage cleanup.

@@ -36,9 +36,6 @@ import (
 	"github.com/hupe1980/vecgo/model"
 )
 
-// NodeOffsetSegment is a fixed-size array of node offsets.
-type NodeOffsetSegment [nodeSegmentSize]atomic.Uint64
-
 // nodeRef represents a reference to a node in the arena.
 // With monotonic arena semantics, this is simply the offset.
 // The offset remains valid from allocation until arena.Free().

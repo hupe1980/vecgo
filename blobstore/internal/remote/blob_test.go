@@ -68,3 +68,24 @@ func TestUploadFailure(t *testing.T) {
 	require.ErrorIs(t, err, failure)
 	require.ErrorIs(t, w.Close(), failure)
 }
+
+type failedClose struct {
+	io.Reader
+	closed int
+}
+
+func (r *failedClose) Close() error { r.closed++; return io.ErrClosedPipe }
+
+func TestRemoteReadClose(t *testing.T) {
+	for _, body := range []string{"abc", "ab"} {
+		r := &failedClose{Reader: strings.NewReader(body)}
+		b := Blob{Length: 3, Fetch: func(context.Context, int64, int64) (io.ReadCloser, error) { return r, nil }}
+		n, err := b.ReadAt(t.Context(), make([]byte, 3), 0)
+		require.Equal(t, len(body), n)
+		require.Equal(t, 1, r.closed)
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+		if n < 3 {
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		}
+	}
+}

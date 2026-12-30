@@ -371,3 +371,46 @@ func TestBlobReadBounds(t *testing.T) {
 		})
 	}
 }
+
+type incompleteBlob struct {
+	*mockBlob
+	once bool
+}
+
+func (b *incompleteBlob) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
+	if b.once {
+		b.once = false
+		return copy(p, b.data[:1]), io.EOF
+	}
+	return b.mockBlob.ReadAt(ctx, p, off)
+}
+
+func TestPartialCacheRead(t *testing.T) {
+	for _, n := range []int{4, 8} {
+		raw := &incompleteBlob{&mockBlob{data: []byte("abcdefgh")}, true}
+		b := &CachingBlob{inner: raw, blockSize: 4, cache: cache.NewLRUBlockCache(16, nil), name: "rows"}
+		p := make([]byte, n)
+		got, err := b.ReadAt(t.Context(), p, 0)
+		require.Equal(t, 1, got)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		_, err = b.ReadAt(t.Context(), p, 0)
+		require.NoError(t, err)
+		require.Equal(t, raw.data[:n], p)
+	}
+}
+
+func TestReadLargerThanCache(t *testing.T) {
+	raw := &mockBlob{data: []byte("abcdefghijkl")}
+	b := &CachingBlob{inner: raw, blockSize: 4, cache: cache.NewLRUBlockCache(4, nil), name: "rows"}
+	p := make([]byte, len(raw.data))
+	n, err := b.ReadAt(t.Context(), p, 0)
+	require.NoError(t, err)
+	require.Equal(t, len(p), n)
+	require.Equal(t, raw.data, p)
+	clear(p)
+	_, err = b.ReadAt(t.Context(), p[:4], 8)
+	require.NoError(t, err)
+	require.Equal(t, "ijkl", string(p[:4]))
+	require.Equal(t, 1, raw.reads)
+	require.Equal(t, len(raw.data), raw.readBytes)
+}

@@ -146,6 +146,7 @@ var (
 	// ErrPublicationUnknown requires reopening and checking the selected version before retrying.
 	ErrPublicationUnknown = engine.ErrPublicationUnknown
 	ErrNotFound           = engine.ErrNotFound
+	ErrIDExhausted        = engine.ErrIDExhausted
 	ErrClosed             = engine.ErrClosed
 	ErrInvalidArgument    = engine.ErrInvalidArgument
 	ErrCorrupt            = engine.ErrCorrupt
@@ -187,6 +188,11 @@ func Create(dim int, metric Metric) Option {
 func WithCacheDir(dir string) Option {
 	return engine.WithCacheDir(dir)
 }
+
+// WithVerification checks every segment and payload in the selected version
+// before Open returns. It reads entire remote objects, including deleted rows.
+// Use it to validate a backup in trusted storage.
+func WithVerification() Option { return engine.WithVerification() }
 
 // ReadOnly rejects writes and maintenance. Remote reads may use local scratch space.
 func ReadOnly() Option {
@@ -287,7 +293,7 @@ type VacuumPreview = engine.VacuumPreview
 // VersionRetention explains which rules keep a published version.
 type VersionRetention = engine.VersionRetention
 
-// FileRetention counts references from retained versions and active scans.
+// FileRetention counts references from retained versions and active reads.
 type FileRetention = engine.FileRetention
 
 // PreviewVacuum evaluates a proposed policy against the current publication,
@@ -368,10 +374,15 @@ func WithVersion(v uint64) Option {
 	return engine.WithVersion(v)
 }
 
-// Field selects a column for GetMany. Every returned record includes its ID.
+// WithScanFields selects fields to copy. Repeated selections combine.
+// Use IDField alone for IDs. Omitting fields returns full records.
+func WithScanFields(fields ...Field) ScanOption { return engine.WithScanFields(fields...) }
+
+// Field selects a column for Get, GetMany or Scan. Every returned record includes its ID.
 type Field = engine.Field
 
 const (
+	IDField       = engine.IDField
 	VectorField   = engine.VectorField
 	MetadataField = engine.MetadataField
 	PayloadField  = engine.PayloadField

@@ -3,11 +3,13 @@ package diskann
 import (
 	"encoding/binary"
 	"errors"
+
+	"github.com/hupe1980/vecgo/internal/segment"
 )
 
 const (
 	MagicNumber = 0x4449534B // "DISK"
-	Version     = 3          // Documents follow the row offsets without a secondary index.
+	Version     = 4          // Aligned ID and metadata offset tables.
 )
 
 var (
@@ -39,12 +41,11 @@ type FileHeader struct {
 	PQCodebookOffset uint64   // PQ codebooks (if PQ enabled)
 	PKOffset         uint64   // Primary keys (uint64)
 	MetadataOffset   uint64   // Offset to start of metadata
-	BlockStatsOffset uint64   // Offset to start of block statistics
 	Checksum         uint32   // CRC32C of the body
-	_                [36]byte // Reserved
+	_                [20]byte // Reserved
 }
 
-const HeaderSize = 4 + 4 + 8 + 4 + 4 + 1 + 4 + 4 + 4 + 1 + 2 + 2 + 1 + 5 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 4 + 36
+const HeaderSize = 128
 
 func (h *FileHeader) Encode() []byte {
 	buf := make([]byte, HeaderSize)
@@ -60,7 +61,7 @@ func (h *FileHeader) Encode() []byte {
 	buf[37] = h.QuantizationType
 	binary.LittleEndian.PutUint16(buf[38:], h.PQSubvectors)
 	binary.LittleEndian.PutUint16(buf[40:], h.PQCentroids)
-	// Padding [43:48]
+	// Padding [42:48]
 	binary.LittleEndian.PutUint64(buf[48:], h.VectorOffset)
 	binary.LittleEndian.PutUint64(buf[56:], h.GraphOffset)
 	binary.LittleEndian.PutUint64(buf[64:], h.PQCodesOffset)
@@ -68,8 +69,7 @@ func (h *FileHeader) Encode() []byte {
 	binary.LittleEndian.PutUint64(buf[80:], h.PQCodebookOffset)
 	binary.LittleEndian.PutUint64(buf[88:], h.PKOffset)
 	binary.LittleEndian.PutUint64(buf[96:], h.MetadataOffset)
-	binary.LittleEndian.PutUint64(buf[104:], h.BlockStatsOffset)
-	binary.LittleEndian.PutUint32(buf[120:], h.Checksum)
+	binary.LittleEndian.PutUint32(buf[104:], h.Checksum)
 	return buf
 }
 
@@ -83,7 +83,7 @@ func DecodeHeader(buf []byte) (*FileHeader, error) {
 		return nil, ErrInvalidMagic
 	}
 	h.Version = binary.LittleEndian.Uint32(buf[4:])
-	if h.Version != Version && h.Version != 1 {
+	if h.Version != Version {
 		return nil, ErrInvalidVersion
 	}
 	h.SegmentID = binary.LittleEndian.Uint64(buf[8:])
@@ -104,8 +104,25 @@ func DecodeHeader(buf []byte) (*FileHeader, error) {
 	h.PQCodebookOffset = binary.LittleEndian.Uint64(buf[80:])
 	h.PKOffset = binary.LittleEndian.Uint64(buf[88:])
 	h.MetadataOffset = binary.LittleEndian.Uint64(buf[96:])
-	h.BlockStatsOffset = binary.LittleEndian.Uint64(buf[104:])
-	h.Checksum = binary.LittleEndian.Uint32(buf[120:])
+	h.Checksum = binary.LittleEndian.Uint32(buf[104:])
 
 	return h, nil
+}
+
+func (h *FileHeader) validate(size int64) error {
+	n := uint64(h.RowCount)
+	if n == 0 {
+		return nil
+	}
+	fits := func(off, n, stride uint64) bool {
+		return off >= HeaderSize && off <= uint64(size) && stride > 0 && n <= (uint64(size)-off)/stride
+	}
+	if h.Entrypoint >= h.RowCount || h.VectorOffset%4 != 0 || h.GraphOffset%4 != 0 || h.PKOffset%8 != 0 || h.MetadataOffset%8 != 0 ||
+		!fits(h.VectorOffset, n, 4*uint64(h.Dim)) ||
+		!fits(h.PKOffset, n, 8) ||
+		!fits(h.GraphOffset, n, 4*uint64(h.MaxDegree)) ||
+		h.MetadataOffset != 0 && !fits(h.MetadataOffset, n+1, 8) {
+		return segment.ErrCorrupt
+	}
+	return nil
 }

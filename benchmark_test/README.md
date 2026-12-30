@@ -8,7 +8,10 @@ Use the same machine, Go version, CPU settings, dataset, predicate and projectio
 go test ./benchmark_test -run '^TestRecallDenominator$'
 go test ./benchmark_test -run '^$' -bench '^BenchmarkSearchPaths$' -benchmem -count=5
 go test ./benchmark_test -run '^$' -bench '^BenchmarkHybridSearch$' -benchmem
+go test ./benchmark_test -run '^$' -bench '^BenchmarkScanFields$' -benchmem -count=5
 ```
+
+ScanFields reads a committed flat segment of 4,096 eight-dimensional records with 1 KiB payloads. Compare all records, 128 full matches and the same 128 IDs. The benchmark checks the result count each iteration.
 
 SearchPaths generates 2,048 float32 vectors of dimension 32 with seed 42. The same 32 queries ask for ten IDs and scores on the active table and a single committed flat segment. It reports allocations, eligible rows and recall against an independent exhaustive top-k calculation. Equality selects bucket 2 and the range selects bucket 0. The conjunction selects bucket 2 using two bounds. The small active table uses an exact scan by default. Explicit probe counts exercise the graph.
 
@@ -24,7 +27,7 @@ go test -run '^$' -bench '^BenchmarkRecallQPSTradeoff$' -benchmem ./benchmark_te
 go test -tags=genfixtures -run '^TestListFixtures$' -v ./benchmark_test
 ```
 
-Fixtures live under ignored `testdata/fixtures-v5/`. Generating a named fixture replaces that fixture. Benchmark readers open it read-only. The tradeoff benchmark uses k of 1, 5 and 10 and applies the same 1% bucket threshold as the stored top-ten reference. It reports the observed match fraction. Use `-short` to select the 10k fixture. Missing fixtures skip dependent benchmarks.
+Fixtures live under ignored `testdata/fixtures-v6/`. Generating a named fixture replaces that fixture. Benchmark readers open it read-only. The tradeoff benchmark uses k of 1, 5 and 10 and applies the same 1% bucket threshold as the stored top-ten reference. It reports the observed match fraction. Use `-short` to select the 10k fixture. Missing fixtures skip dependent benchmarks.
 
 These fixtures exercise flat storage. For graph quality, use active graph measurements or compact explicitly, check the per-segment path and encoding, then compare against `WithExact()`. Separate page-cache state, result materialization and predicate selectivity when reporting results.
 
@@ -43,10 +46,12 @@ All 10,000 records match one keyword. A range filter admits 1% or 50% of rows, e
 ## Read a page by ID
 
 ```sh
-go test ./benchmark_test -run '^$' -bench '^BenchmarkReadPage$' -benchmem -count=5
+go test ./benchmark_test -run '^$' -bench '^Benchmark(ReadPage|GetManyRepeated)$' -benchmem -count=5
 ```
 
-Each operation reads 32 committed records with 384 coordinates, one metadata field and a 1 KiB payload. Compare repeated Get calls with a full GetMany, then check the cost of selecting metadata alone. The fixture uses a warm local index.
+`BenchmarkReadPage` reads 32 committed records with 384 coordinates, one metadata field and a 1 KiB payload. Compare repeated Get calls with a full GetMany, then check the cost of selecting metadata alone. The fixture uses a warm local index.
+
+`BenchmarkGetManyRepeated` requests the same 128 KiB payload 257 times. Compare bytes allocated per operation with the 33,685,504 bytes of independently writable output. Throughput counts bytes returned to the caller.
 
 ## Replay a filtered workload
 
@@ -60,6 +65,6 @@ GOMAXPROCS=2 go test ./benchmark_test -run '^TestFilterWorkload$' -count=1 -time
 
 The test compares every ordered ID and squared distance with an independent scalar scan. Seed 42 fixes the vectors, labels and queries. Small integer coordinates keep float32 sums exact. Labels select the nearest side of the first axis, a random subset or the far side. Each group matches 1%, 10% or 50%. Two more filters match zero or five rows.
 
-Choose `active` for deferred inserts, `flat` for a flush, `graph` for a compacted L2 graph or `remote` for the same graph reopened over a metered memory store. Remote read counters measure backend ReadAt calls. Opening warms the cache and has separate counters. The fixture has no network latency.
+Choose `active` for deferred inserts, `flat` for a flush, `graph` for a compacted L2 graph or `remote` for the same graph reopened over a metered memory store. Remote counters measure backend ReadAt and ReadRange requests and bytes consumed. Open has separate counters and can warm some blocks. The fixture has no network latency.
 
 Schema 1 reports five rotated runs. Each cell has p50, p95 and p99 in nanoseconds and a separate allocation sample for the first query. Each observation records the rank of the tenth eligible row before filtering, recall, fill and mean positive excess squared distance. Undefined values are null. A near tie is a nonzero cutoff gap within `1e-6 * max(1, score)`. Match settings, cell, run and query number before pairing reports. Compare the spread across runs as well as the median.

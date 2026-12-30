@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -14,13 +15,14 @@ import (
 	"time"
 
 	"github.com/hupe1980/vecgo/blobstore"
+	"github.com/hupe1980/vecgo/internal/hash"
 	"github.com/hupe1980/vecgo/model"
 )
 
 const (
 	ManifestFileName = "MANIFEST"
 	CurrentFileName  = "CURRENT"
-	CurrentVersion   = 5
+	CurrentVersion   = 6
 )
 
 // Manifest describes the state of the engine at a specific point in time.
@@ -50,8 +52,12 @@ func New(dim int, metric string) *Manifest {
 
 // SegmentInfo describes a single segment.
 type SegmentInfo struct {
-	HasPayload bool
-	Deleted    []uint32 // Sorted physical row numbers in this version.
+	Graph        bool
+	HeaderCRC    uint32
+	KeysCRC      uint32 // Physical graph key order, checked even on a lazy open.
+	DirectoryCRC uint32
+	HasPayload   bool
+	Deleted      []uint32 // Sorted physical row numbers in this version.
 
 	ID       model.SegmentID `json:"id"`
 	Level    int             `json:"level"`
@@ -80,27 +86,62 @@ func (s *Store) Load(ctx context.Context) (*Manifest, error) {
 	return s.LoadVersion(ctx, 0)
 }
 
-// Only versions at or below CURRENT have been published. A failed pointer
-// update can leave a perfectly readable higher-numbered staging file.
+// A single damaged digit in an unchecked filename could silently select
+// another valid publication. Cover the entire pointer before following it.
+func encodeHead(id uint64) []byte {
+	buf := make([]byte, 16)
+	binary.LittleEndian.PutUint32(buf, binaryMagic)
+	binary.LittleEndian.PutUint64(buf[4:], id)
+	binary.LittleEndian.PutUint32(buf[12:], hash.CRC32C(buf[:12]))
+	return buf
+}
+
+func (s *Store) readControl(ctx context.Context, name string, limit int64) (data []byte, err error) {
+	b, err := s.store.Open(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if closeErr := b.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+			data = nil
+		}
+	}()
+	if b.Size() < 1 || b.Size() > limit {
+		return nil, ErrInvalidManifest
+	}
+	data = make([]byte, b.Size())
+	n, err := b.ReadAt(ctx, data, 0)
+	if err != nil {
+		return nil, err
+	}
+	if n != len(data) {
+		return nil, ErrInvalidManifest
+	}
+	return data, ctx.Err()
+}
+
+// A failed pointer update can leave a complete higher-numbered staging file.
 func (s *Store) current(ctx context.Context) (uint64, error) {
-	b, err := s.store.Open(ctx, CurrentFileName)
+	raw, err := s.readControl(ctx, CurrentFileName, 64)
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, ErrNotFound
 	}
 	if err != nil {
 		return 0, err
 	}
-	defer b.Close()
-	if b.Size() < 1 || b.Size() > 64 {
+	if len(raw) != 16 {
+		// Format 5 and earlier used a bare manifest name.
+		if _, err := versionID(string(raw)); err == nil {
+			return 0, ErrIncompatibleFormat
+		}
 		return 0, ErrInvalidManifest
 	}
-	raw := make([]byte, b.Size())
-	if n, err := b.ReadAt(ctx, raw, 0); err != nil {
-		return 0, err
-	} else if n != len(raw) {
+	id := binary.LittleEndian.Uint64(raw[4:])
+	if id == 0 || binary.LittleEndian.Uint32(raw) != binaryMagic || binary.LittleEndian.Uint32(raw[12:]) != hash.CRC32C(raw[:12]) {
 		return 0, ErrInvalidManifest
 	}
-	return versionID(string(raw))
+	return id, nil
 }
 
 func filename(id uint64) string { return fmt.Sprintf("%s-%06d.bin", ManifestFileName, id) }
@@ -113,21 +154,9 @@ func versionID(name string) (uint64, error) {
 }
 
 func (s *Store) read(ctx context.Context, id uint64) (*Manifest, error) {
-	b, err := s.store.Open(ctx, filename(id))
+	raw, err := s.readControl(ctx, filename(id), maxPayloadSize+16)
 	if err != nil {
-		return nil, fmt.Errorf("open manifest %d: %w", id, err)
-	}
-	defer b.Close()
-	if b.Size() < 16 || b.Size() > maxPayloadSize+16 {
-		return nil, ErrInvalidManifest
-	}
-	raw := make([]byte, b.Size())
-	n, err := b.ReadAt(ctx, raw, 0)
-	if err != nil {
-		return nil, err
-	}
-	if n != len(raw) {
-		return nil, ErrInvalidManifest
+		return nil, fmt.Errorf("read manifest %d: %w", id, err)
 	}
 	m, err := decodeBinary(raw)
 	if err != nil {
@@ -226,6 +255,9 @@ func (s *Store) Save(ctx context.Context, m *Manifest) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if m.ID == ^uint64(0) {
+		return fmt.Errorf("%w: publication number exhausted", ErrInvalidManifest)
+	}
 	next := *m
 	next.Version = CurrentVersion
 	next.ID++
@@ -249,7 +281,7 @@ func (s *Store) Save(ctx context.Context, m *Manifest) error {
 	// Atomic Update of CURRENT
 	// S3: Strong consistency on overwrites
 	// Local: Atomic rename in Create/Put
-	if err := s.store.Put(ctx, CurrentFileName, []byte(filename)); err != nil {
+	if err := s.store.Put(ctx, CurrentFileName, encodeHead(next.ID)); err != nil {
 		// A timeout may leave a remote write in flight even if a probe sees the old head.
 		if WriteUncertain(err) {
 			return errors.Join(ErrPublicationUnknown, err)

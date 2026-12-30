@@ -16,8 +16,9 @@ import (
 
 type payloadMeter struct {
 	blobstore.BlobStore
-	reads atomic.Int64
-	fail  atomic.Bool
+	reads     atomic.Int64
+	requested atomic.Int64
+	fail      atomic.Bool
 }
 type measuredPayload struct {
 	blobstore.Blob
@@ -33,10 +34,20 @@ func (s *payloadMeter) Open(ctx context.Context, key string) (blobstore.Blob, er
 }
 func (b measuredPayload) ReadAt(ctx context.Context, dst []byte, off int64) (int, error) {
 	b.meter.reads.Add(1)
+	b.meter.requested.Add(int64(len(dst)))
 	if b.meter.fail.Load() {
 		return 0, io.ErrUnexpectedEOF
 	}
 	return b.Blob.ReadAt(ctx, dst, off)
+}
+
+func (b measuredPayload) ReadRange(ctx context.Context, off, length int64) (io.ReadCloser, error) {
+	b.meter.reads.Add(1)
+	b.meter.requested.Add(length)
+	if b.meter.fail.Load() {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return b.Blob.ReadRange(ctx, off, length)
 }
 
 func TestGetMany(t *testing.T) {

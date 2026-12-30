@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/hupe1980/vecgo/blobstore"
 	"github.com/hupe1980/vecgo/distance"
+	"github.com/hupe1980/vecgo/internal/hash"
 	"github.com/hupe1980/vecgo/internal/manifest"
 	"github.com/hupe1980/vecgo/internal/quantization"
 	"github.com/hupe1980/vecgo/internal/segment"
@@ -20,43 +22,9 @@ import (
 	"github.com/hupe1980/vecgo/model"
 )
 
-// openSegment opens a segment file, detecting its type (Flat or DiskANN) via magic number.
 type storedSegment interface {
 	segment.Segment
 	Dimension() int
-}
-
-func openSegment(ctx context.Context, st blobstore.BlobStore, name string, payloadBlob blobstore.Blob) (storedSegment, error) {
-	blob, err := st.Open(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-
-	// Read magic
-	b := make([]byte, 4)
-	if _, err := blob.ReadAt(ctx, b, 0); err != nil {
-		_ = blob.Close() // Intentionally ignore: cleanup path
-		return nil, err
-	}
-	magic := binary.LittleEndian.Uint32(b)
-
-	switch magic {
-	case flat.MagicNumber:
-		opts := []flat.Option{flat.WithMetadataIndex(true)}
-		if payloadBlob != nil {
-			opts = append(opts, flat.WithPayloadBlob(payloadBlob))
-		}
-		return flat.Open(ctx, blob, opts...)
-	case diskann.MagicNumber:
-		var opts []diskann.Option
-		if payloadBlob != nil {
-			opts = append(opts, diskann.WithPayloadBlob(payloadBlob))
-		}
-		return diskann.Open(ctx, blob, opts...)
-	default:
-		_ = blob.Close() // Intentionally ignore: cleanup path
-		return nil, fmt.Errorf("unknown segment magic: 0x%x", magic)
-	}
 }
 
 // Compact merges already published segments into a new version.
@@ -90,6 +58,9 @@ func (e *Engine) CompactWithContext(ctx context.Context, ids []model.SegmentID, 
 		inputs = append(inputs, snap.segments[id])
 	}
 	next := *e.manifest
+	if next.NextSegmentID == math.MaxUint64 {
+		return ErrIDExhausted
+	}
 	next.Segments = make([]manifest.SegmentInfo, 0, len(next.Segments)-len(ids)+1)
 	for _, info := range e.manifest.Segments {
 		if _, ok := deleted[info.ID]; ok {
@@ -115,6 +86,9 @@ func (e *Engine) CompactWithContext(ctx context.Context, ids []model.SegmentID, 
 	if err = e.writable(ctx); err != nil {
 		return err
 	}
+	if e.lsn.Load() >= math.MaxUint64-1 {
+		return ErrIDExhausted
+	}
 	next.MaxLSN = e.lsn.Load() + 1
 	if err = e.publish(ctx, &next); err != nil {
 		return err
@@ -137,8 +111,14 @@ func (s *stagedSegment) release() {
 
 // Both writers can change physical order. Read the output ID column once
 // instead of trying to reproduce each writer's permutation in the engine.
-func walkIDs(ctx context.Context, seg segment.Segment, visit func(uint32, model.ID) error) error {
+func walkIDs(ctx context.Context, seg segment.Segment, info manifest.SegmentInfo, visit func(uint32, model.ID) error) error {
 	n := min(seg.RowCount(), 4096)
+	var crc uint32
+	var buf []byte
+	if info.Graph {
+		buf = make([]byte, n*8)
+	}
+	var low, high model.ID
 	rows, ids := make([]uint32, n), make([]model.ID, n)
 	for start := uint32(0); start < seg.RowCount(); {
 		if err := ctx.Err(); err != nil {
@@ -151,42 +131,82 @@ func walkIDs(ctx context.Context, seg segment.Segment, visit func(uint32, model.
 		if err := seg.FetchIDs(ctx, rows[:count], ids[:count]); err != nil {
 			return err
 		}
+		if info.Graph {
+			for i, id := range ids[:count] {
+				binary.LittleEndian.PutUint64(buf[i*8:], uint64(id))
+			}
+			crc = hash.ExtendCRC32C(crc, buf[:count*8])
+		}
 		for i := range count {
+			if ids[i] == 0 {
+				return ErrCorrupt
+			}
+			if low == 0 || ids[i] < low {
+				low = ids[i]
+			}
+			high = max(high, ids[i])
 			if err := visit(rows[i], ids[i]); err != nil {
 				return err
 			}
 		}
 		start += count
 	}
-	return nil
+	if info.Graph && crc != info.KeysCRC {
+		return fmt.Errorf("%w: graph key checksum mismatch", ErrCorrupt)
+	}
+	if low != info.MinID || high != info.MaxID {
+		return fmt.Errorf("%w: key bounds disagree with manifest", ErrCorrupt)
+	}
+	return ctx.Err()
 }
 
 func storedError(name string, err error) error {
-	if errors.Is(err, blobstore.ErrNotFound) || errors.Is(err, segment.ErrInvalidPayload) {
+	if errors.Is(err, blobstore.ErrNotFound) {
 		return fmt.Errorf("%w: %s: %w", ErrCorrupt, name, err)
 	}
 	return fmt.Errorf("%s: %w", name, err)
 }
 
-func (e *Engine) openStored(ctx context.Context, info manifest.SegmentInfo) (segment.Segment, error) {
-	var payload blobstore.Blob
-	if info.HasPayload {
-		b, err := e.store.Open(ctx, fmt.Sprintf("segment_%d.payload", info.ID))
-		if err != nil {
-			return nil, storedError("payload", err)
-		}
-		payload = b
+// Open takes ownership of both objects once the descriptor passes admission.
+func (e *Engine) openStored(ctx context.Context, info manifest.SegmentInfo, verify bool) (segment.Segment, error) {
+	if info.RowCount == 0 || info.Size <= 0 || !info.HasPayload && info.DirectoryCRC != 0 || !info.Graph && info.KeysCRC != 0 {
+		return nil, ErrCorrupt
 	}
-	seg, err := openSegment(ctx, e.store, info.Path, payload)
+	blob, err := e.store.Open(ctx, info.Path)
 	if err != nil {
-		if payload != nil {
-			_ = payload.Close()
+		return nil, storedError(info.Path, err)
+	}
+	if blob.Size() <= 0 || blob.Size() > info.Size {
+		return nil, errors.Join(ErrCorrupt, blob.Close())
+	}
+	var payload *segment.Payload
+	if info.HasPayload {
+		name := fmt.Sprintf("segment_%d.payload", info.ID)
+		b, err := e.store.Open(ctx, name)
+		if err != nil {
+			return nil, errors.Join(storedError(name, err), blob.Close())
 		}
+		if b.Size() != info.Size-blob.Size() {
+			return nil, errors.Join(ErrCorrupt, b.Close(), blob.Close())
+		}
+		payload, err = segment.OpenPayload(ctx, b, info.RowCount, info.DirectoryCRC, verify)
+		if err != nil {
+			return nil, errors.Join(storedError(name, err), blob.Close())
+		}
+	} else if info.Size != blob.Size() {
+		return nil, errors.Join(ErrCorrupt, blob.Close())
+	}
+	var seg storedSegment
+	if info.Graph {
+		seg, err = diskann.Open(ctx, blob, diskann.WithPayload(payload), diskann.WithHeaderCRC(info.HeaderCRC), diskann.WithVerifyChecksum(verify))
+	} else {
+		seg, err = flat.Open(ctx, blob, flat.WithPayload(payload), flat.WithHeaderCRC(info.HeaderCRC), flat.WithVerifyChecksum(true), flat.WithMetadataIndex(true))
+	}
+	if err != nil {
 		return nil, storedError(info.Path, err)
 	}
 	if seg.Dimension() != e.dim || seg.ID() != info.ID || seg.Metric() != e.metric || seg.RowCount() != info.RowCount {
-		_ = seg.Close()
-		return nil, fmt.Errorf("%w: segment header mismatch", ErrCorrupt)
+		return nil, errors.Join(fmt.Errorf("%w: segment header mismatch", ErrCorrupt), seg.Close())
 	}
 	return seg, nil
 }
@@ -194,13 +214,21 @@ func (e *Engine) openStored(ctx context.Context, info manifest.SegmentInfo) (seg
 // A nil deletion map denotes a flush. Compaction reads committed deletion
 // lists, so it cannot make a newer pending delete durable accidentally.
 func (e *Engine) buildSegment(ctx context.Context, id model.SegmentID, level int, inputs []segment.Segment, deleted map[model.SegmentID][]uint32) (*stagedSegment, error) {
-	var data, payload SeekableBuffer
+	var object segmentBuffer
+	var payload bytes.Buffer
 	rows := 0
 	for _, seg := range inputs {
 		rows += int(seg.RowCount()) - len(deleted[seg.ID()])
 	}
+	if deleted == nil {
+		// Flush holds the writer lock. Exclude deleted active rows from the estimate.
+		rows -= e.tombstones[id].Count(e.lsn.Load())
+	}
 	if rows == 0 {
 		return nil, nil
+	}
+	if rows < 0 || uint64(rows) > math.MaxUint32 || rows > math.MaxInt/e.dim/4 {
+		return nil, fmt.Errorf("%w: segment too large", ErrInvalidArgument)
 	}
 	threshold := e.compactionConfig.DiskANNThreshold
 	if threshold <= 0 {
@@ -208,7 +236,8 @@ func (e *Engine) buildSegment(ctx context.Context, id model.SegmentID, level int
 	}
 	var add func(model.ID, []float32, metadata.Document, []byte) error
 	var finish func(context.Context) error
-	if deleted != nil && rows >= threshold && e.metric == distance.MetricL2 && e.quantizationType != quantization.TypeSQ8 {
+	graph := deleted != nil && rows >= threshold && e.metric == distance.MetricL2 && e.quantizationType != quantization.TypeSQ8
+	if graph {
 		g := e.compactionConfig.DiskANNOptions
 		opts := diskann.Options{R: g.R, L: g.L, Alpha: g.Alpha, PQSubvectors: g.PQSubvectors, PQCentroids: g.PQCentroids, QuantizationType: e.quantizationType, ResourceController: e.resourceController}
 		if opts.QuantizationType == quantization.TypePQ && opts.PQSubvectors == 0 {
@@ -217,7 +246,7 @@ func (e *Engine) buildSegment(ctx context.Context, id model.SegmentID, level int
 				opts.PQSubvectors--
 			}
 		}
-		w := diskann.NewWriter(&data, &payload, uint64(id), e.dim, e.metric, opts)
+		w := diskann.NewWriter(&object, &payload, uint64(id), e.dim, e.metric, opts)
 		add, finish = w.Add, w.Write
 	} else {
 		partitions, quant := 0, flat.QuantizationNone
@@ -227,7 +256,8 @@ func (e *Engine) buildSegment(ctx context.Context, id model.SegmentID, level int
 				quant = flat.QuantizationSQ8
 			}
 		}
-		w := flat.NewWriter(&data, &payload, id, e.dim, e.metric, partitions, quant)
+		w := flat.NewWriter(&object, &payload, id, e.dim, e.metric, partitions, quant)
+		w.Reserve(rows)
 		add, finish = w.Add, w.Flush
 	}
 	info := manifest.SegmentInfo{ID: id, Level: level, Path: fmt.Sprintf("segment_%d.bin", id)}
@@ -235,7 +265,7 @@ func (e *Engine) buildSegment(ctx context.Context, id model.SegmentID, level int
 		skip := deleted[seg.ID()]
 		err := seg.Iterate(ctx, func(row uint32, key model.ID, v []float32, md metadata.Document, p []byte) error {
 			if deleted == nil {
-				loc, ok := e.pkIndex.Get(key, e.lsn.Load())
+				loc, ok := e.pkIndex.Get(key)
 				if !ok || loc.SegmentID != id || uint32(loc.RowID) != row {
 					return nil
 				}
@@ -262,9 +292,26 @@ func (e *Engine) buildSegment(ctx context.Context, id model.SegmentID, level int
 	if err := finish(ctx); err != nil {
 		return nil, err
 	}
-	info.Size = int64(len(data.Bytes()) + len(payload.Bytes()))
-	info.HasPayload = len(payload.Bytes()) > 0
-	if err := e.putSegment(ctx, info.Path, data.Bytes()); err != nil {
+	info.Size = int64(len(object.data)) + int64(payload.Len())
+	info.HasPayload = payload.Len() > 0
+	info.Graph = graph
+	if graph {
+		header, err := diskann.DecodeHeader(object.data)
+		if err != nil {
+			return nil, err
+		}
+		if header.PKOffset > uint64(len(object.data)) || (uint64(len(object.data))-header.PKOffset)/8 < uint64(info.RowCount) {
+			return nil, ErrCorrupt
+		}
+		info.HeaderCRC = hash.CRC32C(object.data[:diskann.HeaderSize])
+		info.KeysCRC = hash.CRC32C(object.data[header.PKOffset : header.PKOffset+8*uint64(info.RowCount)])
+	} else {
+		info.HeaderCRC = hash.CRC32C(object.data[:flat.HeaderSize])
+	}
+	if info.HasPayload {
+		info.DirectoryCRC = hash.CRC32C(payload.Bytes()[:int(info.RowCount)*segment.PayloadEntrySize])
+	}
+	if err := e.putSegment(ctx, info.Path, object.data); err != nil {
 		return nil, fmt.Errorf("store segment: %w", err)
 	}
 	if info.HasPayload {
@@ -272,12 +319,12 @@ func (e *Engine) buildSegment(ctx context.Context, id model.SegmentID, level int
 			return nil, fmt.Errorf("store payload: %w", err)
 		}
 	}
-	seg, err := e.openStored(ctx, info)
+	seg, err := e.openStored(ctx, info, false)
 	if err != nil {
 		return nil, err
 	}
 	out := &stagedSegment{info: info, seg: seg, ids: make([]model.ID, info.RowCount)}
-	err = walkIDs(ctx, seg, func(row uint32, key model.ID) error { out.ids[row] = key; return nil })
+	err = walkIDs(ctx, seg, info, func(row uint32, key model.ID) error { out.ids[row] = key; return nil })
 	if err != nil {
 		out.release()
 		return nil, err

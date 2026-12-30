@@ -36,17 +36,13 @@ const (
 	// DefaultEF is the default size of the dynamic candidate list.
 	DefaultEF = 300
 
-	// nodeSegmentSize is the size of each node segment (65536).
-	// Using segments avoids copying the entire node array during growth.
-	nodeSegmentBits = 16
+	// Allocate 8 KiB of node offsets at a time, including on the first insert.
+	nodeSegmentBits = 10
 	nodeSegmentSize = 1 << nodeSegmentBits
 	nodeSegmentMask = nodeSegmentSize - 1
 )
 
-// OffsetSegment is a fixed-size array of node offsets.
-type OffsetSegment [nodeSegmentSize]atomic.Uint64
-
-// NodeSegment is a fixed-size array of node pointers.
+// NodeSegment contains published arena offsets.
 type NodeSegment [nodeSegmentSize]atomic.Uint64
 
 // Options represents the options for configuring HNSW.
@@ -70,7 +66,7 @@ var DefaultOptions = Options{
 	EF:               DefaultEF,
 	Heuristic:        true,
 	DistanceType:     distance.MetricL2,
-	InitialArenaSize: 1024 * 1024 * 1024, // 1GB
+	InitialArenaSize: arena.DefaultChunkSize,
 }
 
 // graph holds the mutable state of the HNSW index.
@@ -165,21 +161,6 @@ type scratch struct {
 // Name returns the name of the index.
 func (*HNSW) Name() string { return "HNSW" }
 
-// Reset clears the HNSW index for reuse.
-func (h *HNSW) Reset() error {
-	g, err := newGraph(h.opts)
-	if err != nil {
-		return err
-	}
-	h.currentGraph.Store(g)
-
-	// Reset vectors if supported
-	if reseter, ok := h.vectors.(interface{ Reset() }); ok {
-		reseter.Reset()
-	}
-	return nil
-}
-
 // New creates a new HNSW instance.
 func New(optFns ...func(o *Options)) (*HNSW, error) {
 	opts := DefaultOptions
@@ -197,10 +178,6 @@ func New(optFns ...func(o *Options)) (*HNSW, error) {
 
 	if opts.M < minimumM {
 		opts.M = minimumM
-	}
-
-	if opts.InitialArenaSize == 0 {
-		opts.InitialArenaSize = 1024 * 1024 * 1024 // 1GB
 	}
 
 	var rngSeed uint64
@@ -387,13 +364,7 @@ func (h *HNSW) growNodes(g *graph, id model.RowID) {
 		newNodes = append(newNodes, new(NodeSegment))
 	}
 
-	// Store updated slice
-	// Note: We are replacing the slice pointer, but the underlying array might be reallocated by append.
-	// Readers loading the old pointer are safe because we only append.
-	// However, to be fully safe with concurrent readers who might be iterating,
-	// we should ensure we don't invalidate the old backing array if they are using it.
-	// But here we are just storing a slice of pointers to segments.
-	// The segments themselves are stable.
+	// Old readers retain a stable prefix.
 	g.nodes.Store(&newNodes)
 }
 
@@ -583,11 +554,8 @@ func (h *HNSW) Insert(v []float32) (model.RowID, error) {
 	return h.insert(g, v, 0, -1, false)
 }
 
-// InsertDeferred inserts a vector without building the graph connections (Bulk Load).
-// This is significantly faster (~10x) but the inserted vector will NOT be found in search results
-// until the MemTable is flushed and compacted. The Flush operation (which creates a Flat segment)
-// works correctly because it iterates vectors by ID, which are preserved.
-// NOTE: Context-free by design - caller must check cancellation before calling.
+// InsertDeferred stores a vector without graph edges. The memtable scores
+// deferred rows directly until it builds a persistent segment.
 func (h *HNSW) InsertDeferred(v []float32) (model.RowID, error) {
 	g := h.currentGraph.Load()
 	g.arena.IncRef()
@@ -2136,23 +2104,14 @@ func (h *HNSW) Size() int64 {
 // ContainsID checks if an ID exists in the index.
 func (h *HNSW) ContainsID(id uint64) bool {
 	g := h.currentGraph.Load()
-	// Node IDs are uint32 internally, so truncate is safe (high bits unused)
+	if id > math.MaxUint32 {
+		return false
+	}
 	idU32 := uint32(id)
 	if g.tombstones.Test(idU32) {
 		return false
 	}
 	return !h.getNode(g, model.RowID(idU32)).IsZero()
-}
-
-// ShardID returns the shard ID.
-func (h *HNSW) ShardID() int { return 0 }
-
-// NumShards returns the number of shards.
-func (h *HNSW) NumShards() int { return 1 }
-
-// NewSharded creates a new sharded HNSW index (stub).
-func NewSharded(shardID, numShards int, optFns ...func(o *Options)) (*HNSW, error) {
-	return New(optFns...)
 }
 
 // VectorByID returns vector.

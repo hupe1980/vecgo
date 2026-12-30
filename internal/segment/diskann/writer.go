@@ -2,7 +2,7 @@ package diskann
 
 import (
 	"bufio"
-	"bytes"
+
 	"context"
 	"encoding/binary"
 	"errors"
@@ -17,6 +17,7 @@ import (
 	"github.com/hupe1980/vecgo/internal/quantization"
 	"github.com/hupe1980/vecgo/internal/resource"
 	"github.com/hupe1980/vecgo/internal/searcher"
+	"github.com/hupe1980/vecgo/internal/segment"
 	"github.com/hupe1980/vecgo/metadata"
 	"github.com/hupe1980/vecgo/model"
 )
@@ -122,20 +123,6 @@ func NewWriter(w io.WriteSeeker, payloadW io.Writer, segID uint64, dim int, metr
 func (w *Writer) writeUint32(wr io.Writer, v uint32) error {
 	binary.LittleEndian.PutUint32(w.scratchBuf[:4], v)
 	_, err := wr.Write(w.scratchBuf[:4])
-	return err
-}
-
-// writeFloat32 writes a float32 without allocating.
-func (w *Writer) writeFloat32(wr io.Writer, v float32) error {
-	binary.LittleEndian.PutUint32(w.scratchBuf[:4], math.Float32bits(v))
-	_, err := wr.Write(w.scratchBuf[:4])
-	return err
-}
-
-// writeUint64 writes a uint64 without allocating.
-func (w *Writer) writeUint64(wr io.Writer, v uint64) error {
-	binary.LittleEndian.PutUint64(w.scratchBuf[:8], v)
-	_, err := wr.Write(w.scratchBuf[:8])
 	return err
 }
 
@@ -510,9 +497,6 @@ func (w *Writer) Flush() error {
 		compressedVectorsSize = uint64(len(w.vectors) * len(w.compressedVectors[0]))
 	}
 
-	// We'll use a buffered writer
-	bw := bufio.NewWriterSize(w.w, 4*1024*1024) // 4MB buffer
-
 	// Placeholder header
 	h := FileHeader{
 		Magic:            MagicNumber,
@@ -532,24 +516,22 @@ func (w *Writer) Flush() error {
 	}
 
 	// Write header (will overwrite later with correct offsets)
-	if _, err := bw.Write(h.Encode()); err != nil {
+	if _, err := w.w.Write(h.Encode()); err != nil {
 		return err
 	}
 
 	// Calculate Checksum of the body
 	crc := hash.NewCRC32C()
-	mw := io.MultiWriter(bw, crc)
+	mw := bufio.NewWriterSize(io.MultiWriter(w.w, crc), 32<<10)
 
 	// Write Vectors
-	h.VectorOffset = uint64(HeaderSize) // Assuming we are at start
-	// Actually, we should track bytes written.
+	h.VectorOffset = uint64(HeaderSize)
+
 	bytesWritten := uint64(HeaderSize)
 
 	for _, vec := range w.vectors {
-		for _, v := range vec {
-			if err := w.writeFloat32(mw, v); err != nil {
-				return err
-			}
+		if err := segment.WriteFloats(mw, vec); err != nil {
+			return err
 		}
 	}
 	bytesWritten += vectorSize
@@ -626,23 +608,20 @@ func (w *Writer) Flush() error {
 		}
 	}
 
-	// Write IDs
-	h.PKOffset = bytesWritten
-
-	// Calculate blob - use scratchBuf to avoid per-write allocations
-	var pkBlob bytes.Buffer
-	pkBlob.Grow(len(w.ids) * 8)
-
-	for _, id := range w.ids {
-		binary.LittleEndian.PutUint64(w.scratchBuf[:8], uint64(id))
-		_, _ = pkBlob.Write(w.scratchBuf[:8]) // bytes.Buffer.Write never fails
-	}
-
-	// Write Blob
-	if _, err := mw.Write(pkBlob.Bytes()); err != nil {
+	// The ID and metadata offset columns are native uint64 views when mapped.
+	var padding [8]byte
+	pad := -bytesWritten & 7
+	if _, err := mw.Write(padding[:pad]); err != nil {
 		return err
 	}
-	bytesWritten += uint64(pkBlob.Len())
+	h.PKOffset = bytesWritten + pad
+	for _, id := range w.ids {
+		binary.LittleEndian.PutUint64(w.scratchBuf[:], uint64(id))
+		if _, err := mw.Write(w.scratchBuf[:]); err != nil {
+			return err
+		}
+	}
+	bytesWritten = h.PKOffset + uint64(len(w.ids))*8
 
 	// Write Metadata
 	h.MetadataOffset = bytesWritten
@@ -671,7 +650,7 @@ func (w *Writer) Flush() error {
 		}
 	}
 	// Flush
-	if err := bw.Flush(); err != nil {
+	if err := mw.Flush(); err != nil {
 		return err
 	}
 
@@ -689,33 +668,5 @@ func (w *Writer) Flush() error {
 		}
 	}
 
-	// Write payloads
-	if w.payloadW != nil {
-		// 1. Count
-		if err := w.writeUint32(w.payloadW, uint32(len(w.payloads))); err != nil {
-			return err
-		}
-
-		// 2. Offsets
-		offset := uint64(0)
-		for _, p := range w.payloads {
-			if err := w.writeUint64(w.payloadW, offset); err != nil {
-				return err
-			}
-			offset += uint64(len(p))
-		}
-		// Write total size as last offset (so we can calculate size of last element)
-		if err := w.writeUint64(w.payloadW, offset); err != nil {
-			return err
-		}
-
-		// 3. Data
-		for _, p := range w.payloads {
-			if _, err := w.payloadW.Write(p); err != nil {
-				return err
-			}
-		}
-	}
-
-	return nil
+	return segment.WritePayloads(w.payloadW, w.payloads)
 }

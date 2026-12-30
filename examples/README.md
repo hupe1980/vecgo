@@ -5,9 +5,9 @@ Run these from the repository root with Go 1.26.0 or newer. Each example uses te
 | Command | What it demonstrates |
 | --- | --- |
 | `go run ./examples/basic` | Store a product, commit and find it with typed metadata. |
-| `go run ./examples/modern` | Validate fields, apply a write batch and scan matching records. |
+| `go run ./examples/modern` | Retry a partial batch, fetch a payload and list matching IDs. |
 | `go run ./examples/bulk_load` | Import 10,000 rows without building an active graph. |
-| `go run ./examples/time_travel` | Read a record at the version before a deletion. |
+| `go run ./examples/time_travel` | Verify an earlier version and read a record deleted later. |
 | `go run ./examples/explain` | Compare query statistics before and after commit. |
 | [go run ./examples/rag](rag/) | Fuse vector and keyword ranks within a collection. |
 | [go run ./examples/cloud_tiered](cloud_tiered/) | Publish to a BlobStore and open a separate reader. |

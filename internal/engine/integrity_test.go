@@ -170,14 +170,16 @@ func TestProjectedRecovery(t *testing.T) {
 	require.NoError(t, db.Close())
 	read := func(opts ...Option) int64 {
 		s.reads.Store(0)
+		s.requested.Store(0)
 		rd, err := OpenRemote(ctx, s, append(opts, ReadOnly(), WithBlockCacheBlockSize(4096))...)
 		require.NoError(t, err)
 		require.NoError(t, rd.Close())
+		require.EqualValues(t, 2*12, s.requested.Load())
 		return s.reads.Load()
 	}
 	idx := &textProbe{}
 	base := read()
-	require.Positive(t, base)
+	require.EqualValues(t, 1, base)
 	require.Equal(t, base, read(WithLexicalIndex(idx, "text")))
 	require.Equal(t, map[model.ID]bool{2: true}, idx.ids)
 }

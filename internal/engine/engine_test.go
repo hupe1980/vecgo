@@ -121,7 +121,6 @@ func TestEngine(t *testing.T) {
 		require.NoError(t, err)
 
 		payloadFilename := filepath.Join(dir, fmt.Sprintf("segment_%d.payload", id))
-		_, err = os.Stat(payloadFilename)
-		require.NoError(t, err)
+		require.NoFileExists(t, payloadFilename)
 	}
 }

@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/hupe1980/vecgo/internal/cache"
-	"golang.org/x/sync/errgroup"
 )
 
 // CachingStore wraps a BlobStore and adds block-level caching.
@@ -108,198 +108,79 @@ func (b *CachingBlob) ReadAt(ctx context.Context, p []byte, off int64) (int, err
 	}
 	short := length < int64(len(p))
 	p = p[:length]
-	totalRead := 0
-	endBlock := (off + int64(len(p)) - 1) / b.blockSize
-	startBlock := off / b.blockSize
-	if startBlock != endBlock {
-		if err := b.fillCache(ctx, startBlock, endBlock); err != nil {
-			return 0, err
+	// Copy each block before moving on. A cache miss or eviction during a
+	// large read must not force a second fetch for the same range.
+	size := b.Size()
+	total := 0
+	for total < len(p) {
+		if err := ctx.Err(); err != nil {
+			return total, err
 		}
-	}
-	for blk := startBlock; blk <= endBlock; blk++ {
-		data, err := b.dofetchBlock(ctx, blk)
-		if err != nil {
-			return totalRead, err
+		pos := off + int64(total)
+		key := cache.CacheKey{Kind: cache.CacheKindBlob, Path: b.name, Offset: uint64(pos / b.blockSize)}
+		start := pos % b.blockSize
+		blockLen := min(b.blockSize, size-(pos-start))
+		if data, ok := b.cache.Get(ctx, key); ok && int64(len(data)) == blockLen {
+			total += copy(p[total:], data[start:])
+			continue
 		}
-		start := max(0, off-blk*b.blockSize)
-		if start >= int64(len(data)) {
-			return totalRead, io.ErrUnexpectedEOF
-		}
-		n := copy(p[totalRead:], data[start:])
-		totalRead += n
-		if totalRead < len(p) && int64(n) < b.blockSize-start {
-			return totalRead, io.ErrUnexpectedEOF
-		}
-	}
-	if short {
-		return totalRead, io.EOF
-	}
-	return totalRead, nil
-}
-
-// fillCache ensures that the blocks in the given range are loaded into the cache.
-// It optimizes by fetching contiguous runs of missing blocks in single backend requests.
-func (b *CachingBlob) fillCache(ctx context.Context, startBlock, endBlock int64) error {
-	// Check context before starting
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	var missingRuns []struct {
-		start, count int64
-	}
-
-	runStart := int64(-1)
-	runCount := int64(0)
-
-	// Identify missing blocks
-	for blk := startBlock; blk <= endBlock; blk++ {
-		key := cache.CacheKey{
-			Kind:   cache.CacheKindBlob,
-			Path:   b.name,
-			Offset: uint64(blk),
-		}
-		if _, ok := b.cache.Get(ctx, key); !ok {
-			if runStart == -1 {
-				runStart = blk
-				runCount = 1
-			} else {
-				runCount++
-			}
-		} else {
-			if runStart != -1 {
-				missingRuns = append(missingRuns, struct{ start, count int64 }{runStart, runCount})
-				runStart = -1
-				runCount = 0
-			}
-		}
-	}
-	if runStart != -1 {
-		missingRuns = append(missingRuns, struct{ start, count int64 }{runStart, runCount})
-	}
-
-	// Fetch missing runs in parallel
-	g, _ := errgroup.WithContext(ctx)
-	// Limit concurrency to avoid FD exhaustion or rate limits
-	g.SetLimit(16)
-
-	for _, run := range missingRuns {
-		g.Go(func() error {
-			byteStart := run.start * b.blockSize
-			byteSize := run.count * b.blockSize
-
-			// Limit to file size
-			fileSize := b.Size()
-			if byteStart >= fileSize {
-				return nil
-			}
-			if byteStart+byteSize > fileSize {
-				byteSize = fileSize - byteStart
-			}
-
-			// Read from backend
-			// Use a new buffer for each read
-			buf := make([]byte, byteSize)
-			n, err := b.inner.ReadAt(ctx, buf, byteStart)
-			if err != nil && !errors.Is(err, io.EOF) {
-				return err
-			}
-			if n == 0 {
-				return nil
-			}
-
-			validData := buf[:n]
-
-			// Populate cache
-			for i := int64(0); i < run.count; i++ {
-				blkIdx := run.start + i
-				offsetInRun := i * b.blockSize
-
-				if offsetInRun >= int64(len(validData)) {
+		// Coalesce consecutive complete blocks directly into the caller's
+		// buffer. Cache independent copies so a small hit cannot pin the run.
+		if start == 0 && int64(len(p)-total) >= b.blockSize {
+			run := b.blockSize
+			next := key
+			for int64(len(p)-total)-run >= b.blockSize {
+				next.Offset++
+				if _, ok := b.cache.Get(ctx, next); ok {
 					break
 				}
-
-				endInRun := offsetInRun + b.blockSize
-				if endInRun > int64(len(validData)) {
-					endInRun = int64(len(validData))
-				}
-
-				// We MUST make a copy to avoid pinning the large 'buf'
-				chunkSize := endInRun - offsetInRun
-				blockCopy := make([]byte, chunkSize)
-				copy(blockCopy, validData[offsetInRun:endInRun])
-
-				key := cache.CacheKey{
-					Kind:   cache.CacheKindBlob,
-					Path:   b.name,
-					Offset: uint64(blkIdx),
-				}
-				b.cache.Set(ctx, key, blockCopy)
+				run += b.blockSize
 			}
-			return nil
-		})
+			dst := p[total : total+int(run)]
+			if n, err := b.readFull(ctx, dst, pos); err != nil {
+				return total + n, err
+			}
+			for len(dst) > 0 {
+				b.cache.Set(ctx, key, slices.Clone(dst[:b.blockSize]))
+				dst = dst[b.blockSize:]
+				key.Offset++
+			}
+			total += int(run)
+			continue
+		}
+		data := make([]byte, blockLen)
+		if _, err := b.readFull(ctx, data, pos-start); err != nil {
+			return total, err
+		}
+		b.cache.Set(ctx, key, data)
+		total += copy(p[total:], data[start:])
 	}
-	return g.Wait()
+	if short {
+		return total, io.EOF
+	}
+	return total, nil
 }
 
-func (b *CachingBlob) dofetchBlock(ctx context.Context, blkIdx int64) ([]byte, error) {
-	key := cache.CacheKey{
-		Kind:   cache.CacheKindBlob,
-		Path:   b.name,
-		Offset: uint64(blkIdx),
-	}
-
-	// 1. Try Cache
-	if data, ok := b.cache.Get(ctx, key); ok {
-		return data, nil
-	}
-
-	// 2. Read from Inner
-	// Allocate full block
-	offset := blkIdx * b.blockSize
-	buf := make([]byte, min(b.blockSize, b.Size()-offset))
-
-	// ReadAt might return fewer bytes if EOF is reached
-	n, err := b.inner.ReadAt(ctx, buf, offset)
+func (b *CachingBlob) readFull(ctx context.Context, p []byte, off int64) (int, error) {
+	n, err := b.inner.ReadAt(ctx, p, off)
 	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, err
+		return n, err
 	}
-
-	validData := buf[:n]
-
-	// 3. Cache it (only if we got data)
-	if n > 0 {
-		b.cache.Set(ctx, key, validData)
+	if n != len(p) {
+		return n, io.ErrUnexpectedEOF
 	}
-
-	return validData, nil
+	return n, ctx.Err()
 }
 
-// ReadRange streams a bounded section through the block cache.
+// ReadRange forwards a one-pass stream without expanding it to cache blocks.
+// ReadAt uses the cache for repeated random access.
 func (b *CachingBlob) ReadRange(ctx context.Context, off, length int64) (io.ReadCloser, error) {
-	length, err := rangeLength(ctx, b.Size(), off, length)
+	n, err := rangeLength(ctx, b.Size(), off, length)
 	if err != nil {
 		return nil, err
 	}
-	return io.NopCloser(&contextSectionReader{blob: b, ctx: ctx, off: off, limit: off + length}), nil
-}
-
-// contextSectionReader wraps CachingBlob to implement io.Reader with context.
-type contextSectionReader struct {
-	blob  *CachingBlob
-	ctx   context.Context
-	off   int64
-	limit int64
-}
-
-func (r *contextSectionReader) Read(p []byte) (n int, err error) {
-	if r.off >= r.limit {
-		return 0, io.EOF
+	if n == 0 {
+		return readBytesRange(ctx, nil, 0, 0)
 	}
-	if remaining := r.limit - r.off; int64(len(p)) > remaining {
-		p = p[:remaining]
-	}
-	n, err = r.blob.ReadAt(r.ctx, p, r.off)
-	r.off += int64(n)
-	return
+	return b.inner.ReadRange(ctx, off, n)
 }

@@ -19,10 +19,7 @@ const maxPayloadSize = 256 << 20
 
 // WriteBinary writes a length-delimited payload with a CRC32C checksum.
 func (m *Manifest) WriteBinary(w io.Writer) error {
-	// Buffer for payload
-	// Estimate size: 8*5 + 4 + N*(8+4+4+8+8+8+2+64) + 2+64 ~ 50 + N*102 + 66
-	payloadSize := 120 + len(m.Segments)*110
-	buf := make([]byte, 0, payloadSize)
+	buf := make([]byte, 0, 120+len(m.Segments)*96)
 	pb := newPayloadBuffer(buf)
 
 	pb.writeUint64(m.ID)
@@ -43,6 +40,10 @@ func (m *Manifest) WriteBinary(w io.Writer) error {
 		pb.writeUint64(uint64(s.MaxID))
 		pb.writeString(s.Path)
 		pb.writeBool(s.HasPayload)
+		pb.writeBool(s.Graph)
+		pb.writeUint32(s.HeaderCRC)
+		pb.writeUint32(s.KeysCRC)
+		pb.writeUint32(s.DirectoryCRC)
 		pb.writeUint32(uint32(len(s.Deleted)))
 		for _, row := range s.Deleted {
 			pb.writeUint32(row)
@@ -113,7 +114,7 @@ func decodeBinary(data []byte) (*Manifest, error) {
 	m.MaxID = pb.readUint64()
 
 	numSegments := pb.readUint32()
-	if uint64(numSegments)*40 > uint64(len(payload)) {
+	if pb.err != nil || uint64(numSegments)*60 > uint64(len(payload)-pb.pos) {
 		return nil, ErrInvalidManifest
 	}
 	m.Segments = make([]SegmentInfo, numSegments)
@@ -127,6 +128,10 @@ func decodeBinary(data []byte) (*Manifest, error) {
 		m.Segments[i].Path = pb.readString()
 		seg := &m.Segments[i]
 		seg.HasPayload = pb.readBool()
+		seg.Graph = pb.readBool()
+		seg.HeaderCRC = pb.readUint32()
+		seg.KeysCRC = pb.readUint32()
+		seg.DirectoryCRC = pb.readUint32()
 		n := pb.readUint32()
 		if n > seg.RowCount || uint64(n)*4 > uint64(len(payload)-pb.pos) {
 			return nil, ErrInvalidManifest
@@ -142,14 +147,14 @@ func decodeBinary(data []byte) (*Manifest, error) {
 			seg.Deleted[j] = row
 		}
 		if pb.err != nil {
-			return nil, pb.err
+			return nil, fmt.Errorf("%w: %w", ErrInvalidManifest, pb.err)
 		}
 	}
 	if pb.pos != len(payload) {
 		return nil, ErrInvalidManifest
 	}
 	if pb.err != nil {
-		return nil, pb.err
+		return nil, fmt.Errorf("%w: %w", ErrInvalidManifest, pb.err)
 	}
 
 	return m, nil

@@ -3,6 +3,7 @@ package memtable
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -361,22 +362,7 @@ func (m *MemTable) Fetch(ctx context.Context, rows []uint32, cols []string) (seg
 	total := len(rows)
 
 	// Detect columns
-	fetchVectors := cols == nil
-	fetchMetadata := cols == nil
-	fetchPayload := cols == nil
-	if cols != nil {
-		fetchVectors = false
-		for _, c := range cols {
-			switch c {
-			case segment.ColVector:
-				fetchVectors = true
-			case segment.ColMetadata:
-				fetchMetadata = true
-			case segment.ColPayload:
-				fetchPayload = true
-			}
-		}
-	}
+	fetchVectors, fetchMetadata, fetchPayload := segment.SelectedColumns(cols)
 
 	// Allocate the result batch once - shards write directly into it
 	resBatch := &segment.SimpleRecordBatch{
@@ -436,49 +422,10 @@ func (m *MemTable) Fetch(ctx context.Context, rows []uint32, cols []string) (seg
 	return resBatch, nil
 }
 
-// FetchInto resolves RowIDs to payload columns using a pre-allocated arena.
-// For MemTable, this dispatches to shards and uses the arena's pooled resources.
+// FetchInto borrows vectors while the segment is pinned. Each payload is owned.
 func (m *MemTable) FetchInto(ctx context.Context, rows []uint32, cols []string, arena *segment.FetchArena) (*segment.SimpleRecordBatch, error) {
-	total := len(rows)
+	fetchVectors, fetchMetadata, fetchPayload := arena.PrepareColumns(len(rows), 0, cols)
 
-	// Detect columns
-	fetchVectors := cols == nil
-	fetchMetadata := cols == nil
-	fetchPayload := cols == nil
-	if cols != nil {
-		fetchVectors = false
-		for _, c := range cols {
-			switch c {
-			case segment.ColVector:
-				fetchVectors = true
-			case segment.ColMetadata:
-				fetchMetadata = true
-			case segment.ColPayload:
-				fetchPayload = true
-			}
-		}
-	}
-
-	// Get dimension from first shard
-	dim := m.shards[0].dim
-
-	// Ensure arena has capacity and reset
-	arena.Prepare(total, dim, fetchVectors)
-
-	// Pre-size slices
-	arena.IDs = arena.IDs[:total]
-	if fetchVectors {
-		arena.Vectors = arena.Vectors[:total]
-	}
-	if fetchMetadata {
-		arena.Metadatas = arena.Metadatas[:total]
-	}
-	if fetchPayload {
-		arena.Payloads = arena.Payloads[:total]
-	}
-
-	// For MemTable, we need to iterate rows directly since shard dispatch is complex.
-	// This is still more efficient than regular Fetch because we reuse arena memory.
 	for i, r := range rows {
 		sIdx := r >> 28
 		if int(sIdx) >= shardCount {
@@ -523,10 +470,12 @@ func (m *MemTable) FetchInto(ctx context.Context, rows []uint32, cols []string, 
 			}
 		}
 
-		// Fetch Payload (zero-copy from memtable storage)
+		// The caller takes ownership of the body.
 		if fetchPayload {
 			if pl, ok := shard.payloads.Get(localRowID); ok {
-				arena.Payloads[i] = pl
+				if len(pl) > 0 {
+					arena.Payloads[i] = slices.Clone(pl)
+				}
 			}
 		}
 

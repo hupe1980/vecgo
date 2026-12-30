@@ -55,11 +55,3 @@ func TestSimpleRecordBatch_Partial(t *testing.T) {
 	assert.Nil(t, batch.Metadata(0))
 	assert.Nil(t, batch.Payload(0))
 }
-
-func TestStats(t *testing.T) {
-	s := FieldStats{
-		Min: 0.0,
-		Max: 10.0,
-	}
-	assert.NotNil(t, s)
-}

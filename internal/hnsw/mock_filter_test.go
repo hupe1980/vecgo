@@ -18,5 +18,3 @@ func (f mockFilter) MatchesBatch(ids []uint32, out []bool) {
 }
 
 func (f mockFilter) AsBitmap() segment.Bitmap { return nil }
-
-func (f mockFilter) MatchesBlock(stats map[string]segment.FieldStats) bool { return true }

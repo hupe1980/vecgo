@@ -32,11 +32,9 @@ func (m *MemoryStore) Open(_ context.Context, name string) (Blob, error) {
 		return nil, ErrNotFound
 	}
 
-	// Return a copy to prevent external mutation
-	copied := make([]byte, len(data))
-	copy(copied, data)
-
-	return &memoryBlob{data: copied}, nil
+	// Both write paths publish a private immutable slice. Replacing a key
+	// leaves previously opened readers attached to the old bytes.
+	return &memoryBlob{data: data}, nil
 }
 
 // Create creates a new writable blob.

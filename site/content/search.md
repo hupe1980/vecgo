@@ -33,7 +33,7 @@ This returns IDs and scores. To include only payloads with them, add `vecgo.With
 | `OpIn` | Check membership in the supplied array |
 | `OpContains` | Search for a substring in a string |
 
-A missing key fails every predicate. Use `metadata.Null()` for an explicit null. The filter above includes 20 and excludes 50. Both conditions apply even though they share a key. Repeated `WithFilter` options also combine with AND. Pass the same filter set to `db.Scan(ctx, vecgo.WithScanFilter(filter))` to inspect matching records. A scan copies its predicates when iteration begins.
+A missing key fails every predicate. Use `metadata.Null()` for an explicit null. The filter above includes 20 and excludes 50. Both conditions apply even though they share a key. Repeated `WithFilter` options also combine with AND. Pass the same filter set to `db.Scan(ctx, vecgo.WithScanFilter(filter))` to inspect matching records. A scan copies its predicates when iteration begins. To list only the matching IDs, add [`vecgo.WithScanFields(vecgo.IDField)`](@/reference.md#how-do-i-fetch-just-the-fields-i-need).
 
 ## Apply a score threshold
 
