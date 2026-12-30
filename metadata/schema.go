@@ -103,32 +103,26 @@ func (v Value) validate(depth int) error {
 	return nil
 }
 
-// Validate checks the predicates before evaluating them against records.
-func (fs *FilterSet) Validate() error {
-	if fs == nil {
-		return nil
+func (f Filter) validate() error {
+	switch f.Operator {
+	case OpEqual, OpNotEqual:
+	case OpGreaterThan, OpGreaterEqual, OpLessThan, OpLessEqual:
+		if !isNumber(f.Value) {
+			return fmt.Errorf("field %q: range requires a number", f.Key)
+		}
+	case OpContains:
+		if f.Value.Kind != KindString {
+			return fmt.Errorf("field %q: contains requires a string", f.Key)
+		}
+	case OpIn:
+		if f.Value.Kind != KindArray {
+			return fmt.Errorf("field %q: in requires an array", f.Key)
+		}
+	default:
+		return fmt.Errorf("field %q: unknown operator %q", f.Key, f.Operator)
 	}
-	for _, f := range fs.Filters {
-		switch f.Operator {
-		case OpEqual, OpNotEqual:
-		case OpGreaterThan, OpGreaterEqual, OpLessThan, OpLessEqual:
-			if !isNumber(f.Value) {
-				return fmt.Errorf("field %q: range requires a number", f.Key)
-			}
-		case OpContains:
-			if f.Value.Kind != KindString {
-				return fmt.Errorf("field %q: contains requires a string", f.Key)
-			}
-		case OpIn:
-			if f.Value.Kind != KindArray {
-				return fmt.Errorf("field %q: in requires an array", f.Key)
-			}
-		default:
-			return fmt.Errorf("field %q: unknown operator %q", f.Key, f.Operator)
-		}
-		if err := f.Value.validate(0); err != nil {
-			return fmt.Errorf("field %q: %w", f.Key, err)
-		}
+	if err := f.Value.validate(0); err != nil {
+		return fmt.Errorf("field %q: %w", f.Key, err)
 	}
 	return nil
 }

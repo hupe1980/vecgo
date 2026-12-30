@@ -125,7 +125,9 @@ func TestHybridBoundary(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
 	f := metadata.NewFilterSet(metadata.Filter{Key: "tenant", Operator: metadata.OpEqual, Value: metadata.String("A")})
-	idx := &textProbe{change: func() { f.Filters[0].Value = metadata.String("B") }}
+	idx := &textProbe{change: func() {
+		*f = *metadata.NewFilterSet(metadata.Filter{Key: "tenant", Operator: metadata.OpEqual, Value: metadata.String("B")})
+	}}
 	db, err := OpenLocal(ctx, dir, WithDimension(1), WithMetric(distance.MetricL2), WithLexicalIndex(idx, "text"))
 	require.NoError(t, err)
 	defer db.Close()
@@ -171,7 +173,7 @@ func TestProjectedRecovery(t *testing.T) {
 	read := func(opts ...Option) int64 {
 		s.reads.Store(0)
 		s.requested.Store(0)
-		rd, err := OpenRemote(ctx, s, append(opts, ReadOnly(), WithBlockCacheBlockSize(4096))...)
+		rd, err := OpenRemote(ctx, s, append(opts, ReadOnly(), WithCacheBlockSize(4096))...)
 		require.NoError(t, err)
 		require.NoError(t, rd.Close())
 		require.EqualValues(t, 2*12, s.requested.Load())

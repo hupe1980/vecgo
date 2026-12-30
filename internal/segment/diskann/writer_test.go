@@ -300,11 +300,10 @@ func TestFilteredSearch(t *testing.T) {
 	// Should return 0 and 2.
 	// Query {1, 0} should match 0 best.
 
-	filter := &metadata.FilterSet{
-		Filters: []metadata.Filter{
-			{Key: "type", Operator: metadata.OpEqual, Value: metadata.String("a")},
-		},
-	}
+	filter := metadata.NewFilterSet(
+
+		metadata.Filter{Key: "type", Operator: metadata.OpEqual, Value: metadata.String("a")},
+	)
 
 	ctx := context.Background()
 	q := []float32{1, 0}

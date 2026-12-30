@@ -57,8 +57,9 @@ func (e *Engine) CompactWithContext(ctx context.Context, ids []model.SegmentID, 
 		deleted[id] = nil
 		inputs = append(inputs, snap.segments[id])
 	}
-	next := e.nextManifest()
-	if next.NextSegmentID == math.MaxUint64 {
+	next := *e.manifest
+	outputID := e.nextSegmentID()
+	if next.ID == math.MaxUint64 || outputID == math.MaxUint64 {
 		return ErrIDExhausted
 	}
 	next.Segments = make([]manifest.SegmentInfo, 0, len(next.Segments)-len(ids)+1)
@@ -71,13 +72,13 @@ func (e *Engine) CompactWithContext(ctx context.Context, ids []model.SegmentID, 
 		}
 	}
 	// Maintenance keeps the input handles alive while foreground writes continue.
-	out, err := e.buildSegment(ctx, next.NextSegmentID, level, inputs, deleted)
+	out, err := e.buildSegment(ctx, outputID, level, inputs, deleted)
 	if err != nil {
 		return err
 	}
 	if out != nil {
 		defer out.release()
-		next.NextSegmentID++
+		next.NextSegmentID = outputID + 1
 		next.Segments = append(next.Segments, out.info)
 		created = 1
 	}
@@ -86,7 +87,11 @@ func (e *Engine) CompactWithContext(ctx context.Context, ids []model.SegmentID, 
 	if err = e.writable(ctx); err != nil {
 		return err
 	}
-	if e.lsn.Load() >= math.MaxUint64-1 {
+	// Edits can land while the output is built. Keep space to publish them.
+	active := snap.active.RowCount() > 0
+	if e.lsn.Load() >= math.MaxUint64-1 ||
+		(active || e.dirtyDeletes) && next.ID == math.MaxUint64-1 ||
+		active && next.NextSegmentID == math.MaxUint64 {
 		return ErrIDExhausted
 	}
 	next.MaxLSN = e.lsn.Load() + 1
@@ -128,7 +133,11 @@ func walkIDs(ctx context.Context, seg segment.Segment, info manifest.SegmentInfo
 		for i := range count {
 			rows[i] = start + i
 		}
+		clear(ids[:count])
 		if err := seg.FetchIDs(ctx, rows[:count], ids[:count]); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if info.Graph {
@@ -168,7 +177,7 @@ func storedError(name string, err error) error {
 }
 
 // Open takes ownership of both objects once the descriptor passes admission.
-func (e *Engine) openStored(ctx context.Context, info manifest.SegmentInfo, verify bool) (segment.Segment, error) {
+func (e *Engine) openStored(ctx context.Context, info manifest.SegmentInfo) (segment.Segment, error) {
 	blob, err := e.store.Open(ctx, info.Path)
 	if err != nil {
 		return nil, storedError(info.Path, err)
@@ -186,7 +195,7 @@ func (e *Engine) openStored(ctx context.Context, info manifest.SegmentInfo, veri
 		if b.Size() != info.Size-blob.Size() {
 			return nil, errors.Join(ErrCorrupt, b.Close(), blob.Close())
 		}
-		payload, err = segment.OpenPayload(ctx, b, info.RowCount, info.DirectoryCRC, verify)
+		payload, err = segment.OpenPayload(ctx, b, info.RowCount, info.DirectoryCRC, e.verify)
 		if err != nil {
 			return nil, errors.Join(storedError(name, err), blob.Close())
 		}
@@ -195,7 +204,7 @@ func (e *Engine) openStored(ctx context.Context, info manifest.SegmentInfo, veri
 	}
 	var seg storedSegment
 	if info.Graph {
-		seg, err = diskann.Open(ctx, blob, diskann.WithPayload(payload), diskann.WithHeaderCRC(info.HeaderCRC), diskann.WithVerifyChecksum(verify))
+		seg, err = diskann.Open(ctx, blob, diskann.WithPayload(payload), diskann.WithHeaderCRC(info.HeaderCRC), diskann.WithVerifyChecksum(e.verify))
 	} else {
 		seg, err = flat.Open(ctx, blob, flat.WithPayload(payload), flat.WithHeaderCRC(info.HeaderCRC), flat.WithVerifyChecksum(true), flat.WithMetadataIndex(true))
 	}
@@ -219,7 +228,7 @@ func (e *Engine) buildSegment(ctx context.Context, id model.SegmentID, level int
 	}
 	if deleted == nil {
 		// Flush holds the writer lock. Exclude deleted active rows from the estimate.
-		rows -= e.tombstones[id].Count(e.lsn.Load())
+		rows -= e.tombstones[id].size()
 	}
 	if rows == 0 {
 		return nil, nil
@@ -260,14 +269,24 @@ func (e *Engine) buildSegment(ctx context.Context, id model.SegmentID, level int
 	info := manifest.SegmentInfo{ID: id, Level: level, Path: fmt.Sprintf("segment_%d.bin", id)}
 	for _, seg := range inputs {
 		skip := deleted[seg.ID()]
+		var ordinal uint32
 		err := seg.Iterate(ctx, func(row uint32, key model.ID, v []float32, md metadata.Document, p []byte) error {
 			if deleted == nil {
 				loc, ok := e.pkIndex.Get(key)
 				if !ok || loc.SegmentID != id || uint32(loc.RowID) != row {
 					return nil
 				}
-			} else if _, found := slices.BinarySearch(skip, row); found {
-				return nil
+			} else {
+				if row != ordinal || row >= seg.RowCount() {
+					return fmt.Errorf("%w: unexpected row %d in segment %d", ErrCorrupt, row, seg.ID())
+				}
+				ordinal++
+				if _, found := slices.BinarySearch(skip, row); found {
+					return nil
+				}
+				if err := e.checkVector(v, ErrCorrupt); err != nil {
+					return err
+				}
 			}
 			if int(info.RowCount) >= rows {
 				return fmt.Errorf("%w: extra live row building segment %d", ErrCorrupt, id)
@@ -284,6 +303,9 @@ func (e *Engine) buildSegment(ctx context.Context, id model.SegmentID, level int
 		})
 		if err != nil {
 			return nil, err
+		}
+		if deleted != nil && ordinal != seg.RowCount() {
+			return nil, fmt.Errorf("%w: incomplete iteration of segment %d", ErrCorrupt, seg.ID())
 		}
 	}
 	if int(info.RowCount) != rows {
@@ -319,7 +341,7 @@ func (e *Engine) buildSegment(ctx context.Context, id model.SegmentID, level int
 			return nil, fmt.Errorf("store payload: %w", err)
 		}
 	}
-	seg, err := e.openStored(ctx, info, false)
+	seg, err := e.openStored(ctx, info)
 	if err != nil {
 		return nil, err
 	}
@@ -334,6 +356,9 @@ func (e *Engine) buildSegment(ctx context.Context, id model.SegmentID, level int
 
 // A late remote write could overwrite a later attempt at the same staging key.
 func (e *Engine) putSegment(ctx context.Context, key string, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	err := e.store.Put(ctx, key, data)
 	if manifest.WriteUncertain(err) {
 		e.publicationUnknown.Store(true)

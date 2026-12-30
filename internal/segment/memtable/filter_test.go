@@ -5,7 +5,6 @@ import (
 
 	"github.com/hupe1980/vecgo/distance"
 	"github.com/hupe1980/vecgo/internal/searcher"
-	"github.com/hupe1980/vecgo/internal/segment"
 	"github.com/hupe1980/vecgo/metadata"
 	"github.com/hupe1980/vecgo/model"
 	"github.com/stretchr/testify/require"
@@ -18,14 +17,6 @@ type mockFilter struct {
 func (m *mockFilter) Matches(id uint32) bool {
 	return m.allowed[id]
 }
-
-func (m *mockFilter) MatchesBatch(ids []uint32, out []bool) {
-	for i, id := range ids {
-		out[i] = m.allowed[id]
-	}
-}
-
-func (m *mockFilter) AsBitmap() segment.Bitmap { return nil }
 
 // The parent selector uses packed segment rows, including the shard prefix.
 func TestSearchCombinesRowAndDocumentFilters(t *testing.T) {

@@ -289,6 +289,14 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           cache: true
 
+      - name: Measure exact shortlist ranking
+        env:
+          GOMAXPROCS: "2"
+        run: |
+          set -o pipefail
+          go version
+          go test ./benchmark_test -run '^TestSearchIDsCosts$' -v -count=1 -paired-costs
+
       - name: Run SIMD Benchmarks
         run: |
           set -o pipefail

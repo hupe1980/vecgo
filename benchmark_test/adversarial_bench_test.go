@@ -21,7 +21,7 @@ import (
 // 2. Zipfian      - Hot keys, cache behavior
 // 3. Segment-local - Tests global vs local selectivity (Snowflake killer)
 // 4. Correlated   - Metadata correlates with vector space
-// 5. Boolean adversarial - Bitmap stress, compound filters
+// 5. Boolean adversarial - Mixed selectivity across compound filters
 
 // BenchmarkAdversarialSearch runs comprehensive tests across all 5 distributions.
 func BenchmarkAdversarialSearch(b *testing.B) {
@@ -229,12 +229,11 @@ func BenchmarkBooleanAdversarial(b *testing.B) {
 	// Range filter (tests NumericIndex)
 	b.Run("range_filter", func(b *testing.B) {
 		// bucket > 10 AND bucket < 50 (roughly 40% selectivity)
-		filter := &metadata.FilterSet{
-			Filters: []metadata.Filter{
-				{Key: "bucket", Operator: metadata.OpGreaterThan, Value: metadata.Int(10)},
-				{Key: "bucket", Operator: metadata.OpLessThan, Value: metadata.Int(50)},
-			},
-		}
+		filter := metadata.NewFilterSet(
+
+			metadata.Filter{Key: "bucket", Operator: metadata.OpGreaterThan, Value: metadata.Int(10)},
+			metadata.Filter{Key: "bucket", Operator: metadata.OpLessThan, Value: metadata.Int(50)},
+		)
 
 		b.ReportAllocs()
 		b.ResetTimer()
@@ -251,15 +250,14 @@ func BenchmarkBooleanAdversarial(b *testing.B) {
 		b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "qps")
 	})
 
-	// Multi-field filter (tests bitmap AND operations)
+	// Combine predicates on two fields.
 	b.Run("multi_field_and", func(b *testing.B) {
 		// bucket < 10 AND bucket_b < 20
-		filter := &metadata.FilterSet{
-			Filters: []metadata.Filter{
-				{Key: "bucket", Operator: metadata.OpLessThan, Value: metadata.Int(10)},
-				{Key: "bucket_b", Operator: metadata.OpLessThan, Value: metadata.Int(20)},
-			},
-		}
+		filter := metadata.NewFilterSet(
+
+			metadata.Filter{Key: "bucket", Operator: metadata.OpLessThan, Value: metadata.Int(10)},
+			metadata.Filter{Key: "bucket_b", Operator: metadata.OpLessThan, Value: metadata.Int(20)},
+		)
 
 		b.ReportAllocs()
 		b.ResetTimer()

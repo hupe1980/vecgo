@@ -28,6 +28,10 @@ func (s *ShardedLRUBlockCache) shard(key CacheKey) *LRUBlockCache {
 	return s.shards[maphash.Comparable(s.seed, key)%uint64(len(s.shards))]
 }
 
+func (s *ShardedLRUBlockCache) Contains(key CacheKey) bool {
+	return s.shard(key).Contains(key)
+}
+
 func (s *ShardedLRUBlockCache) Get(ctx context.Context, key CacheKey) ([]byte, bool) {
 	return s.shard(key).Get(ctx, key)
 }

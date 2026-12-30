@@ -2,11 +2,15 @@ package blobstore
 
 import (
 	"context"
+	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/hupe1980/vecgo/internal/mmap"
@@ -14,30 +18,48 @@ import (
 
 // LocalStore implements BlobStore using the local file system.
 type LocalStore struct {
-	root string
+	root    string
+	rootErr error
 }
 
-// NewLocalStore creates a new LocalStore rooted at the given directory.
+// NewLocalStore binds the directory at construction. The host must keep the
+// root location stable. Names are slash-separated relative paths.
 func NewLocalStore(root string) *LocalStore {
-	return &LocalStore{root: root}
+	if root == "" {
+		return &LocalStore{rootErr: os.ErrInvalid}
+	}
+	path, err := filepath.Abs(root)
+	return &LocalStore{root: path, rootErr: err}
 }
 
-// Open opens a blob for reading.
-func (s *LocalStore) Open(ctx context.Context, name string) (Blob, error) {
+const stagingPrefix = ".vecgo-tmp-"
+
+func (s *LocalStore) localName(ctx context.Context, name string) (string, error) {
 	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if s.rootErr != nil {
+		return "", s.rootErr
+	}
+	if name == "." || strings.HasPrefix(name, stagingPrefix) || strings.Contains(name, "/"+stagingPrefix) {
+		return "", os.ErrInvalid
+	}
+	return filepath.Localize(name)
+}
+
+// Open maps the descriptor opened within the selected directory.
+func (s *LocalStore) Open(ctx context.Context, name string) (Blob, error) {
+	path, err := s.localName(ctx, name)
+	if err != nil {
 		return nil, err
 	}
-	if !filepath.IsLocal(name) || filepath.Clean(name) == "." {
-		return nil, os.ErrInvalid
-	}
-	path := filepath.Join(s.root, name)
-	// We use mmap by default for local files as it's the most efficient
-	// for random access patterns in vector search.
-	m, err := mmap.Open(path)
+	f, err := os.OpenInRoot(s.root, path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("%w: %w", ErrNotFound, err)
-		}
+		return nil, err
+	}
+	defer f.Close()
+	m, err := mmap.OpenFile(f)
+	if err != nil {
 		return nil, err
 	}
 	return &localBlob{m: m}, nil
@@ -56,34 +78,38 @@ func (s *LocalStore) Put(ctx context.Context, name string, data []byte) error {
 	return w.Close()
 }
 
-// Create creates a new blob for writing.
-// It ensures atomicity by writing to a temporary file and renaming on Close.
+// Create stages a private file next to the destination until Close.
 func (s *LocalStore) Create(ctx context.Context, name string) (WritableBlob, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if !filepath.IsLocal(name) || filepath.Clean(name) == "." {
-		return nil, os.ErrInvalid
-	}
-	path := filepath.Join(s.root, name)
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return nil, err
-	}
-
-	// Create a temp file in the same directory to ensure atomic rename works
-	tmp, err := os.CreateTemp(dir, "tmp-"+filepath.Base(name)+"-*")
+	path, err := s.localName(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-
-	return &atomicFileWriter{
-		f:    tmp,
-		path: path,
-	}, nil
+	if err = os.MkdirAll(s.root, 0755); err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(s.root)
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Dir(path)
+	if dir != "." {
+		if err := root.MkdirAll(dir, 0755); err != nil {
+			_ = root.Close()
+			return nil, err
+		}
+	}
+	temp := filepath.Join(dir, stagingPrefix+rand.Text())
+	f, err := root.OpenFile(temp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		_ = root.Close()
+		return nil, err
+	}
+	return &atomicFileWriter{root: root, f: f, temp: temp, path: path}, nil
 }
 
 type atomicFileWriter struct {
+	root *os.Root
+	temp string
 	f    *os.File
 	path string
 	done bool
@@ -111,32 +137,33 @@ func (w *atomicFileWriter) Close() error {
 		return w.f.Close()
 	}
 	w.done = true
+	defer w.root.Close()
 
 	// Sync to ensure data is on disk before rename
 	if err := w.Sync(); err != nil {
 		_ = w.f.Close()           // Intentionally ignore: cleanup path
-		_ = os.Remove(w.f.Name()) // Intentionally ignore: best-effort cleanup
+		_ = w.root.Remove(w.temp) // Intentionally ignore: best-effort cleanup
 		return err
 	}
 
 	if err := w.f.Close(); err != nil {
-		_ = os.Remove(w.f.Name()) // Intentionally ignore: best-effort cleanup
+		_ = w.root.Remove(w.temp) // Intentionally ignore: best-effort cleanup
 		return err
 	}
 
 	// Atomic rename
-	if err := os.Rename(w.f.Name(), w.path); err != nil {
-		_ = os.Remove(w.f.Name())
+	if err := w.root.Rename(w.temp, w.path); err != nil {
+		_ = w.root.Remove(w.temp)
 		return err
 	}
-	return syncParent(w.path)
+	return syncParent(w.root, w.path)
 }
 
-func syncParent(path string) error {
+func syncParent(root *os.Root, path string) error {
 	if runtime.GOOS == "windows" {
 		return nil
 	}
-	dir, err := os.Open(filepath.Dir(path))
+	dir, err := root.Open(filepath.Dir(path))
 	if err != nil {
 		return err
 	}
@@ -144,40 +171,84 @@ func syncParent(path string) error {
 	return dir.Sync()
 }
 
-// Delete deletes a blob.
+// Delete removes a single object and syncs its directory before returning.
 func (s *LocalStore) Delete(ctx context.Context, name string) error {
-	if err := ctx.Err(); err != nil {
+	path, err := s.localName(ctx, name)
+	if err != nil {
 		return err
 	}
-	if !filepath.IsLocal(name) || filepath.Clean(name) == "." {
+	root, err := os.OpenRoot(s.root)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	info, err := root.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
 		return os.ErrInvalid
 	}
-	path := filepath.Join(s.root, name)
-	if err := os.Remove(path); err != nil {
+	if err := root.Remove(path); err != nil {
 		return err
 	}
-	// Reclamation removes expired manifests before their data files. Make
-	// each unlink durable before reporting that the next one is safe.
-	return syncParent(path)
+	return syncParent(root, path)
 }
 
-// List returns all blobs matching the prefix.
+// List returns published object names in lexical order, including nested keys.
 func (s *LocalStore) List(ctx context.Context, prefix string) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	entries, err := os.ReadDir(s.root)
+	if s.rootErr != nil {
+		return nil, s.rootErr
+	}
+	root, err := os.OpenRoot(s.root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
+	defer root.Close()
 	var matches []string
-	for _, entry := range entries {
+	err = fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
-		if !entry.IsDir() && strings.HasPrefix(entry.Name(), prefix) {
-			matches = append(matches, entry.Name())
+		if path == "." {
+			return nil
 		}
+		match := strings.HasPrefix(path, prefix)
+		if d.IsDir() {
+			if !match && !strings.HasPrefix(prefix, path+"/") {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if strings.HasPrefix(d.Name(), stagingPrefix) {
+			return nil
+		}
+		if !d.Type().IsRegular() && (match || strings.HasPrefix(prefix, path+"/")) {
+			return fmt.Errorf("local store: unsupported entry %q: %w", path, os.ErrInvalid)
+		}
+		if match {
+			if _, err := s.localName(ctx, path); err != nil {
+				return err
+			}
+			matches = append(matches, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	slices.Sort(matches)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return matches, nil
 }

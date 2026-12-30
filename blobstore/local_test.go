@@ -205,3 +205,95 @@ func TestLocalBlobStore_CreateSubdir(t *testing.T) {
 	defer blob.Close()
 	require.Equal(t, int64(len(data)), blob.Size())
 }
+
+func TestStableLocalWriter(t *testing.T) {
+	ctx := t.Context()
+	parent := t.TempDir()
+	other := t.TempDir()
+	t.Chdir(parent)
+	s := NewLocalStore("data")
+	w, err := s.Create(ctx, "note")
+	require.NoError(t, err)
+	_, err = w.Write([]byte("original"))
+	require.NoError(t, err)
+	t.Chdir(other)
+	require.NoError(t, w.Close())
+	require.NoError(t, s.Put(ctx, "dir/file", []byte("body")))
+	b, err := s.Open(ctx, "note")
+	require.NoError(t, err)
+	readText(t, b, "original")
+	require.NoError(t, b.Close())
+	require.NoError(t, s.Delete(ctx, "note"))
+	require.FileExists(t, filepath.Join(parent, "data", "dir", "file"))
+	require.NoDirExists(t, filepath.Join(other, "data"))
+}
+
+func TestLocalNamespace(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	s := NewLocalStore(dir)
+	for _, name := range []string{"a/key", "a/nested/item", "a.bin", "z", "a-key"} {
+		require.NoError(t, s.Put(ctx, name, []byte(name)))
+	}
+	w, err := s.Create(ctx, "a/next")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = w.Close() })
+	for prefix, want := range map[string][]string{
+		"":    {"a-key", "a.bin", "a/key", "a/nested/item", "z"},
+		"a/":  {"a/key", "a/nested/item"},
+		"a/n": {"a/nested/item"},
+		"z":   {"z"},
+	} {
+		names, err := s.List(ctx, prefix)
+		require.NoError(t, err)
+		require.Equal(t, want, names)
+		for _, name := range names {
+			b, err := s.Open(ctx, name)
+			require.NoError(t, err)
+			readText(t, b, name)
+			require.NoError(t, b.Close())
+		}
+	}
+	require.NoError(t, w.Close())
+	names, err := s.List(ctx, "a/ne")
+	require.NoError(t, err)
+	require.Equal(t, []string{"a/nested/item", "a/next"}, names)
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	names, err = s.List(canceled, "")
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, names)
+	for _, name := range []string{"", "..", ".", "a/../z", "a//key", "./z", "a/", "/z", ".vecgo-tmp-test", "a/.vecgo-tmp-key"} {
+		require.Error(t, s.Put(ctx, name, []byte("other")), name)
+		_, err = s.Open(ctx, name)
+		require.Error(t, err, name)
+		require.Error(t, s.Delete(ctx, name), name)
+	}
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "empty"), 0700))
+	require.Error(t, s.Delete(ctx, "empty"))
+	require.DirExists(t, filepath.Join(dir, "empty"))
+}
+
+func TestLocalNamespaceLinks(t *testing.T) {
+	dir, outside := t.TempDir(), t.TempDir()
+	s := NewLocalStore(dir)
+	ctx := t.Context()
+	require.NoError(t, s.Put(ctx, "a", []byte("keep")))
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "key"), []byte("value"), 0600))
+	if err := os.Symlink(outside, filepath.Join(dir, "z")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	_, err := s.Open(ctx, "z/key")
+	require.Error(t, err)
+	require.Error(t, s.Put(ctx, "z/key", []byte("change")))
+	require.Error(t, s.Delete(ctx, "z/key"))
+	got, err := os.ReadFile(filepath.Join(outside, "key"))
+	require.NoError(t, err)
+	require.Equal(t, "value", string(got))
+	names, err := s.List(ctx, "")
+	require.Error(t, err)
+	require.Nil(t, names)
+	names, err = s.List(ctx, "a")
+	require.NoError(t, err)
+	require.Equal(t, []string{"a"}, names)
+}

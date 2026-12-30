@@ -32,15 +32,6 @@ func setNEONKernels() {
 	kernelSQ8uL2BatchPerDim = sq8uL2BatchPerDimensionNEON
 	kernelInt4L2Distance = int4L2DistanceNEON
 	kernelInt4L2DistancePrecomputed = int4L2DistancePrecomputedNEON
-
-	// Bitmap operations - use SIMD for bitwise ops but NOT popcount
-	// Go's bits.OnesCount64 compiles to hardware CNT instruction on ARM64,
-	// which is faster than our NEON implementation due to less overhead
-	kernelAndWords = andWordsNEON
-	kernelAndNotWords = andNotWordsNEON
-	kernelOrWords = orWordsNEON
-	kernelXorWords = xorWordsNEON
-	// kernelPopcountWords stays at generic (bits.OnesCount64)
 }
 
 func dotNEON(a, b []float32) float32 {
@@ -161,13 +152,6 @@ func setSVE2Kernels() {
 	kernelSquaredL2Batch = squaredL2BatchSVE2
 	kernelHamming = hammingSVE2
 	kernelSQ8uL2BatchPerDim = sq8uL2BatchPerDimensionSVE2
-
-	// Bitmap operations - use SIMD for bitwise ops but NOT popcount
-	kernelAndWords = andWordsSVE2
-	kernelAndNotWords = andNotWordsSVE2
-	kernelOrWords = orWordsSVE2
-	kernelXorWords = xorWordsSVE2
-	// kernelPopcountWords stays at generic (bits.OnesCount64)
 }
 
 func dotSVE2(a, b []float32) float32 {
@@ -244,67 +228,3 @@ func sq8uL2BatchPerDimensionSVE2(query []float32, codes []byte, mins, invScales 
 		sq8uL2Sve2(unsafe.Pointer(&query[0]), unsafe.Pointer(&codes[i*dim]), unsafe.Pointer(&mins[0]), unsafe.Pointer(&invScales[0]), int64(dim), unsafe.Pointer(&out[i]))
 	}
 }
-
-// ============================================================================
-// NEON Bitmap Operations
-// ============================================================================
-
-func andWordsNEON(dst, src []uint64) {
-	if len(dst) > 0 {
-		andWordsNEONAsm(unsafe.Pointer(&dst[0]), unsafe.Pointer(&src[0]), int64(len(dst)))
-	}
-}
-
-func andNotWordsNEON(dst, src []uint64) {
-	if len(dst) > 0 {
-		andNotWordsNEONAsm(unsafe.Pointer(&dst[0]), unsafe.Pointer(&src[0]), int64(len(dst)))
-	}
-}
-
-func orWordsNEON(dst, src []uint64) {
-	if len(dst) > 0 {
-		orWordsNEONAsm(unsafe.Pointer(&dst[0]), unsafe.Pointer(&src[0]), int64(len(dst)))
-	}
-}
-
-func xorWordsNEON(dst, src []uint64) {
-	if len(dst) > 0 {
-		xorWordsNEONAsm(unsafe.Pointer(&dst[0]), unsafe.Pointer(&src[0]), int64(len(dst)))
-	}
-}
-
-// NOTE: popcountWordsNEON removed - Go's bits.OnesCount64 compiles to hardware
-// CNT instruction and is faster than explicit SIMD due to reduced overhead.
-// See: CRoaring and bits-and-blooms/bitset implementations.
-
-// ============================================================================
-// SVE2 Bitmap Operations
-// ============================================================================
-
-func andWordsSVE2(dst, src []uint64) {
-	if len(dst) > 0 {
-		andWordsSVE2Asm(unsafe.Pointer(&dst[0]), unsafe.Pointer(&src[0]), int64(len(dst)))
-	}
-}
-
-func andNotWordsSVE2(dst, src []uint64) {
-	if len(dst) > 0 {
-		andNotWordsSVE2Asm(unsafe.Pointer(&dst[0]), unsafe.Pointer(&src[0]), int64(len(dst)))
-	}
-}
-
-func orWordsSVE2(dst, src []uint64) {
-	if len(dst) > 0 {
-		orWordsSVE2Asm(unsafe.Pointer(&dst[0]), unsafe.Pointer(&src[0]), int64(len(dst)))
-	}
-}
-
-func xorWordsSVE2(dst, src []uint64) {
-	if len(dst) > 0 {
-		xorWordsSVE2Asm(unsafe.Pointer(&dst[0]), unsafe.Pointer(&src[0]), int64(len(dst)))
-	}
-}
-
-// NOTE: popcountWordsSVE2 removed - Go's bits.OnesCount64 compiles to hardware
-// CNT instruction and is faster than explicit SIMD due to reduced overhead.
-// See: CRoaring and bits-and-blooms/bitset implementations.

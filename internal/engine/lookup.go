@@ -75,7 +75,7 @@ func (e *Engine) Get(ctx context.Context, id model.ID, fields ...Field) (rec *mo
 	view.detach()
 	arena := segment.GetFetchArena()
 	defer segment.PutFetchArena(arena)
-	return view.snap.readRecord(ctx, id, loc, cols, arena)
+	return e.readRecord(ctx, view.snap, id, loc, cols, arena)
 }
 
 // GetMany uses one read view. Grouping by location keeps segment reads
@@ -110,37 +110,22 @@ func (e *Engine) GetMany(ctx context.Context, ids []model.ID, fields ...Field) (
 		}
 		return out, nil
 	}
-	type lookup struct {
-		slot int
-		loc  model.Location
-	}
-	requests := make([]lookup, 0, len(ids))
-	for i, id := range ids {
-		if i%256 == 0 && ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if loc, ok := e.pkIndex.Get(id); ok {
-			requests = append(requests, lookup{i, loc})
-		}
-	}
-	if err := ctx.Err(); err != nil {
+	requests, err := view.resolve(ctx, ids)
+	if err != nil {
 		return nil, err
 	}
-	if len(requests) == 0 {
-		return make([]*model.Record, len(ids)), nil
-	}
-	view.detach()
-	slices.SortFunc(requests, func(a, b lookup) int {
-		if c := cmp.Compare(a.loc.SegmentID, b.loc.SegmentID); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.loc.RowID, b.loc.RowID)
-	})
 	out := make([]*model.Record, len(ids))
+	if len(requests) == 0 {
+		return out, nil
+	}
 
 	arena := segment.GetFetchArena()
 	defer segment.PutFetchArena(arena)
-	rows := make([]uint32, 0, min(256, len(requests)))
+	limit := 256
+	if vector, _, _ := segment.SelectedColumns(cols); vector {
+		limit = vectorBatchSize(e.dim)
+	}
+	rows := make([]uint32, 0, min(limit, len(requests)))
 	for len(requests) > 0 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -169,13 +154,11 @@ func (e *Engine) GetMany(ctx context.Context, ids []model.ID, fields ...Field) (
 			}
 			count++
 		}
-		batch, err := seg.FetchInto(ctx, rows, cols, arena)
+		batch, err := e.fetchRecords(ctx, seg, rows, cols, arena)
 		if err != nil {
 			return nil, err
 		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+
 		row := -1
 		for i, r := range requests[:count] {
 			if i%64 == 0 && ctx.Err() != nil {
@@ -206,4 +189,76 @@ func (e *Engine) GetMany(ctx context.Context, ids []model.ID, fields ...Field) (
 // vector and metadata until the next batch.
 func recordFromBatch(batch *segment.SimpleRecordBatch, i int) *model.Record {
 	return &model.Record{ID: batch.ID(i), Vector: slices.Clone(batch.Vector(i)), Payload: batch.Payload(i), Metadata: batch.Metadata(i).Clone()}
+}
+
+type lookup struct {
+	slot int
+	loc  model.Location
+}
+
+// resolve captures one live selection. For a nonempty result the caller
+// owns a pin and can read the sorted rows without blocking writers.
+func (view *readView) resolve(ctx context.Context, ids []model.ID) ([]lookup, error) {
+	requests := make([]lookup, 0, len(ids))
+	for i, id := range ids {
+		if i%256 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if loc, ok := view.engine.pkIndex.Get(id); ok {
+			requests = append(requests, lookup{i, loc})
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(requests) == 0 {
+		return nil, nil
+	}
+	view.detach()
+	slices.SortFunc(requests, func(a, b lookup) int {
+		if c := cmp.Compare(a.loc.SegmentID, b.loc.SegmentID); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.loc.RowID, b.loc.RowID)
+	})
+	return requests, ctx.Err()
+}
+
+// Keep borrowed vector scratch within 4 MiB, or one row if it is wider.
+func vectorBatchSize(dim int) int {
+	return min(256, max(1, (1<<20)/dim))
+}
+
+// Check borrowed vectors once per physical row before copying them into
+// results. SearchIDs checks dimensions and scores during scoring instead.
+func (e *Engine) fetchRecords(ctx context.Context, seg segment.Segment, rows []uint32, cols []string, arena *segment.FetchArena) (*segment.SimpleRecordBatch, error) {
+	b, err := fetchRows(ctx, seg, rows, cols, arena)
+	if err != nil {
+		return nil, err
+	}
+	for i, vec := range b.Vectors {
+		if err := e.checkVector(vec, ErrCorrupt); err != nil {
+			return nil, fmt.Errorf("segment %d row %d: %w", seg.ID(), rows[i], err)
+		}
+	}
+	return b, nil
+}
+
+// Validate requested columns before any caller indexes into a borrowed batch.
+func fetchRows(ctx context.Context, seg segment.Segment, rows []uint32, cols []string, arena *segment.FetchArena) (*segment.SimpleRecordBatch, error) {
+	batch, err := seg.FetchInto(ctx, rows, cols, arena)
+	if err != nil {
+		return nil, err
+	}
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+	v, m, p := segment.SelectedColumns(cols)
+	n := len(rows)
+	valid := func(selected bool, count int) bool { return selected && count == n || !selected && count == 0 }
+	if batch == nil || batch.RowCount() != n ||
+		!valid(v, len(batch.Vectors)) || !valid(m, len(batch.Metadatas)) || !valid(p, len(batch.Payloads)) {
+		return nil, fmt.Errorf("%w: invalid column counts from segment %d", ErrCorrupt, seg.ID())
+	}
+	return batch, nil
 }

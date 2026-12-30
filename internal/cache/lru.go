@@ -38,6 +38,12 @@ func NewLRUBlockCache(capacity int64, rc *resource.Controller) *LRUBlockCache {
 	}
 }
 
+func (c *LRUBlockCache) Contains(key CacheKey) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.items[key] != nil
+}
+
 // Get promotes each hit under the same lock as lookup and eviction.
 func (c *LRUBlockCache) Get(_ context.Context, key CacheKey) ([]byte, bool) {
 	c.mu.Lock()

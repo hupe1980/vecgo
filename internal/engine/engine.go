@@ -8,6 +8,7 @@ import (
 	"maps"
 	"math"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"sync"
@@ -68,7 +69,7 @@ type Engine struct {
 	targetTimestamp time.Time // Latest retained version at or before this time
 	retentionPolicy RetentionPolicy
 
-	tombstones map[model.SegmentID]*VersionedTombstones
+	tombstones map[model.SegmentID]*deletedRows
 
 	policy        CompactionPolicy
 	compactionCh  chan struct{}
@@ -81,14 +82,9 @@ type Engine struct {
 	resourceController *resource.Controller
 	blockCache         cache.BlockCache
 	blockCacheSize     int64
-	// blockCacheBlockSize is the size of blocks in the block cache.
-	// Larger blocks (e.g. 1MB) are better for high-latency stores like S3.
-	blockCacheBlockSize int64
-
+	cacheBlockSize     int64
 	diskCache          cache.BlockCache
-	diskCacheDir       string
 	diskCacheSize      int64
-	diskCacheBlockSize int64
 
 	compactionConfig   CompactionConfig
 	flushConfig        FlushConfig
@@ -268,29 +264,19 @@ func WithFileSystem(fs fs.FileSystem) Option {
 	}
 }
 
-// WithBlockCacheSize sets the cache size in bytes. Zero selects 256 MiB.
+// WithBlockCacheSize sets the remote memory capacity in bytes. Zero disables it.
 func WithBlockCacheSize(size int64) Option {
-	return func(e *Engine) {
-		e.blockCacheSize = size
-	}
+	return func(e *Engine) { e.blockCacheSize = size }
 }
 
-// WithBlockCacheBlockSize sets the size of blocks in the block cache.
-// Zero selects 4 MiB for remote storage or 4 KiB locally.
-func WithBlockCacheBlockSize(size int64) Option {
-	return func(e *Engine) {
-		e.blockCacheBlockSize = size
-	}
+// WithDiskCacheSize sets the remote disk capacity in bytes. Zero disables it.
+func WithDiskCacheSize(size int64) Option {
+	return func(e *Engine) { e.diskCacheSize = size }
 }
 
-// WithDiskCache sets the cache capacity and block size in bytes.
-// Remote handles use their own temporary directory.
-func WithDiskCache(dir string, size, blockSize int64) Option {
-	return func(e *Engine) {
-		e.diskCacheDir = dir
-		e.diskCacheSize = size
-		e.diskCacheBlockSize = blockSize
-	}
+// WithCacheBlockSize sets the shared remote block size in bytes. Zero selects 4 MiB.
+func WithCacheBlockSize(size int64) Option {
+	return func(e *Engine) { e.cacheBlockSize = size }
 }
 
 // WithCacheDir sets the local directory for caching remote data.
@@ -303,7 +289,7 @@ func WithCacheDir(dir string) Option {
 	}
 }
 
-// WithVerification checks all referenced bodies and graph data at open.
+// WithVerification checks graph and payload data at open and before publication.
 func WithVerification() Option { return func(e *Engine) { e.verify = true } }
 
 // WithVersion opens a retained publication read-only.
@@ -374,11 +360,14 @@ func OpenLocal(ctx context.Context, dir string, opts ...Option) (*Engine, error)
 	if dir == "" {
 		return nil, fmt.Errorf("%w: missing storage", ErrInvalidArgument)
 	}
-	return openEngine(ctx, dir, nil, opts)
+	root, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve index directory: %w", err)
+	}
+	return openEngine(ctx, root, nil, opts)
 }
 
-// OpenRemote opens a handle backed by a blob store. Each handle gets
-// a disposable cache directory. Only one writer may use a prefix.
+// OpenRemote opens a handle backed by a blob store. Only one writer may use a prefix.
 func OpenRemote(ctx context.Context, store blobstore.BlobStore, opts ...Option) (*Engine, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -391,14 +380,16 @@ func OpenRemote(ctx context.Context, store blobstore.BlobStore, opts ...Option) 
 
 func openEngine(ctx context.Context, dir string, store blobstore.BlobStore, opts []Option) (db *Engine, err error) {
 	e := &Engine{
-		policy:       &BoundedSizeTieredPolicy{Threshold: 4},
-		compactionCh: make(chan struct{}, 1),
-		flushCh:      make(chan struct{}, 1),
-		closeCh:      make(chan struct{}),
-		metrics:      &NoopMetricsObserver{},
-		dir:          dir,
-		isCloud:      store != nil,
-		store:        store,
+		policy:         &BoundedSizeTieredPolicy{Threshold: 4},
+		compactionCh:   make(chan struct{}, 1),
+		flushCh:        make(chan struct{}, 1),
+		closeCh:        make(chan struct{}),
+		metrics:        &NoopMetricsObserver{},
+		dir:            dir,
+		isCloud:        store != nil,
+		blockCacheSize: 256 << 20,
+		diskCacheSize:  10 << 30,
+		store:          store,
 	}
 
 	for _, opt := range opts {
@@ -419,25 +410,49 @@ func openEngine(ctx context.Context, dir string, store blobstore.BlobStore, opts
 			}
 		}
 	}()
-	if !e.isCloud {
-		if e.store == nil {
-			e.store = blobstore.NewLocalStore(e.dir)
-		}
-		return e.init(ctx)
+	if !e.isCloud && e.store == nil {
+		e.store = blobstore.NewLocalStore(e.dir)
 	}
-	// Cache keys are local to a single open. Two stores can use identical blob names.
-	if e.dir != "" {
-		if err := os.MkdirAll(e.dir, 0700); err != nil {
-			return nil, err
-		}
-	}
-	dir, err = os.MkdirTemp(e.dir, "vecgo-cache-*")
-	if err != nil {
-		return nil, err
-	}
-	e.dir = dir
-	e.cacheRoot = dir
 	return e.init(ctx)
+}
+
+// Each remote handle owns only its private child of the cache directory.
+func (e *Engine) initCaches() error {
+	if !e.isCloud {
+		return nil
+	}
+	if e.cacheBlockSize == 0 {
+		e.cacheBlockSize = 4 << 20
+	}
+	if e.diskCacheSize > 0 {
+		parent := e.dir
+		if parent == "" {
+			parent = os.TempDir()
+		}
+		parent, err := filepath.Abs(parent)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(parent, 0700); err != nil {
+			return err
+		}
+		root, err := os.MkdirTemp(parent, "vecgo-cache-*")
+		if err != nil {
+			return err
+		}
+		e.cacheRoot = root
+		dc, err := cache.NewDiskBlockCache(cache.DiskCacheConfig{RootDir: root, MaxSizeBytes: e.diskCacheSize})
+		if err != nil {
+			return err
+		}
+		e.diskCache = dc
+		e.store = blobstore.NewCachingStore(e.store, dc, e.cacheBlockSize)
+	}
+	if e.blockCacheSize > 0 {
+		e.blockCache = cache.NewShardedLRUBlockCache(e.blockCacheSize, e.cacheBlockSize, e.resourceController)
+		e.store = blobstore.NewCachingStore(e.store, e.blockCache, e.cacheBlockSize)
+	}
+	return nil
 }
 
 func manifestError(err error) error {
@@ -452,57 +467,16 @@ func manifestError(err error) error {
 
 func (e *Engine) init(ctx context.Context) (*Engine, error) {
 	e.maintenance = make(chan struct{}, 1)
-	if e.blockCacheSize < 0 || e.blockCacheBlockSize < 0 || e.diskCacheSize < 0 || e.diskCacheBlockSize < 0 {
+	if e.blockCacheSize < 0 || e.diskCacheSize < 0 || e.cacheBlockSize < 0 {
 		return nil, fmt.Errorf("%w: negative cache size", ErrInvalidArgument)
 	}
-	if e.isCloud {
-		// Cloud Mode Defaults
-		if e.blockCacheBlockSize == 0 {
-			e.blockCacheBlockSize = 4 * 1024 * 1024
-		}
-
-		// Auto-configure Disk Cache at 'dir' if not explicitly set
-		if e.diskCacheSize == 0 {
-			e.diskCacheSize = 10 * 1024 * 1024 * 1024
-		}
-		e.diskCacheDir = e.dir
-		if e.diskCacheBlockSize == 0 {
-			e.diskCacheBlockSize = e.blockCacheBlockSize // Match fetch size
-		}
-	} else {
-		// Local Mode Defaults
-		if e.blockCacheBlockSize == 0 {
-			e.blockCacheBlockSize = 4 * 1024
-		}
-	}
-
 	if e.resourceController == nil {
 		e.resourceController = resource.NewController(resource.Config{
 			MemoryLimitBytes: 1 << 30,
 		})
 	}
-	if e.blockCacheSize == 0 {
-		e.blockCacheSize = 256 << 20
-	}
-
-	if e.diskCacheDir != "" && e.diskCacheSize > 0 {
-		dcConf := cache.DiskCacheConfig{
-			RootDir:      e.diskCacheDir,
-			MaxSizeBytes: e.diskCacheSize,
-		}
-		dc, err := cache.NewDiskBlockCache(dcConf)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create disk cache: %w", err)
-		}
-		e.diskCache = dc
-		if e.isCloud {
-			e.store = blobstore.NewCachingStore(e.store, dc, e.diskCacheBlockSize)
-		}
-	}
-
-	e.blockCache = cache.NewShardedLRUBlockCache(e.blockCacheSize, e.blockCacheBlockSize, e.resourceController)
-	if e.isCloud {
-		e.store = blobstore.NewCachingStore(e.store, e.blockCache, e.blockCacheBlockSize)
+	if err := e.initCaches(); err != nil {
+		return nil, fmt.Errorf("initialize remote cache: %w", err)
 	}
 
 	if e.flushConfig.MaxMemTableSize == 0 {
@@ -513,8 +487,7 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 		e.fs = fs.LocalFS{}
 	}
 
-	// Ensure dir exists (only needed if we have a local directory)
-	if e.dir != "" && !e.readOnly {
+	if !e.isCloud && e.dir != "" && !e.readOnly {
 		if err := e.fs.MkdirAll(e.dir, 0755); err != nil {
 			return nil, err
 		}
@@ -600,14 +573,11 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 	if e.retentionPolicy.KeepVersions < 0 || e.retentionPolicy.KeepDuration < 0 {
 		return nil, fmt.Errorf("%w: negative retention", ErrInvalidArgument)
 	}
-	if !e.readOnly && m.NextSegmentID == math.MaxUint64 {
-		return nil, ErrIDExhausted
-	}
 	if m.NextSegmentID == 0 {
 		return nil, fmt.Errorf("%w: invalid segment watermark", ErrCorrupt)
 	}
 	e.pkIndex = pk.New()
-	e.tombstones = make(map[model.SegmentID]*VersionedTombstones)
+	e.tombstones = make(map[model.SegmentID]*deletedRows)
 	segments := make(map[model.SegmentID]*RefCountedSegment, len(m.Segments))
 	defer func() {
 		if e.current.Load() == nil {
@@ -620,21 +590,20 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 		if !validDescriptor(m, info) || segments[info.ID] != nil {
 			return nil, ErrCorrupt
 		}
-		seg, err := e.openStored(ctx, info, e.verify)
+		seg, err := e.openStored(ctx, info)
 		if err != nil {
 			return nil, fmt.Errorf("open segment %d: %w", info.ID, err)
 		}
 		segments[info.ID] = NewRefCountedSegment(seg)
-		vt := NewVersionedTombstones(0)
-		e.tombstones[info.ID] = vt
 		for _, r := range info.Deleted {
-			vt.MarkDeleted(r, m.MaxLSN)
+			e.markDeleted(info.ID, r)
 		}
+		deleted := e.tombstones[info.ID]
 		err = walkIDs(ctx, seg, info, func(row uint32, id model.ID) error {
 			if id == 0 || uint64(id) > m.MaxID {
 				return ErrCorrupt
 			}
-			if vt.IsDeleted(row, m.MaxLSN) {
+			if !deleted.Matches(row) {
 				return nil
 			}
 			if exists := e.pkIndex.Upsert(id, model.Location{SegmentID: info.ID, RowID: model.RowID(row)}); exists {
@@ -646,7 +615,7 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 			return nil, fmt.Errorf("recover keys: %w", err)
 		}
 		if e.lexicalIndex != nil {
-			err = e.rebuildText(ctx, seg, vt, m.MaxLSN)
+			err = e.rebuildText(ctx, seg, deleted)
 			if err != nil {
 				return nil, fmt.Errorf("recover lexical index: %w", err)
 			}
@@ -656,7 +625,6 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	e.tombstones[mt.ID()] = NewVersionedTombstones(0)
 
 	e.manifest = m
 	e.lsn.Store(m.MaxLSN)
@@ -683,23 +651,27 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 }
 
 func (e *Engine) validateVector(vec []float32) error {
+	return e.checkVector(vec, ErrInvalidArgument)
+}
+
+func (e *Engine) checkVector(vec []float32, cause error) error {
 	if len(vec) != e.dim {
-		return fmt.Errorf("%w: dimension mismatch: expected %d, got %d", ErrInvalidArgument, e.dim, len(vec))
+		return fmt.Errorf("%w: dimension mismatch: expected %d, got %d", cause, e.dim, len(vec))
 	}
 	var norm2 float64
 	for i, v := range vec {
 		norm2 += float64(v) * float64(v)
 		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
-			return fmt.Errorf("%w: vector contains NaN or Inf at index %d", ErrInvalidArgument, i)
+			return fmt.Errorf("%w: vector contains NaN or Inf at index %d", cause, i)
 		}
 	}
 	// Squared L2 can reach four times the larger squared norm. Keep
 	// headroom for float32 accumulation. Cosine normalizes before scoring.
 	if e.metric != distance.MetricCosine && norm2 > math.MaxFloat32/8 {
-		return fmt.Errorf("%w: vector norm too large for float32 scoring", ErrInvalidArgument)
+		return fmt.Errorf("%w: vector norm too large for float32 scoring", cause)
 	}
 	if e.metric == distance.MetricCosine && norm2 == 0 {
-		return fmt.Errorf("%w: zero cosine vector", ErrInvalidArgument)
+		return fmt.Errorf("%w: zero cosine vector", cause)
 	}
 	return nil
 }
@@ -726,15 +698,15 @@ func (e *Engine) Stats() EngineStats {
 	for _, seg := range e.manifest.Segments {
 		stats.DiskUsageBytes += seg.Size
 	}
-	for _, vt := range e.tombstones {
-		stats.TombstoneCount += vt.Count(e.lsn.Load())
+	for _, deleted := range e.tombstones {
+		stats.TombstoneCount += deleted.size()
 	}
 	return stats
 }
 
 // rebuildText fetches only metadata for live rows. Projecting in bounded
 // batches avoids reading payloads and full vectors on a remote reopen.
-func (e *Engine) rebuildText(ctx context.Context, seg segment.Segment, deleted *VersionedTombstones, seq uint64) error {
+func (e *Engine) rebuildText(ctx context.Context, seg segment.Segment, deleted *deletedRows) error {
 	arena := segment.GetFetchArena()
 	defer segment.PutFetchArena(arena)
 	rows := make([]uint32, 0, 256)
@@ -745,14 +717,14 @@ func (e *Engine) rebuildText(ctx context.Context, seg segment.Segment, deleted *
 		rows = rows[:0]
 		end := start + min(seg.RowCount()-start, uint32(cap(rows)))
 		for ; start < end; start++ {
-			if !deleted.IsDeleted(start, seq) {
+			if deleted.Matches(start) {
 				rows = append(rows, start)
 			}
 		}
 		if len(rows) == 0 {
 			continue
 		}
-		batch, err := seg.FetchInto(ctx, rows, []string{"metadata"}, arena)
+		batch, err := fetchRows(ctx, seg, rows, []string{"metadata"}, arena)
 		if err != nil {
 			return err
 		}
@@ -897,14 +869,8 @@ func (e *Engine) runCompactionLoop(ctx context.Context) {
 
 func (e *Engine) checkCompaction(ctx context.Context) {
 	e.mu.RLock()
-	// Capture copy of manifest segments for policy decision
-	manifestSegments := make([]manifest.SegmentInfo, len(e.manifest.Segments))
-	copy(manifestSegments, e.manifest.Segments)
-	e.mu.RUnlock()
-
-	// Gather candidate segments
-	candidates := make([]SegmentStats, len(manifestSegments))
-	for i, seg := range manifestSegments {
+	candidates := make([]SegmentStats, len(e.manifest.Segments))
+	for i, seg := range e.manifest.Segments {
 		candidates[i] = SegmentStats{
 			ID:    seg.ID,
 			Size:  seg.Size,
@@ -913,6 +879,7 @@ func (e *Engine) checkCompaction(ctx context.Context) {
 			MaxID: seg.MaxID,
 		}
 	}
+	e.mu.RUnlock()
 
 	task := e.policy.Pick(candidates)
 	if task != nil && len(task.Segments) > 0 {

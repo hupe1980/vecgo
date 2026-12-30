@@ -99,16 +99,20 @@ func selectedRead(ctx context.Context, e *Engine, kind string) (*model.Record, e
 	}
 	var hits []model.Candidate
 	var err error
-	if kind == "Hybrid" {
+	switch kind {
+	case "SearchIDs":
+		filter := metadata.NewFilterSet(metadata.Filter{Key: "text", Operator: metadata.OpEqual, Value: metadata.String("teal")})
+		hits, err = e.SearchIDs(ctx, []float32{1}, []model.ID{1}, 1, WithFilter(filter), WithVector())
+	case "Hybrid":
 		hits, err = e.HybridSearch(ctx, []float32{1}, "teal", 1, 60, WithVector())
-	} else {
+	default:
 		hits, err = e.Search(ctx, []float32{1}, 1, WithVector())
 	}
 	if len(hits) == 0 {
 		return nil, err
 	}
 	h := hits[0]
-	if kind == "Search" && h.Score != 0 || kind == "Hybrid" && h.Score != float32(2.0/61) {
+	if kind != "Hybrid" && h.Score != 0 || kind == "Hybrid" && h.Score != float32(2.0/61) {
 		return nil, errors.New("changed score")
 	}
 	return &model.Record{ID: h.ID, Vector: h.Vector, Metadata: h.Metadata, Payload: h.Payload}, err
@@ -131,7 +135,7 @@ func readFixture(t *testing.T) *Engine {
 }
 
 func TestIndependentReads(t *testing.T) {
-	for _, kind := range []string{"Get", "GetMany", "Search", "Hybrid"} {
+	for _, kind := range []string{"Get", "GetMany", "Search", "SearchIDs", "Hybrid"} {
 		t.Run(kind, func(t *testing.T) {
 			ctx := t.Context()
 			e := readFixture(t)
@@ -145,7 +149,15 @@ func TestIndependentReads(t *testing.T) {
 				}
 			}()
 			ref := e.current.Load().sortedSegments[0]
-			ref.Segment = finalFetch{ref.Segment, func([]uint32) error { close(started); <-resume; return nil }}
+			ref.Segment = finalFetch{ref.Segment, func([]uint32) error {
+				select {
+				case <-started:
+				default:
+					close(started)
+				}
+				<-resume
+				return nil
+			}}
 			type result struct {
 				rec *model.Record
 				err error
@@ -268,7 +280,7 @@ func TestReadOwnership(t *testing.T) {
 }
 
 func TestReadRelease(t *testing.T) {
-	for _, kind := range []string{"Get", "GetMany", "Search", "Hybrid"} {
+	for _, kind := range []string{"Get", "GetMany", "Search", "SearchIDs", "Hybrid"} {
 		e := readFixture(t)
 		ref := e.current.Load().sortedSegments[0]
 		original := ref.Segment
@@ -357,4 +369,95 @@ func TestBatchStats(t *testing.T) {
 	_, err := e.BatchSearch(ctx, [][]float32{{1}, nil}, 1, opt)
 	require.ErrorIs(t, err, ErrInvalidArgument)
 	require.Equal(t, model.QueryStats{}, stats)
+}
+
+func TestSearchIDsPayload(t *testing.T) {
+	ctx := t.Context()
+	f := recovery(t, true, true)
+	meter := &payloadMeter{BlobStore: f.store}
+	rd, err := OpenRemote(ctx, meter, ReadOnly(), WithBlockCacheSize(0), WithDiskCacheSize(0))
+	require.NoError(t, err)
+	defer rd.Close()
+	meter.reads.Store(0)
+	meter.fail.Store(true)
+	q := []float32{3, 2}
+	ids := []model.ID{3, 3, 2, 4, 0}
+	hits, err := rd.SearchIDs(ctx, q, ids, 1, func(o *model.SearchOptions) { o.IncludeMetadata = false; o.IncludePayload = false })
+	require.NoError(t, err)
+	require.Len(t, hits, 1)
+	require.EqualValues(t, 3, hits[0].ID)
+	require.Zero(t, meter.reads.Load())
+	hits, err = rd.SearchIDs(ctx, q, ids, 1)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.Nil(t, hits)
+	require.Empty(t, rd.readPins)
+	meter.fail.Store(false)
+	hits, err = rd.SearchIDs(ctx, q, ids, 1, WithVector())
+	require.NoError(t, err)
+	require.Len(t, hits, 1)
+	second, err := rd.SearchIDs(ctx, q, ids, 1, WithVector())
+	require.NoError(t, err)
+	clear(second[0].Metadata)
+	clear(second[0].Payload)
+	clear(second[0].Vector)
+	require.Equal(t, []byte("teal"), hits[0].Payload)
+	require.Equal(t, q, hits[0].Vector)
+	require.Equal(t, metadata.Int(3), hits[0].Metadata["value"])
+}
+
+// Block the final field read after scoring. Cancellation must release the
+// segment even if it is replaced and becomes reclaimable while we wait.
+func TestSearchIDsCancelVacuum(t *testing.T) {
+	ctx := t.Context()
+	store := lazyStore{blobstore.NewMemoryStore()}
+	db, err := OpenRemote(ctx, store, WithDimension(1), WithMetric(distance.MetricL2), WithRetentionPolicy(RetentionPolicy{KeepVersions: 1}), WithCompactionThreshold(100))
+	require.NoError(t, err)
+	defer db.Close()
+	_, err = db.Insert(ctx, []float32{1}, nil, []byte("body"))
+	require.NoError(t, err)
+	require.NoError(t, db.Commit(ctx))
+	ref := db.current.Load().sortedSegments[0]
+	query, cancel := context.WithCancel(ctx)
+	defer cancel()
+	started := make(chan struct{})
+	calls := 0
+	ref.Segment = finalFetch{ref.Segment, func([]uint32) error {
+		calls++
+		if calls == 2 {
+			close(started)
+			<-query.Done()
+			return query.Err()
+		}
+		return nil
+	}}
+	done := make(chan error, 1)
+	go func() {
+		hits, err := db.SearchIDs(query, []float32{1}, []model.ID{1}, 1)
+		if len(hits) != 0 {
+			err = errors.New("partial results")
+		}
+		done <- err
+	}()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("returned before projection: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing projection")
+	}
+	_, err = db.Replace(ctx, 1, []float32{2}, nil, []byte("new"))
+	require.NoError(t, err)
+	require.NoError(t, db.Commit(ctx))
+	require.NoError(t, db.Compact([]model.SegmentID{1}, 1))
+	require.NoError(t, db.Vacuum(ctx))
+	names, err := store.List(ctx, "segment_1.")
+	require.NoError(t, err)
+	require.Len(t, names, 2)
+	cancel()
+	require.ErrorIs(t, <-done, context.Canceled)
+	require.Empty(t, db.readPins)
+	require.NoError(t, db.Vacuum(ctx))
+	names, err = store.List(ctx, "segment_1.")
+	require.NoError(t, err)
+	require.Empty(t, names)
 }

@@ -6,7 +6,9 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/hupe1980/vecgo/internal/cache"
 	"github.com/stretchr/testify/assert"
@@ -413,4 +415,57 @@ func TestReadLargerThanCache(t *testing.T) {
 	require.Equal(t, "ijkl", string(p[:4]))
 	require.Equal(t, 1, raw.reads)
 	require.Equal(t, len(raw.data), raw.readBytes)
+}
+
+type retryBlob struct {
+	*mockBlob
+	failure error
+}
+
+func (b *retryBlob) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
+	if b.failure != nil {
+		return 0, b.failure
+	}
+	return b.mockBlob.ReadAt(ctx, p, off)
+}
+
+func TestDiskFallback(t *testing.T) {
+	dir := t.TempDir()
+	c, err := cache.NewDiskBlockCache(cache.DiskCacheConfig{RootDir: dir, MaxSizeBytes: 8})
+	require.NoError(t, err)
+	defer c.Close()
+	raw := &retryBlob{mockBlob: &mockBlob{data: []byte("original")}}
+	b := &CachingBlob{inner: raw, cache: c, blockSize: 8}
+	ctx := t.Context()
+	readText(t, b, "orig")
+	require.Eventually(t, func() bool {
+		return c.Contains(cache.CacheKey{})
+	}, 3*time.Second, time.Millisecond)
+	files, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, files[0].Name()), []byte("tampered"), 0600))
+	raw.failure = io.ErrClosedPipe
+	dst := make([]byte, 4)
+	n, err := b.ReadAt(ctx, dst, 0)
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.Zero(t, n)
+	require.Equal(t, make([]byte, 4), dst)
+	raw.failure = nil
+	readText(t, b, "orig")
+	require.Equal(t, 2, raw.reads)
+}
+
+func TestCacheLookahead(t *testing.T) {
+	c := cache.NewLRUBlockCache(8, nil)
+	defer c.Close()
+	ctx := t.Context()
+	c.Set(ctx, cache.CacheKey{Offset: 1}, []byte("efgh"))
+	raw := &mockBlob{data: []byte("abcdefgh")}
+	b := &CachingBlob{inner: raw, cache: c, blockSize: 4}
+	readText(t, b, "abcdefgh")
+	require.Equal(t, 4, raw.readBytes)
+	hits, misses := c.Stats()
+	require.EqualValues(t, 1, hits)
+	require.EqualValues(t, 1, misses)
 }

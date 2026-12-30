@@ -405,17 +405,8 @@ func (r *RNG) CorrelatedVectorsWithBuckets(numVecs, dim, bucketCount int, bucket
 	return r.ClusteredVectorsWithBuckets(numVecs, dim, bucketCount, buckets, clusterTightness)
 }
 
-// BooleanAdversarialBuckets generates bucket assignments designed to stress-test
-// bitmap operations and filter evaluation.
-//
-// Creates a bimodal distribution where buckets are either:
-// - Very selective (only a few vectors)
-// - Very dense (many vectors)
-//
-// This tests:
-// - Roaring bitmap container promotion (array → bitmap → runs)
-// - Allocation behavior under alternating selectivity
-// - Whether the planner correctly handles mixed selectivity per-field
+// BooleanAdversarialBuckets mixes common and rare values across two fields
+// to exercise compound predicates at different selectivities.
 func (r *RNG) BooleanAdversarialBuckets(numVecs, bucketCount int) ([]int64, []int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

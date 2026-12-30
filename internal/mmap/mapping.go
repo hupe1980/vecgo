@@ -23,18 +23,25 @@ func Open(path string) (*Mapping, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = f.Close() }()
+	defer f.Close()
+	return OpenFile(f)
+}
 
+// OpenFile maps an open regular file. The caller retains the file descriptor.
+func OpenFile(f *os.File) (*Mapping, error) {
 	fi, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
 
+	if !fi.Mode().IsRegular() {
+		return nil, os.ErrInvalid
+	}
 	size := fi.Size()
 	if size == 0 {
 		return &Mapping{data: nil, size: 0}, nil
 	}
-	if size < 0 {
+	if size < 0 || int64(int(size)) != size {
 		return nil, ErrInvalidSize
 	}
 

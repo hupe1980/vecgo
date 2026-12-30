@@ -1,6 +1,6 @@
 # Vecgo
 
-Vecgo is an embedded vector database for Go. Search embeddings, match keywords with BM25 or combine both rankings. Filter by typed metadata and store versioned data locally, on S3 or on MinIO.
+Vecgo is an embedded vector database for Go. Run vector, BM25 and hybrid search in your application. Filter by typed metadata, rank a shortlist of IDs and store versioned data on disk, S3 or MinIO.
 
 [Quickstart](https://hupe1980.github.io/vecgo/getting-started/) · [Guides](https://hupe1980.github.io/vecgo/guides/) · [Examples](examples/) · [Benchmarks](benchmark_test/) · [API](https://pkg.go.dev/github.com/hupe1980/vecgo) · [Changelog](CHANGELOG.md)
 
@@ -66,13 +66,14 @@ func run(ctx context.Context) error {
 }
 ```
 
-The example uses a temporary directory and prints `original=true score=0.00 payload=shoe`. Use a persistent directory for an application. Reopen it with `vecgo.Open(ctx, vecgo.Local(dir))`.
+The example uses a temporary directory and prints `original=true score=0.00 payload=shoe`. Give each index its own persistent directory. Reopen it with `vecgo.Open(ctx, vecgo.Local(dir))`. Relative paths resolve when you open the index.
 
 ## Search and read records
 
 | Goal | API |
 | --- | --- |
 | Find nearby embeddings | `db.Search(ctx, vector, k)` |
+| Rank an existing shortlist | `db.SearchIDs(ctx, vector, ids, k)` scores distinct live IDs exactly. Empty input returns no matches. |
 | Rank every eligible vector | Add `vecgo.WithExact()` |
 | Restrict both vector and text matches | Add `vecgo.WithFilter(filter)` |
 | Match keywords without a query vector | `db.TextSearch(ctx, text, k)` |
@@ -83,7 +84,9 @@ The example uses a temporary directory and prints `original=true score=0.00 payl
 | Fetch metadata by ID | `db.GetMany(ctx, ids, vecgo.MetadataField)` keeps request order and leaves missing slots nil |
 | List matching IDs | `db.Scan(ctx, vecgo.WithScanFilter(filter), vecgo.WithScanFields(vecgo.IDField))` |
 | Fetch the vector as well | Add `vecgo.WithVector()` |
-| Inspect execution | Pass `vecgo.WithStats(&stats)` and call [stats.Explain()](examples/explain/) |
+| Inspect execution | Pass `vecgo.WithStats(&stats)` and call [stats.Explain()](examples/explain/) after success |
+
+`metadata.NewFilterSet` copies its inputs. Reuse a set across searches and scans. Combine lists and ranges in any order. For a list of allowed field values, use `metadata.OpIn` with an array such as `metadata.Strings([]string{"red", "blue"})`.
 
 For [keyword and hybrid search](examples/rag/), pass `vecgo.WithLexicalIndex(bm25.New(), "text")` at each open. Vecgo rebuilds the index from live string values in that field.
 
@@ -95,12 +98,14 @@ Get, GetMany and [Scan](examples/modern/) return full records by default. Scan c
 
 Use one writer per directory or bucket prefix. Writes are immediately visible on that handle. Automatic flushes can publish pending changes. **Check the error from `Commit` before acknowledging a write.** Close discards unpublished changes.
 
+- Edit a record with `next, err := db.Replace(ctx, id, vector, doc, payload)`. Keep the fresh ID on success. A stale ID returns `ErrNotFound`. Supply the whole record, including fields you want to keep.
 - Capture the published ID with `db.CommitVersion(ctx)`. Use `db.ListVersions(ctx, 3)` to find the newest three retained versions. [Reopen one by ID](examples/time_travel/).
-- Coordinate [retention and vacuum](https://hupe1980.github.io/vecgo/guides/deployment/) with other readers. By default, old versions retain records deleted later.
+- Deletes take effect immediately on the writer. Searches skip fully deleted segments. A partially deleted segment uses exact scoring until it is rewritten.
+- Coordinate [retention and vacuum](https://hupe1980.github.io/vecgo/guides/deployment/) with other readers. Old versions can still contain deleted records. [Vacuum does not guarantee physical erasure](https://hupe1980.github.io/vecgo/guides/deployment/#does-vacuum-erase-the-data).
 - On `ErrPublicationUnknown`, wait for writes to settle, reopen and inspect published IDs before replaying work. [Resume a partial batch](examples/modern/) from its first unfinished operation.
-- [Remote storage](examples/cloud_tiered/) uses a disposable cache per handle. Choose an [S3](blobstore/s3/) or [MinIO](blobstore/minio/) adapter and a dedicated prefix.
+- [Remote storage](examples/cloud_tiered/) defaults to memory and disk caching. Use `vecgo.WithDiskCacheSize(0)` to run without a cache directory. Choose an [S3](blobstore/s3/) or [MinIO](blobstore/minio/) adapter and a dedicated prefix.
 
-Vecgo uses storage format 6. [Rebuild older formats](CHANGELOG.md#rebuilding-for-format-6) in a fresh location. Add `vecgo.WithVerification()` when opening a backup to check all data in that version.
+Vecgo uses storage format 6. [Rebuild older formats](CHANGELOG.md#rebuilding-for-format-6) in a fresh location. Add `vecgo.WithVerification()` to check all data on open and verify new files before publication.
 
 ## Develop
 

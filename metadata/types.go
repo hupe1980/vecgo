@@ -323,7 +323,11 @@ func (d Document) Clone() Document {
 
 func (v Value) clone() Value { return v.copyAt(0) }
 func (v Value) copyAt(depth int) Value {
-	if v.Kind != KindArray || v.A == nil {
+	if len(v.A) == 0 {
+		v.A = nil
+		return v
+	}
+	if v.Kind != KindArray {
 		return v
 	}
 	// Builders can receive unvalidated input. Preserve an invalid value for admission.
@@ -336,19 +340,6 @@ func (v Value) copyAt(depth int) Value {
 	}
 	v.A = a
 	return v
-}
-
-// Clone returns an independent copy of the predicates and nested operands.
-func (fs *FilterSet) Clone() *FilterSet {
-	if fs == nil {
-		return nil
-	}
-	out := make([]Filter, len(fs.Filters))
-	for i, f := range fs.Filters {
-		out[i] = f
-		out[i].Value = f.Value.clone()
-	}
-	return NewFilterSet(out...)
 }
 
 // CloneIfNeeded clones metadata only if it's non-nil and non-empty.
@@ -392,14 +383,4 @@ type Filter struct {
 	Key      string
 	Operator Operator
 	Value    Value
-}
-
-// FilterSet represents a set of filters that must all match (AND logic).
-type FilterSet struct {
-	Filters []Filter
-}
-
-// NewFilterSet creates a new filter set.
-func NewFilterSet(filters ...Filter) *FilterSet {
-	return &FilterSet{Filters: filters}
 }

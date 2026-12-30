@@ -104,6 +104,7 @@ func (e *Engine) planVacuum(ctx context.Context, p RetentionPolicy, now time.Tim
 	plan := VacuumPreview{GeneratedAt: now}
 	cutoff := now.Add(-p.KeepDuration)
 	keepAll := p == (RetentionPolicy{})
+	store := manifest.NewStore(e.store)
 	var files map[string]int
 	err := e.visitHistory(ctx, func(m *manifest.Manifest, info VersionInfo) (bool, error) {
 		if plan.Head == 0 {
@@ -115,6 +116,11 @@ func (e *Engine) planVacuum(ctx context.Context, p RetentionPolicy, now time.Tim
 			}
 		}
 		i := len(plan.Versions)
+		if i > 0 {
+			if err := store.CheckGap(ctx, plan.Versions[i-1].ID, info.ID); err != nil {
+				return false, manifestError(err)
+			}
+		}
 		v := VersionRetention{
 			ID: info.ID, CreatedAt: info.CreatedAt, Current: i == 0, KeepAll: keepAll,
 			ByCount: i < p.KeepVersions, ByAge: p.KeepDuration > 0 && !info.CreatedAt.Before(cutoff),
@@ -138,7 +144,10 @@ func (e *Engine) planVacuum(ctx context.Context, p RetentionPolicy, now time.Tim
 	if plan.Head == 0 {
 		return plan, nil
 	}
-	id, err := manifest.NewStore(e.store).Head(ctx)
+	if err := store.CheckGap(ctx, plan.Versions[len(plan.Versions)-1].ID, 0); err != nil {
+		return empty, manifestError(err)
+	}
+	id, err := store.Head(ctx)
 	if err != nil {
 		return empty, manifestError(err)
 	}

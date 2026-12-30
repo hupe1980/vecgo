@@ -335,7 +335,9 @@ func (s *Store) Save(ctx context.Context, m *Manifest) error {
 		return err
 	}
 
-	// Atomic Write of Manifest Blob
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := s.store.Put(ctx, filename, buf.Bytes()); err != nil {
 		if WriteUncertain(err) {
 			return errors.Join(ErrPublicationUnknown, err)
@@ -343,9 +345,10 @@ func (s *Store) Save(ctx context.Context, m *Manifest) error {
 		return err
 	}
 
-	// Atomic Update of CURRENT
-	// S3: Strong consistency on overwrites
-	// Local: Atomic rename in Create/Put
+	// Only an attempted write can leave publication uncertain.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := s.store.Put(ctx, CurrentFileName, encodeHead(next.ID)); err != nil {
 		// A timeout may leave a remote write in flight even if a probe sees the old head.
 		if WriteUncertain(err) {
@@ -372,4 +375,37 @@ func (s *Store) DeleteVersion(ctx context.Context, versionID uint64) error {
 
 	// Only binary format is written by Save(), so only delete .bin
 	return s.store.Delete(ctx, filename(versionID))
+}
+
+// CheckGap cross-checks the endpoints of a missing range in a retention
+// inventory. A full history can contain millions of expired IDs. These
+// probes catch contradictions but still require a complete store listing.
+func (s *Store) CheckGap(ctx context.Context, newer, older uint64) error {
+	if newer <= older {
+		return ErrInvalidManifest
+	}
+	if newer-older == 1 {
+		return ctx.Err()
+	}
+	if err := s.checkAbsent(ctx, newer-1); err != nil {
+		return err
+	}
+	if newer-older > 2 {
+		return s.checkAbsent(ctx, older+1)
+	}
+	return ctx.Err()
+}
+
+func (s *Store) checkAbsent(ctx context.Context, id uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b, err := s.store.Open(ctx, filename(id))
+	if err == nil {
+		return errors.Join(fmt.Errorf("%w: listing omitted version %d", ErrInvalidManifest, id), b.Close())
+	}
+	if streamio.Only(err, func(cause error) bool { return errors.Is(cause, blobstore.ErrNotFound) }) {
+		return ctx.Err()
+	}
+	return fmt.Errorf("check missing version %d: %w", id, err)
 }

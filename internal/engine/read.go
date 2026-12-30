@@ -3,7 +3,7 @@ package engine
 import "context"
 
 // A reader starts under mu to resolve live IDs and rank candidates. Once the
-// physical rows are fixed it can keep just the snapshot for the final fetch.
+// physical rows are fixed, a pin suffices for scoring and projection.
 type readView struct {
 	engine *Engine
 	snap   *Snapshot

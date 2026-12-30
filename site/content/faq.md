@@ -23,7 +23,7 @@ Yes. Configure a string field with `WithLexicalIndex`. Use `TextSearch` for keyw
 
 ## Is vector search exact?
 
-Use `vecgo.WithExact()` to rank every eligible vector. A metadata filter also uses full-precision scoring for all matching records. Unfiltered searches can use approximate graph or partition traversal. [Measure recall](@/tuning.md) on your own queries.
+Use `vecgo.WithExact()` to rank every eligible vector. A metadata filter also uses full-precision scoring for all matching records. [SearchIDs](@/search.md#how-do-i-rank-a-list-of-ids) scores only eligible IDs from your list. Unfiltered searches can use approximate graph or partition traversal. [Measure recall](@/tuning.md) on your own queries.
 
 ## Do I need to commit before closing?
 
@@ -33,9 +33,17 @@ Yes, if you want to keep pending changes. Call `db.Commit(ctx)` and check the re
 
 Save the positive ID returned by a successful `CommitVersion`. Reopen it with `WithVersion` while it is retained. Keep the query, embedding model and settings fixed. [Read an earlier version](@/deployment.md#read-an-earlier-version).
 
+## Can I still read a deleted record?
+
+Yes, if a retained version contains it. `Delete` hides the record from the writer. Commit publishes that change. Earlier readers keep their view. See [retention and physical erasure](@/deployment.md#does-vacuum-erase-the-data).
+
+## Can I use S3 without local disk space?
+
+Yes. Open the remote store with `vecgo.WithDiskCacheSize(0)`. The memory cache stays enabled. [Choose cache settings](@/configuration.md#can-i-run-without-a-local-cache-directory) for your workload.
+
 ## Can reads block writes?
 
-Yes. Resolving live IDs and ranking search results can delay a writer. Once Vecgo has chosen the rows, it releases the read lock before fetching the requested fields. Use `WithoutData()` for scores and IDs alone, or [select fields](@/reference.md#how-do-i-fetch-just-the-fields-i-need) by ID.
+Yes. Resolving live IDs and ranking search results can delay a writer. SearchIDs releases the lock as soon as it resolves the IDs. For other searches, once Vecgo has chosen the rows, it releases the read lock before fetching the requested fields. Use `WithoutData()` for scores and IDs alone, or [select fields](@/reference.md#how-do-i-fetch-just-the-fields-i-need) by ID.
 
 ## Why are there fewer than k results?
 

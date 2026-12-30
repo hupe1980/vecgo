@@ -10,6 +10,9 @@ import (
 // MatchesBinary checks if the provided binary encoded metadata matches all filters in the set.
 // This avoids full unmarshalling of the metadata document.
 func (fs *FilterSet) MatchesBinary(data []byte) (bool, error) {
+	if err := fs.Validate(); err != nil {
+		return false, err
+	}
 	if len(data) == 0 {
 		return false, errors.New("empty data")
 	}
@@ -57,8 +60,8 @@ func (fs *FilterSet) MatchesBinary(data []byte) (bool, error) {
 		// Check against filters
 		var value Value
 		var read int
-		for j := range fs.Filters {
-			f := &fs.Filters[j]
+		for j := range fs.Len() {
+			f := &fs.terms[j]
 			if string(key) != f.Key {
 				continue
 			}
@@ -69,7 +72,7 @@ func (fs *FilterSet) MatchesBinary(data []byte) (bool, error) {
 					return false, err
 				}
 			}
-			ok = ok && f.MatchesValue(value)
+			ok = ok && f.matches(value)
 			matched++
 		}
 		if read > 0 {
@@ -86,7 +89,7 @@ func (fs *FilterSet) MatchesBinary(data []byte) (bool, error) {
 	if len(data) != 0 {
 		return false, errInvalidLength
 	}
-	return ok && matched == len(fs.Filters), nil
+	return ok && matched == fs.Len(), nil
 }
 
 func skipValue(data []byte) ([]byte, error) { return skipNested(data, 0) }

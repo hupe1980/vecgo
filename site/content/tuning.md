@@ -18,9 +18,17 @@ var stats vecgo.QueryStats
 hits, err := db.Search(ctx, query, 10, vecgo.WithStats(&stats), vecgo.WithoutData())
 ```
 
-Inspect `stats.Explain()` after success. Each entry in `stats.SegmentStats` reports the search path and encoding. `Reason` explains a scan. Distance counts include graph entry points and reranking. Times are in microseconds. Give concurrent requests separate stats destinations.
+Inspect `stats.Explain()` after success. Each entry in `stats.SegmentStats` reports the search path and encoding. `Reason` explains a scan. Distance counts include graph entry points and reranking. Times are in microseconds. A failed search clears the report. Give concurrent requests separate stats destinations.
+
+For `SearchIDs`, `NodesVisited` counts distinct live IDs before metadata filtering. `DistanceComputations` counts the rows that passed. For example, if 100 live IDs include 12 matching products, expect 100 visits and 12 distances even when you request just five hits.
 
 `BatchSearch` runs queries in parallel. Its statistics describe the last query in input order. For a latency distribution, time each request separately.
+
+[`SearchIDs`](@/search.md#how-do-i-rank-a-list-of-ids) reports strategy `ids` and one distance per distinct eligible ID. Probe and refinement settings do not affect that ranking. For remote data, compare storage reads as well as distance counts. Nearby rows can share a block.
+
+## Why did a deletion change search time?
+
+A search skips fully deleted segments. They disappear from `SegmentsSearched` even while `db.Stats().TombstoneCount` still includes their rows. A partially deleted segment scans eligible rows exactly. Compaction removes published deletions from the rewritten segments. [Vacuum](@/deployment.md) reclaims obsolete files according to retention.
 
 ## How hard is a filter?
 
@@ -32,7 +40,8 @@ Even at the same match rate, eligible records can cluster near or far from a que
 | --- | --- |
 | Requested by caller | The query included `WithExact()` |
 | Metadata filter | Only eligible records contribute to the ranking |
-| Deleted rows | The search must skip physical rows that are no longer live |
+| Deleted rows | A deletion or replacement can force an exact scan of the affected segment until compaction |
+| Supplied IDs | SearchIDs scores the eligible shortlist directly |
 | Deferred inserts | The active table includes records without graph links |
 | Active dot product | A direct scan handles vectors of widely different lengths |
 | Candidate pool covers active table | The query already needs every active row |
@@ -52,7 +61,7 @@ The fixture uses 2,048 vectors, 32 dimensions and 32 queries. It reports eligibl
 
 ## How are filtered queries planned?
 
-Vecgo scores all eligible vectors at full precision. Flat segments can use postings for scalar equality and sorted columns for numeric ranges. For multiple predicates, Vecgo starts with the smallest indexed set. Bounds on one column narrow the same sorted slice. Separate integer and float columns preserve precision.
+Vecgo scores all eligible vectors at full precision. Flat segments can use postings for scalar equality and membership lists, plus sorted columns for numeric ranges. For multiple predicates, Vecgo starts with the smallest indexed set. Bounds on one column narrow the same sorted slice. Separate integer and float columns preserve precision.
 
 ## Check CPU dispatch
 

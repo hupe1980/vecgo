@@ -443,6 +443,9 @@ func (s *Segment) Search(ctx context.Context, q []float32, k int, filter segment
 			stats.DistanceComputations++
 			stats.CandidatesEvaluated++
 			d := score(q, vec)
+			if !segment.ValidScore(d) {
+				return segment.ErrCorrupt
+			}
 			// Fetch remote IDs only when the score could enter the L2 heap.
 			if !searcherCtx.Heap.Competitive(d, k) {
 				continue
@@ -555,6 +558,9 @@ func (s *Segment) searchInternal(ctx context.Context, query []float32, k, l int,
 		return err
 	}
 
+	if !segment.ValidScore(startDist) {
+		return segment.ErrCorrupt
+	}
 	sc.ScratchCandidates.PushItem(searcher.PriorityQueueItem{Node: model.RowID(startNode), Distance: startDist})
 
 	// Helper to push to heap
@@ -595,7 +601,7 @@ func (s *Segment) searchInternal(ctx context.Context, query []float32, k, l int,
 			}
 
 			if neighbor >= s.RowCount() {
-				return fmt.Errorf("invalid graph neighbor %d", neighbor)
+				return fmt.Errorf("%w: invalid graph neighbor %d", segment.ErrCorrupt, neighbor)
 			}
 			neighborID := model.RowID(neighbor)
 			if !sc.Visited.Visited(neighborID) {
@@ -605,6 +611,9 @@ func (s *Segment) searchInternal(ctx context.Context, query []float32, k, l int,
 					return err
 				}
 
+				if !segment.ValidScore(d) {
+					return segment.ErrCorrupt
+				}
 				sc.FilterGateStats.DistanceComputations++
 				sc.FilterGateStats.NodesVisited++
 				item := searcher.PriorityQueueItem{Node: neighborID, Distance: d}
@@ -642,11 +651,11 @@ func (s *Segment) searchInternal(ctx context.Context, query []float32, k, l int,
 }
 
 func (s *Segment) metadataBytes(ctx context.Context, rowID uint32, offsets, documents *readWindow) ([]byte, error) {
+	if rowID >= s.header.RowCount {
+		return nil, segment.ErrCorrupt
+	}
 	if s.header.MetadataOffset == 0 {
 		return nil, nil
-	}
-	if rowID >= s.header.RowCount {
-		return nil, errors.New("rowID out of bounds")
 	}
 
 	var start, end uint64
@@ -664,16 +673,16 @@ func (s *Segment) metadataBytes(ctx context.Context, rowID uint32, offsets, docu
 		end = binary.LittleEndian.Uint64(buf[8:16])
 	}
 
+	// The metadata region ends at EOF. Check both sentinels when
+	// encountered, including the empty-document case.
+	dataStart := s.header.MetadataOffset + (uint64(s.header.RowCount)+1)*8
+	size := uint64(s.blob.Size())
+	if dataStart > size || end < start || end > size-dataStart ||
+		rowID == 0 && start != 0 || rowID+1 == s.header.RowCount && end != size-dataStart {
+		return nil, fmt.Errorf("%w: invalid metadata bounds for row %d", segment.ErrCorrupt, rowID)
+	}
 	if start == end {
 		return nil, nil
-	}
-
-	offsetsSize := (uint64(s.header.RowCount) + 1) * 8
-	dataStart := s.header.MetadataOffset + offsetsSize
-
-	size := uint64(s.blob.Size())
-	if dataStart < s.header.MetadataOffset || dataStart > size || end < start || end > size-dataStart {
-		return nil, errors.New("metadata blob out of bounds")
 	}
 	if s.data != nil {
 		return s.data[dataStart+start : dataStart+end], nil
@@ -687,18 +696,18 @@ func (s *Segment) MatchesMetadata(ctx context.Context, row uint32, filter *metad
 func (s *Segment) matchesMetadata(ctx context.Context, row uint32, filter *metadata.FilterSet, offsets, documents *readWindow) (bool, error) {
 	blob, err := s.metadataBytes(ctx, row, offsets, documents)
 	if err != nil || len(blob) == 0 {
-		return len(filter.Filters) == 0, err
+		return filter.Len() == 0, err
 	}
-	return filter.MatchesBinary(blob)
+	return segment.MatchMetadata(filter, blob)
 }
 
-func (s *Segment) readMetadata(ctx context.Context, rowID uint32) (metadata.Document, error) {
-	blob, err := s.metadataBytes(ctx, rowID, nil, nil)
+func (s *Segment) readMetadata(ctx context.Context, rowID uint32, offsets, documents *readWindow) (metadata.Document, error) {
+	blob, err := s.metadataBytes(ctx, rowID, offsets, documents)
 	if err != nil || len(blob) == 0 {
 		return nil, err
 	}
 	var md metadata.Document
-	if err := md.UnmarshalBinary(blob); err != nil {
+	if err := segment.DecodeMetadata(&md, blob); err != nil {
 		return nil, err
 	}
 	return md, nil
@@ -750,7 +759,7 @@ func (s *Segment) FetchInto(ctx context.Context, rows []uint32, cols []string, a
 			}
 			if len(raw) > 0 {
 				md := arena.AcquireMetadata(i)
-				if err := md.UnmarshalBinaryInto(raw); err != nil {
+				if err := segment.DecodeMetadata(md, raw); err != nil {
 					return nil, err
 				}
 				arena.Metadatas[i] = *md
@@ -825,8 +834,7 @@ func (s *Segment) FetchVectorDirect(rowID uint32) []float32 {
 	return s.vectors[int(rowID)*dim : int(rowID+1)*dim]
 }
 
-// Iterate iterates over all vectors in the segment.
-// The context is used for cancellation during long iterations.
+// Iterate visits each physical row. The vector is borrowed for the callback.
 func (s *Segment) Iterate(ctx context.Context, fn func(rowID uint32, id model.ID, vec []float32, md metadata.Document, payload []byte) error) error {
 	// A maintenance rewrite must not bless damaged bytes with a fresh checksum.
 	if s.headerCRC != nil {
@@ -835,40 +843,52 @@ func (s *Segment) Iterate(ctx context.Context, fn func(rowID uint32, id model.ID
 		}
 	}
 
-	for i := 0; i < int(s.header.RowCount); i++ {
-		// Periodic context check (every 256 rows)
-		if i&255 == 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			default:
+	// Stream adjacent rows together even when the caller disabled both caches.
+	var ids, offsets, documents readWindow
+	var page, remaining []float32
+	dim := s.Dimension()
+	if s.data == nil {
+		ids.data = make([]byte, 0, 4096)
+		if s.header.MetadataOffset != 0 {
+			offsets.data = make([]byte, 0, 4096)
+			documents.data = make([]byte, 0, 32<<10)
+		}
+		rows := min(int(s.RowCount()), max(1, (64<<10)/4/dim))
+		page = make([]float32, 0, rows*dim)
+	}
+	for row := range s.RowCount() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		id, err := s.readID(ctx, row, &ids)
+		if err != nil {
+			return err
+		}
+		vec := s.FetchVectorDirect(row)
+		if vec == nil {
+			if len(remaining) == 0 {
+				n := min(cap(page)/dim, int(s.RowCount()-row))
+				remaining = page[:n*dim]
+				if err := s.readVectors(ctx, row, remaining); err != nil {
+					return err
+				}
 			}
+			vec = remaining[:dim:dim]
+			remaining = remaining[dim:]
 		}
-
-		id, err := s.readID(ctx, uint32(i), nil)
+		payload, err := s.payload.Read(ctx, row)
 		if err != nil {
 			return err
 		}
-		vec, err := s.Get(ctx, uint32(i))
+		md, err := s.readMetadata(ctx, row, &offsets, &documents)
 		if err != nil {
 			return err
 		}
-
-		payload, err := s.payload.Read(ctx, uint32(i))
-		if err != nil {
-			return err
-		}
-
-		md, err := s.readMetadata(ctx, uint32(i))
-		if err != nil {
-			return err
-		}
-
-		if err := fn(uint32(i), id, vec, md, payload); err != nil {
+		if err := fn(row, id, vec, md, payload); err != nil {
 			return err
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 // Rerank computes exact distances for a candidate set.
@@ -969,7 +989,12 @@ func (s *Segment) readVector(ctx context.Context, rowID uint32, out []float32) e
 	if len(out) != dim {
 		return errors.New("output buffer size mismatch")
 	}
-	offset := int64(s.header.VectorOffset) + int64(rowID)*int64(dim)*4
+	return s.readVectors(ctx, rowID, out)
+}
+
+// readVectors fills one or more consecutive complete vectors.
+func (s *Segment) readVectors(ctx context.Context, rowID uint32, out []float32) error {
+	offset := int64(s.header.VectorOffset) + int64(rowID)*int64(s.header.Dim)*4
 
 	// The on-disk vectors use the same little-endian layout as mapped vectors.
 	buf := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(out))), len(out)*4)

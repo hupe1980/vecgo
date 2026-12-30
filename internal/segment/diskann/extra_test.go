@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"math"
 	"os"
 	"testing"
 
@@ -342,7 +343,8 @@ func TestRemoteExactWindows(t *testing.T) {
 	require.NoError(t, out.Close())
 	data, err := os.ReadFile(out.Name())
 	require.NoError(t, err)
-	remote, err := Open(ctx, &nonMappableBlob{data: data})
+	counter := &keyCounter{nonMappableBlob: &nonMappableBlob{data: data}}
+	remote, err := Open(ctx, counter)
 	require.NoError(t, err)
 	defer remote.Close()
 	local, err := Open(ctx, &memoryBlob{data: data})
@@ -366,6 +368,24 @@ func TestRemoteExactWindows(t *testing.T) {
 	require.Len(t, a.Heap.Candidates, 265)
 	require.Equal(t, b.Heap.Candidates, a.Heap.Candidates)
 	require.Equal(t, model.SegmentID(1<<33), a.Heap.Candidates[0].ToModel().Loc.SegmentID)
+
+	counter.reads = 0
+	seen := 0
+	require.NoError(t, remote.Iterate(ctx, func(row uint32, id model.ID, vec []float32, md metadata.Document, _ []byte) error {
+		require.Equal(t, uint32(seen), row)
+		require.Equal(t, local.ids[row], id)
+		require.Equal(t, local.FetchVectorDirect(row), vec)
+		require.Equal(t, metadata.Int(int64((id-1)%2)), md["tag"])
+		if id == 13 {
+			require.Equal(t, metadata.String(string(make([]byte, 40000))), md["body"])
+		}
+		seen++
+		return nil
+	}))
+	require.Equal(t, 530, seen)
+	t.Logf("iteration reads=%d", counter.reads)
+	require.LessOrEqual(t, counter.reads, 10)
+
 }
 
 func graphPair(t testing.TB, kind quantization.Type) (*Segment, *Segment) {
@@ -480,4 +500,35 @@ func TestRemoteKeyPage(t *testing.T) {
 	require.NoError(t, s.FetchIDs(t.Context(), []uint32{3, 1, 3}, dst))
 	require.Equal(t, []model.ID{4, 2, 4}, dst)
 	require.Error(t, s.FetchIDs(t.Context(), []uint32{3, 4, 5}, dst))
+}
+
+func TestRemoteIterationPages(t *testing.T) {
+	// One partial last page and a single vector wider than a page.
+	for _, dim := range []int{257, (64<<10)/4 + 1} {
+		rows := 129
+		if dim > 1000 {
+			rows = 2
+		}
+		const base = 8
+		keys := base + 4*dim*rows
+		raw := make([]byte, keys+8*rows)
+		for row := range rows {
+			binary.LittleEndian.PutUint64(raw[keys+8*row:], uint64(row+1))
+			binary.LittleEndian.PutUint32(raw[base+4*((row+1)*dim-1):], math.Float32bits(float32(row+1)))
+		}
+		counter := &keyCounter{nonMappableBlob: &nonMappableBlob{data: raw}}
+		s := &Segment{blob: counter, header: &FileHeader{RowCount: uint32(rows), Dim: uint32(dim), PKOffset: uint64(keys), VectorOffset: base}}
+		seen := 0
+		err := s.Iterate(t.Context(), func(row uint32, id model.ID, vec []float32, _ metadata.Document, _ []byte) error {
+			require.EqualValues(t, seen, row)
+			require.EqualValues(t, seen+1, id)
+			require.Len(t, vec, dim)
+			require.Equal(t, float32(id), vec[dim-1])
+			seen++
+			return nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, rows, seen)
+		require.LessOrEqual(t, counter.reads, 4)
+	}
 }

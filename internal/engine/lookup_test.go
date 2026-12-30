@@ -100,7 +100,7 @@ func TestGetMany(t *testing.T) {
 	check(db)
 	require.NoError(t, db.Compact([]model.SegmentID{1, 2}, 1))
 	check(db)
-	rd, err := OpenRemote(ctx, s, WithVersion(2), WithBlockCacheSize(1), WithDiskCache(t.TempDir(), 1, 64))
+	rd, err := OpenRemote(ctx, s, WithVersion(2), WithBlockCacheSize(0), WithDiskCacheSize(0))
 	require.NoError(t, err)
 	defer rd.Close()
 	check(rd)

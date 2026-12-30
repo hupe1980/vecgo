@@ -19,7 +19,7 @@ type ScanConfig struct {
 }
 
 func WithScanFilter(f *metadata.FilterSet) ScanOption {
-	return func(c *ScanConfig) { c.Filter = combineFilters(c.Filter, f) }
+	return func(c *ScanConfig) { c.Filter = c.Filter.And(f) }
 }
 
 func WithScanFields(fields ...Field) ScanOption {
@@ -81,7 +81,7 @@ func (e *Engine) Scan(ctx context.Context, opts ...ScanOption) iter.Seq2[*model.
 			return
 		}
 		filter := cfg.Filter.Clone()
-		filtered := filter != nil && len(filter.Filters) != 0
+		filtered := filter.Len() != 0
 		idsOnly := !filtered && cols != nil && len(cols) == 0
 		snap, view, err := e.pinScan(ctx, idsOnly)
 		if err != nil {
@@ -94,6 +94,7 @@ func (e *Engine) Scan(ctx context.Context, opts ...ScanOption) iter.Seq2[*model.
 			arena = segment.GetFetchArena()
 			defer segment.PutFetchArena(arena)
 		}
+		var probe rowProbe
 		for id, loc := range view.All() {
 			if err := ctx.Err(); err != nil {
 				yield(nil, err)
@@ -106,12 +107,7 @@ func (e *Engine) Scan(ctx context.Context, opts ...ScanOption) iter.Seq2[*model.
 				continue
 			}
 			if filtered {
-				seg := snap.segment(loc.SegmentID)
-				if seg == nil {
-					yield(nil, ErrCorrupt)
-					return
-				}
-				match, err := seg.MatchesMetadata(ctx, uint32(loc.RowID), filter)
+				match, err := probe.matches(ctx, snap, id, loc, filter)
 				if err != nil {
 					yield(nil, err)
 					return
@@ -119,8 +115,14 @@ func (e *Engine) Scan(ctx context.Context, opts ...ScanOption) iter.Seq2[*model.
 				if !match {
 					continue
 				}
+				if cols != nil && len(cols) == 0 {
+					if !yield(&model.Record{ID: id}, nil) {
+						return
+					}
+					continue
+				}
 			}
-			rec, err := snap.readRecord(ctx, id, loc, cols, arena)
+			rec, err := e.readRecord(ctx, snap, id, loc, cols, arena)
 			if err != nil {
 				yield(nil, err)
 				return
@@ -135,7 +137,37 @@ func (e *Engine) Scan(ctx context.Context, opts ...ScanOption) iter.Seq2[*model.
 	}
 }
 
-func (snap *Snapshot) readRecord(ctx context.Context, id model.ID, loc model.Location, cols []string, arena *segment.FetchArena) (*model.Record, error) {
+// A scan or synchronous lexical callback can reuse the same one-row buffers.
+type rowProbe struct {
+	rows [1]uint32
+	keys [1]model.ID
+}
+
+// Verify the physical key even when the predicate would reject the row.
+func (p *rowProbe) matches(ctx context.Context, snap *Snapshot, id model.ID, loc model.Location, filter *metadata.FilterSet) (bool, error) {
+	seg := snap.segment(loc.SegmentID)
+	if seg == nil {
+		return false, ErrCorrupt
+	}
+	row := uint32(loc.RowID)
+	p.rows[0], p.keys[0] = row, 0
+	if err := seg.FetchIDs(ctx, p.rows[:], p.keys[:]); err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if p.keys[0] != id {
+		return false, ErrCorrupt
+	}
+	ok, err := seg.MatchesMetadata(ctx, row, filter)
+	if err != nil {
+		return false, err
+	}
+	return ok, ctx.Err()
+}
+
+func (e *Engine) readRecord(ctx context.Context, snap *Snapshot, id model.ID, loc model.Location, cols []string, arena *segment.FetchArena) (*model.Record, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -143,13 +175,11 @@ func (snap *Snapshot) readRecord(ctx context.Context, id model.ID, loc model.Loc
 	if seg == nil {
 		return nil, fmt.Errorf("%w: segment %d missing", ErrCorrupt, loc.SegmentID)
 	}
-	batch, err := seg.FetchInto(ctx, []uint32{uint32(loc.RowID)}, cols, arena)
+	batch, err := e.fetchRecords(ctx, seg, []uint32{uint32(loc.RowID)}, cols, arena)
 	if err != nil {
 		return nil, err
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+
 	if batch.ID(0) != id {
 		return nil, fmt.Errorf("%w: wrong key at %v", ErrCorrupt, loc)
 	}

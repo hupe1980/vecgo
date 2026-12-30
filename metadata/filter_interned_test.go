@@ -56,8 +56,7 @@ func TestFilterMatchesInterned(t *testing.T) {
 	}
 }
 
-func TestFilterInternedKeyPerformance(t *testing.T) {
-	// Verify that we are using unique handles correctly (coverage only, performance is tricky to assert)
+func TestFilterInternedKey(t *testing.T) {
 	k := "test_key"
 	h := unique.Make(k)
 
@@ -91,7 +90,6 @@ func TestConcurrentFilterBounds(t *testing.T) {
 }
 
 func TestEmptyFilterSetMatchesInterned(t *testing.T) {
-	// Empty FilterSet should match everything without initializing cache
 	fs := NewFilterSet()
 
 	doc := Intern(Document{"any": String("value")})

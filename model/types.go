@@ -77,7 +77,7 @@ type SearchOptions struct {
 	Stats *QueryStats
 }
 
-// QueryStats contains measurements from the most recent query. Search time
+// QueryStats records successful work. A failed query clears it. Search time
 // includes predicate evaluation and reranking. Merge time covers the final
 // threshold, projection and result order.
 type QueryStats struct {
@@ -91,7 +91,7 @@ type QueryStats struct {
 	NodesVisited          int64
 	CandidatesEvaluated   int64
 	CandidatesReturned    int
-	Strategy              string
+	Strategy              string // "ids" means exact scoring within caller-supplied IDs.
 	BruteForceSegments    int
 	HNSWSegments          int
 }
@@ -116,7 +116,8 @@ type SegmentQueryStats struct {
 	// DistanceComputations is the number of distance calculations in this segment.
 	DistanceComputations int64
 
-	// NodesVisited is the number of nodes visited (for graph indexes).
+	// NodesVisited counts graph visits or rows examined before filtering.
+	// SearchIDs counts distinct live IDs in this segment.
 	NodesVisited int64
 
 	// CandidatesFound is the number of candidates found from this segment.

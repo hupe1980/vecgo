@@ -15,12 +15,12 @@ Use a dedicated directory or bucket prefix. Your application coordinates one wri
 
 | Backend | Requirements |
 | --- | --- |
-| `vecgo.Local(dir)` | A persistent directory for the index and its retained versions. |
-| `vecgo.Remote(store)` | Atomic object replacement, immediate read-after-write visibility, immutable data files and complete listings. Allow local cache space per open handle. |
+| `vecgo.Local(dir)` | Give each index its own persistent directory. Open resolves relative paths once. Keep the directory in place while the handle is open. |
+| `vecgo.Remote(store)` | Atomic object replacement, immediate read-after-write visibility, immutable data files and complete listings. Allow local cache space or [disable the disk cache](@/configuration.md#can-i-run-without-a-local-cache-directory). |
 
 For [S3](https://github.com/hupe1980/vecgo/tree/main/blobstore/s3) and [MinIO](https://github.com/hupe1980/vecgo/tree/main/blobstore/minio), set request deadlines. Preserve `Content-Range`, ETags and version headers through proxies. Both adapters send `If-Match` when the endpoint supplies an ETag. Retry a read-only open if a concurrent commit changed `CURRENT`.
 
-Test pagination before enabling vacuum. The MinIO iterator hides page counts and tokens, so Vecgo cannot detect every omitted key or stalled page. [Run the in-memory remote example](https://github.com/hupe1980/vecgo/tree/main/examples/cloud_tiered).
+Test pagination before enabling vacuum. The MinIO iterator hides page counts and tokens. Set a deadline to stop stalled listings. [Run the in-memory remote example](https://github.com/hupe1980/vecgo/tree/main/examples/cloud_tiered).
 
 ## Publish a version
 
@@ -40,7 +40,7 @@ Check every write error. Call `db.Commit(ctx)` before reporting success. Close d
 2. Fix the cause. For memory pressure, commit pending rows. If an empty table cannot fit a row, increase the budget.
 3. Retry the suffix and commit. After a crash or uncertain publication, reconcile with stored records first. [Run the example](https://github.com/hupe1980/vecgo/tree/main/examples/modern).
 
-Use `BatchInsert` or `BatchInsertDeferred` for a group that must become visible together. A failed group can consume IDs.
+Use [`Replace`](@/records.md#how-do-i-update-a-record) to edit one record without a partially applied delete and insert. Use `BatchInsert` or `BatchInsertDeferred` for a group that must become visible together. A failed group can consume IDs.
 
 ## Read an earlier version
 
@@ -86,7 +86,7 @@ defer reader.Close()
 
 Use `ReadOnly()` to verify the latest publication. Compare `Stats().ManifestID` with the saved ID to catch an intact older backup.
 
-Every open checks the pointer, manifest, segment headers, flat data, graph IDs and payload directories. Normally, graph reads are lazy and payloads are checked on demand. `WithVerification()` reads every referenced byte, including deleted rows. On `ErrCorrupt`, preserve the damaged copy and restore a known good one.
+Every open checks the pointer, manifest, segment headers, flat data, graph IDs and payload directories. Normally, graph reads are lazy and payloads are checked on demand. `WithVerification()` reads every referenced byte, including deleted rows. On a writer, it also checks newly stored segments and payloads before publishing them. Budget for the extra reads on commit and compaction. On `ErrCorrupt`, preserve the damaged copy and restore a known good one.
 
 ## Reclaim space
 
@@ -112,6 +112,14 @@ for _, file := range plan.Files {
 }
 ```
 
-Preview checks the latest inventory, including file references and deletion history. It skips data reads. `db.Vacuum(ctx)` recomputes the plan using the writer’s policy. If deletion stops, fix the storage error and rerun vacuum.
+Preview checks file references and deletion history without reading segment bodies. For a gap in version numbers, Vecgo checks the first and last missing IDs directly. An unexpected manifest stops cleanup. These checks cannot detect every omitted version, so the store must return complete listings.
+
+`db.Vacuum(ctx)` recomputes the plan using the writer’s policy. If deletion stops, fix the storage error and rerun vacuum.
 
 Vacuum protects in-flight reads on its own handle. Close other readers and let their reads finish before removing versions they need. Reclaiming deleted data can require compaction followed by vacuum.
+
+### Does vacuum erase the data?
+
+**Vecgo does not guarantee physical erasure.** Vacuum removes unreferenced files or object keys. Retained versions, snapshots and backups may still contain the original bytes.
+
+On [versioned S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeletingObjectVersions.html), deleting a key adds a delete marker. Older object versions can remain readable by S3 version ID. Configure their lifecycle separately from Vecgo retention.

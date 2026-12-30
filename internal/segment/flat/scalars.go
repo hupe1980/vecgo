@@ -2,9 +2,11 @@ package flat
 
 import (
 	"cmp"
+	"context"
 	"math"
 	"slices"
 	"sort"
+	"unique"
 
 	"github.com/hupe1980/vecgo/metadata"
 )
@@ -14,9 +16,22 @@ import (
 type scalarIndex map[string]*column
 
 type column struct {
-	discrete map[string][]uint32
+	discrete map[discreteKey][]uint32
 	ints     []entry[int64]
 	floats   []entry[float64]
+}
+
+// Keep interned strings as handles. A type prefix built with string
+// concatenation would allocate on each lookup of a long string.
+type discreteKey struct {
+	text unique.Handle[string]
+	kind metadata.Kind
+	flag bool
+}
+
+func discrete(v metadata.Value) discreteKey {
+	h, _ := v.StringHandle()
+	return discreteKey{h, v.Kind, v.B}
 }
 
 type entry[T int64 | float64] struct {
@@ -40,9 +55,9 @@ func (idx scalarIndex) add(row uint32, doc metadata.Document) {
 			}
 		case metadata.KindNull, metadata.KindString, metadata.KindBool:
 			if c.discrete == nil {
-				c.discrete = make(map[string][]uint32)
+				c.discrete = make(map[discreteKey][]uint32)
 			}
-			k := v.Key()
+			k := discrete(v)
 			c.discrete[k] = append(c.discrete[k], row)
 		}
 	}
@@ -76,7 +91,20 @@ func matching[T int64 | float64](rows []entry[T], f metadata.Filter, wrap func(T
 	case metadata.OpGreaterThan:
 		return rows[bound(metadata.OpGreaterThan):]
 	default: // equality
-		return rows[bound(metadata.OpGreaterEqual):bound(metadata.OpGreaterThan)]
+		if len(rows) == 0 {
+			return nil
+		}
+		// Lists often include values wholly outside this segment's domain.
+		above := metadata.Filter{Operator: metadata.OpGreaterThan, Value: f.Value}
+		below := metadata.Filter{Operator: metadata.OpLessThan, Value: f.Value}
+		if above.MatchesValue(wrap(rows[0].value)) || below.MatchesValue(wrap(rows[len(rows)-1].value)) {
+			return nil
+		}
+		lo := bound(metadata.OpGreaterEqual)
+		if lo == len(rows) || !f.MatchesValue(wrap(rows[lo].value)) {
+			return nil
+		}
+		return rows[lo:bound(metadata.OpGreaterThan)]
 	}
 }
 
@@ -110,25 +138,66 @@ func (idx scalarIndex) selectRows(f metadata.Filter) (selection, bool) {
 	switch f.Value.Kind {
 	case metadata.KindString, metadata.KindBool, metadata.KindNull:
 		if f.Operator == metadata.OpEqual {
-			return selection{rows: c.discrete[f.Value.Key()]}, true
+			return selection{rows: c.discrete[discrete(f.Value)]}, true
 		}
 	}
 	return selection{ints: c.ints, floats: c.floats}.numeric(f)
 }
 
-// Intersect numeric bounds by column before picking the smallest posting.
-// Predicates on other columns still require a document check.
-func (idx scalarIndex) narrowest(filters []metadata.Filter) (best selection, indexed, complete bool) {
-	if len(filters) == 1 {
-		s, ok := idx.selectRows(filters[0])
-		return s, ok, ok
+// A scalar field has one value per row. Distinct equality postings for
+// that field are disjoint. Count up to the current best bound with nil
+// scratch, then gather rows only if the winning list spans several postings.
+func (idx scalarIndex) choices(ctx context.Context, list metadata.ScalarList, limit int, scratch []uint32) (selection, int, error) {
+	var first selection
+	count := 0
+	for i := range list.Len() {
+		if i%256 == 0 && ctx.Err() != nil {
+			return selection{}, 0, ctx.Err()
+		}
+		part, _ := idx.selectRows(metadata.Filter{Key: list.Key, Operator: metadata.OpEqual, Value: list.At(i)})
+		if count == 0 {
+			first = part
+		}
+		count += part.count()
+		if scratch != nil {
+			for j := range part.count() {
+				if len(scratch)%256 == 0 && ctx.Err() != nil {
+					return selection{}, 0, ctx.Err()
+				}
+				scratch = append(scratch, part.row(j))
+			}
+		}
+		if count >= limit {
+			break
+		}
 	}
+	if scratch != nil {
+		return selection{rows: scratch}, count, nil
+	}
+	return first, count, nil
+}
+
+// Intersect numeric bounds by column. Estimate list costs only after
+// finding the narrowest range. Recheck all residuals against the document.
+func (idx scalarIndex) narrowest(ctx context.Context, filters *metadata.FilterSet, scratch []uint32) (selection, bool, bool, error) {
 	type span struct {
 		selection
 		bounds int
 	}
 	ranges := make(map[string]span)
-	for _, f := range filters {
+	var best selection
+	limit := math.MaxInt
+	complete := false
+	hasList := false
+	for i := range filters.Len() {
+		if i%256 == 0 && ctx.Err() != nil {
+			return selection{}, false, false, ctx.Err()
+		}
+		if _, ok := filters.ScalarChoices(i); ok {
+			hasList = true
+			continue
+		}
+		f := filters.At(i)
 		var s selection
 		var ok bool
 		covered := 1
@@ -145,16 +214,46 @@ func (idx scalarIndex) narrowest(filters []metadata.Filter) (best selection, ind
 			continue
 		}
 		if s.count() == 0 {
-			return s, true, true
+			return s, true, true, nil
 		}
-		if !indexed || s.count() < best.count() || covered == len(filters) {
-			best, indexed, complete = s, true, covered == len(filters)
+		if s.count() < limit || covered == filters.Len() {
+			best, limit, complete = s, s.count(), covered == filters.Len()
 		}
-		if len(s.ints)+len(s.floats) > 0 {
+		if filters.Len() > 1 && len(s.ints)+len(s.floats) > 0 {
 			ranges[f.Key] = span{s, covered}
 		}
 	}
-	return best, indexed, complete
+	if !hasList {
+		return best, limit != math.MaxInt, complete, nil
+	}
+	var winner metadata.ScalarList
+	for i := range filters.Len() {
+		if i%256 == 0 && ctx.Err() != nil {
+			return selection{}, false, false, ctx.Err()
+		}
+		list, ok := filters.ScalarChoices(i)
+		if !ok {
+			continue
+		}
+		first, n, err := idx.choices(ctx, list, limit, nil)
+		if err != nil {
+			return selection{}, false, false, err
+		}
+		if n == 0 {
+			return selection{}, true, true, nil
+		}
+		if n < limit {
+			best, limit, winner = first, n, list
+		}
+	}
+	if best.count() < limit {
+		var err error
+		best, _, err = idx.choices(ctx, winner, limit, slices.Grow(scratch[:0], limit))
+		if err != nil {
+			return selection{}, false, false, err
+		}
+	}
+	return best, true, filters.Len() == 1, nil
 }
 
 func (s selection) row(i int) uint32 {

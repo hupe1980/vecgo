@@ -7,7 +7,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unique"
 
 	"github.com/hupe1980/vecgo/distance"
 	"github.com/hupe1980/vecgo/internal/arena"
@@ -133,20 +132,20 @@ func (m *MemTable) Insert(ctx context.Context, id model.ID, vec []float32) (mode
 }
 
 func (m *MemTable) InsertWithPayload(ctx context.Context, id model.ID, vec []float32, md metadata.Document, payload []byte) (model.RowID, error) {
-	shardIdx := int(id & shardMask) // e.g. id % 16
-	s := m.shards[shardIdx]
+	return m.insert(ctx, id, vec, md, payload, false)
+}
 
-	localRowID, err := s.InsertWithPayload(ctx, id, vec, md, payload)
-	if err != nil {
+func (m *MemTable) insert(ctx context.Context, id model.ID, vec []float32, md metadata.Document, payload []byte, deferred bool) (model.RowID, error) {
+	s := m.shards[id&shardMask]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-
-	// Encode Global RowID
-	if localRowID > rowIdMask {
-		return 0, fmt.Errorf("local rowID overflow")
+	if err := s.ensureGraph(); err != nil {
+		return 0, err
 	}
-
-	return (model.RowID(shardIdx) << 28) | localRowID, nil
+	return s.insertLocked(id, vec, md, payload, deferred)
 }
 
 // BatchInsertWithPayload inserts multiple vectors efficiently by partitioning by shard
@@ -187,19 +186,6 @@ func (m *MemTable) InsertBatch(ctx context.Context, ids []model.ID, vectors [][]
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				var row model.RowID
-				var err error
-				if deferred || s.metric == distance.MetricDot {
-					row, err = s.idx.InsertDeferred(vectors[i])
-				} else {
-					row, err = s.idx.Insert(vectors[i])
-				}
-				if err != nil {
-					return err
-				}
-				if row > rowIdMask {
-					return fmt.Errorf("local rowID overflow")
-				}
 				var doc metadata.Document
 				if mds != nil {
 					doc = mds[i]
@@ -208,10 +194,11 @@ func (m *MemTable) InsertBatch(ctx context.Context, ids []model.ID, vectors [][]
 				if payloads != nil {
 					payload = payloads[i]
 				}
-				if _, err = s.commitInsert(row, ids[i], doc, payload); err != nil {
+				row, err := s.insertLocked(ids[i], vectors[i], doc, payload, deferred)
+				if err != nil {
 					return err
 				}
-				rows[i] = model.RowID(shardIdx)<<28 | row
+				rows[i] = row
 			}
 			return nil
 		})
@@ -221,19 +208,7 @@ func (m *MemTable) InsertBatch(ctx context.Context, ids []model.ID, vectors [][]
 
 func (m *MemTable) InsertDeferred(ctx context.Context, id model.ID, vec []float32, md metadata.Document, payload []byte) (model.RowID, error) {
 	m.deferred.Store(true)
-	shardIdx := int(id & shardMask)
-	s := m.shards[shardIdx]
-
-	localRowID, err := s.InsertDeferred(ctx, id, vec, md, payload)
-	if err != nil {
-		return 0, err
-	}
-
-	if localRowID > rowIdMask {
-		return 0, fmt.Errorf("local rowID overflow")
-	}
-
-	return (model.RowID(shardIdx) << 28) | localRowID, nil
+	return m.insert(ctx, id, vec, md, payload, true)
 }
 
 func (m *MemTable) Delete(rowID model.RowID) {
@@ -260,7 +235,7 @@ func (m *MemTable) GetID(ctx context.Context, rowID uint32) (model.ID, bool) {
 func (m *MemTable) MatchesMetadata(_ context.Context, row uint32, filter *metadata.FilterSet) (bool, error) {
 	doc, ok := m.shards[row>>28].metadata.Get(row & rowIdMask)
 	if !ok {
-		return false, fmt.Errorf("missing active metadata at row %d", row)
+		return false, fmt.Errorf("%w: missing active metadata at row %d", segment.ErrCorrupt, row)
 	}
 	return filter.MatchesInterned(doc), nil
 }
@@ -284,16 +259,8 @@ func (m *MemTable) Search(ctx context.Context, q []float32, k int, filter segmen
 	searchStart := time.Now()
 	defer func() { searcherCtx.FilterGateStats.SearchTimeNanos += time.Since(searchStart).Nanoseconds() }()
 
-	// Resolve metadata keys once per query, outside the row loop.
-	var scratch [4]unique.Handle[string]
-	keys := scratch[:0]
-	if opts.Filter != nil {
-		for _, f := range opts.Filter.Filters {
-			keys = append(keys, unique.Make(f.Key))
-		}
-	}
 	for _, s := range m.shards {
-		if err := s.search(ctx, q, k, filter, opts, keys, searcherCtx); err != nil {
+		if err := s.search(ctx, q, k, filter, opts, searcherCtx); err != nil {
 			return err
 		}
 	}

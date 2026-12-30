@@ -1,6 +1,8 @@
 package vecgo_test
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -65,7 +67,7 @@ func TestSharedPredicates(t *testing.T) {
 		require.Len(t, hits, 2)
 		require.Equal(t, vecgo.ID(1), hits[0].ID)
 		require.Equal(t, vecgo.ID(3), hits[1].ID)
-		require.Len(t, a.Filters, 1)
+		require.Equal(t, 1, a.Len())
 	}
 }
 
@@ -263,4 +265,48 @@ func TestTextSearchViews(t *testing.T) {
 	require.NoError(t, db.Close())
 	check(open(vecgo.ReadOnly()), 3)
 	check(open(vecgo.WithVersion(version)), 2)
+}
+
+func ExampleDB_Replace() {
+	ctx := context.Background()
+	dir, err := os.MkdirTemp("", "vecgo-catalog-*")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(dir)
+	db, err := vecgo.Open(ctx, vecgo.Local(dir), vecgo.Create(2, vecgo.MetricL2))
+	if err != nil {
+		panic(err)
+	}
+	defer db.Close()
+	id, err := db.Insert(ctx, []float32{0, 1}, nil, []byte("original"))
+	if err != nil {
+		panic(err)
+	}
+	version, err := db.CommitVersion(ctx)
+	if err != nil {
+		panic(err)
+	}
+	next, err := db.Replace(ctx, id, []float32{1, 0}, nil, []byte("revised"))
+	if err != nil {
+		panic(err)
+	}
+	if err = db.Commit(ctx); err != nil {
+		panic(err)
+	}
+	previous, err := vecgo.Open(ctx, vecgo.Local(dir), vecgo.WithVersion(version))
+	if err != nil {
+		panic(err)
+	}
+	defer previous.Close()
+	for _, reader := range []*vecgo.DB{previous, db} {
+		hits, err := reader.SearchIDs(ctx, []float32{1, 0}, []vecgo.ID{id, next}, 1)
+		if err != nil {
+			panic(err)
+		}
+		fmt.Println(string(hits[0].Payload), hits[0].Score)
+	}
+	// Output:
+	// original 2
+	// revised 0
 }

@@ -142,3 +142,59 @@ func TestStore_SaveErrors(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "simulated put error")
 }
+
+type gapStore struct {
+	blobstore.BlobStore
+	opened    []string
+	cancel    context.CancelFunc
+	failClose error
+}
+type gapBlob struct {
+	blobstore.Blob
+	failure error
+}
+
+func (b gapBlob) Close() error { return errors.Join(b.Blob.Close(), b.failure) }
+func (s *gapStore) Open(ctx context.Context, key string) (blobstore.Blob, error) {
+	s.opened = append(s.opened, key)
+	if s.cancel != nil {
+		s.cancel()
+	}
+	b, err := s.BlobStore.Open(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	return gapBlob{b, s.failClose}, nil
+}
+
+func TestGapBounds(t *testing.T) {
+	ctx := t.Context()
+	s := &gapStore{BlobStore: blobstore.NewMemoryStore()}
+	store := NewStore(s)
+	for _, tc := range []struct {
+		newer, older uint64
+		want         []string
+	}{
+		{1, 0, nil}, {4, 3, nil}, {3, 1, []string{filename(2)}},
+		{6, 1, []string{filename(5), filename(2)}},
+		{^uint64(0), 0, []string{filename(^uint64(0) - 1), filename(1)}},
+	} {
+		s.opened = nil
+		require.NoError(t, store.CheckGap(ctx, tc.newer, tc.older))
+		require.Equal(t, tc.want, s.opened)
+	}
+	for _, id := range []uint64{2, 5} {
+		s.failClose = errors.New("close failed")
+		require.NoError(t, s.Put(ctx, filename(id), []byte("present")))
+		err := store.CheckGap(ctx, 6, 1)
+		require.ErrorIs(t, err, ErrInvalidManifest)
+		require.ErrorIs(t, err, s.failClose)
+		require.NoError(t, s.Delete(ctx, filename(id)))
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	defer cancel()
+	s.opened = nil
+	s.cancel = cancel
+	require.ErrorIs(t, store.CheckGap(canceled, 6, 1), context.Canceled)
+	require.Len(t, s.opened, 1)
+}

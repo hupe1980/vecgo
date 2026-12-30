@@ -235,7 +235,7 @@ func Open(ctx context.Context, blob blobstore.Blob, opts ...Option) (_ *Segment,
 			end := s.metadataOffsets[i+1]
 			if start < end {
 				mdBytes := s.metadataBlob[start:end]
-				if err := md.UnmarshalBinaryInto(mdBytes); err != nil {
+				if err := segment.DecodeMetadata(&md, mdBytes); err != nil {
 					return nil, err
 				}
 				if md != nil {
@@ -252,12 +252,12 @@ func Open(ctx context.Context, blob blobstore.Blob, opts ...Option) (_ *Segment,
 
 func (s *Segment) MatchesMetadata(_ context.Context, row uint32, filter *metadata.FilterSet) (bool, error) {
 	if row >= s.header.RowCount {
-		return false, errors.New("metadata row out of bounds")
+		return false, segment.ErrCorrupt
 	}
 	if len(s.metadataOffsets) == 0 || s.metadataOffsets[row] == s.metadataOffsets[row+1] {
-		return len(filter.Filters) == 0, nil
+		return filter.Len() == 0, nil
 	}
-	return filter.MatchesBinary(s.metadataBlob[s.metadataOffsets[row]:s.metadataOffsets[row+1]])
+	return segment.MatchMetadata(filter, s.metadataBlob[s.metadataOffsets[row]:s.metadataOffsets[row+1]])
 }
 
 // Size returns the size of the segment in bytes.
@@ -333,11 +333,18 @@ func (s *Segment) Search(ctx context.Context, q []float32, k int, filter segment
 		}
 		var selected selection
 		var indexed bool
-		checkDocument := opts.Filter != nil && len(opts.Filter.Filters) > 0
+		checkDocument := opts.Filter.Len() > 0
 		count := int(s.header.RowCount)
 		if checkDocument && s.metadataIndex != nil {
 			var complete bool
-			selected, indexed, complete = s.metadataIndex.narrowest(opts.Filter.Filters)
+			var scratch []uint32
+			if searcherCtx != nil {
+				scratch = searcherCtx.ScratchIDs
+			}
+			selected, indexed, complete, err = s.metadataIndex.narrowest(ctx, opts.Filter, scratch)
+			if err != nil {
+				return err
+			}
 			if indexed {
 				count = selected.count()
 				checkDocument = !complete
@@ -372,6 +379,9 @@ func (s *Segment) Search(ctx context.Context, q []float32, k int, filter segment
 				stats.CandidatesEvaluated++
 			}
 			d := score(q, s.vectors[row*dim:(row+1)*dim])
+			if !segment.ValidScore(d) {
+				return segment.ErrCorrupt
+			}
 			if h.Competitive(d, k) {
 				h.TryPushBounded(searcher.InternalCandidate{ID: s.ids[row], SegmentID: s.ID(), RowID: uint32(row), Score: d}, k)
 			}
@@ -407,6 +417,9 @@ func (s *Segment) Search(ctx context.Context, q []float32, k int, filter segment
 					return err
 				}
 				for j, d := range batchScores[:count] {
+					if !segment.ValidScore(d) {
+						return segment.ErrCorrupt
+					}
 					if h.Competitive(d, k) {
 						h.TryPushBounded(searcher.InternalCandidate{ID: s.ids[i+j], SegmentID: s.ID(), RowID: uint32(i + j), Score: d, Approx: true}, k)
 					}
@@ -426,6 +439,9 @@ func (s *Segment) Search(ctx context.Context, q []float32, k int, filter segment
 			}
 			if err != nil {
 				return err
+			}
+			if !segment.ValidScore(d) {
+				return segment.ErrCorrupt
 			}
 			if h.Competitive(d, k) {
 				h.TryPushBounded(searcher.InternalCandidate{ID: s.ids[i], SegmentID: s.ID(), RowID: uint32(i), Score: d, Approx: s.sq != nil}, k)
@@ -506,7 +522,7 @@ func (s *Segment) FetchInto(ctx context.Context, rows []uint32, cols []string, a
 				mdBytes := s.metadataBlob[start:end]
 				// Acquire pooled metadata map
 				md := arena.AcquireMetadata(i)
-				if err := md.UnmarshalBinaryInto(mdBytes); err != nil {
+				if err := segment.DecodeMetadata(md, mdBytes); err != nil {
 					return nil, fmt.Errorf("failed to unmarshal metadata for row %d: %w", rowID, err)
 				}
 				arena.Metadatas[i] = *md
@@ -580,7 +596,7 @@ func (s *Segment) Iterate(ctx context.Context, fn func(rowID uint32, id model.ID
 			end := s.metadataOffsets[i+1]
 			if start < end {
 				mdBytes := s.metadataBlob[start:end]
-				if err := md.UnmarshalBinary(mdBytes); err != nil {
+				if err := segment.DecodeMetadata(&md, mdBytes); err != nil {
 					return err
 				}
 			}

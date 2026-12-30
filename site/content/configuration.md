@@ -16,18 +16,22 @@ group = "Operate"
 | `Create(dim, metric)` | Supply the shape of a new index. Existing shape must match. |
 | `WithSchema(schema)` | Check types of declared metadata keys when present. Declare it again on reopen. |
 | `WithLexicalIndex(index, field)` | Enable [keyword and hybrid search](@/hybrid.md) with a fresh index for the named string field. |
-| `WithVerification()` | Read and check every segment and payload in the selected version before returning. |
+| `WithVerification()` | Check all data on open and read back new files before publication. |
 | `ReadOnly()` | Open the latest publication and reject writes, compaction and vacuum. |
 | `WithVersion(id)` or `WithTimestamp(t)` | Select a [retained version](@/deployment.md#read-an-earlier-version) for reading. Choose one selector. |
 | `WithRetentionPolicy(policy)` | Set the writer’s [vacuum rules](@/deployment.md). The default keeps all versions. |
 | `WithCacheDir(path)` | Choose the parent directory for each remote handle’s temporary disk cache. |
-| `WithBlockCacheSize(bytes)` | Set the remote memory cache capacity. Zero selects 256 MiB. |
+| `WithBlockCacheSize(bytes)` | Remote memory cache. Defaults to 256 MiB. Zero disables it. |
+| `WithDiskCacheSize(bytes)` | Remote disk cache. Defaults to 10 GiB. Zero skips the cache directory. |
+| `WithCacheBlockSize(bytes)` | Remote read block size for both tiers. Zero selects 4 MiB. |
 | `WithMemoryLimit(bytes)` | Limit managed allocations. The default is 1 GiB. Zero disables the limit. |
 | `WithFlushConfig(cfg)` | Set the automatic flush threshold in bytes. Zero selects 64 MiB. |
-| `WithCompactionThreshold(n)` | Tune the size-tiered compaction policy. |
+| `WithCompactionThreshold(n)` | Consider a size tier for automatic compaction at n segments. The default is four. |
 | `WithDiskANNThreshold(n)` | Minimum compacted L2 rows for a graph. Zero selects 10,000. |
 | `WithCompactionConfig(cfg)` | Set a graph threshold and tune `DiskANNOptions`. R limits neighbors, L controls construction breadth and Alpha controls pruning. |
 | `WithQuantization(kind)` | Choose an encoding for compaction. SQ8 uses flat segments. PQ, INT4 and SignNorm target L2 graphs. |
+
+Automatic compaction selects at least two segments in the same size tier with at most 2 GiB of combined segment data. A large segment can remain separate even after a tier reaches its threshold.
 
 Newly flushed segments store full vectors. A quantized segment keeps full vectors for reranking. PQ needs at least as many rows as centroids. Choose at most 256 centroids and a subvector count that divides the dimension. Zero values select defaults. Verify each segment's encoding using `WithStats`. Quantization can change recall, build cost and space usage.
 
@@ -43,7 +47,11 @@ If an insert returns `ErrBackpressure`, commit pending rows before retrying. For
 
 A segment with payloads has a separate file. A normal open reads its directory in a single range, 12 bytes per physical row. Metadata-only scans skip bodies. Requesting a body can bring neighboring bytes into the cache. Vecgo checks the selected body before returning it.
 
-A remote open streams each flat file into memory. Random graph and payload reads use 4 MiB blocks by default. Allow up to 10 GiB of disk cache per remote handle. [Verifying a backup](@/deployment.md#verify-a-backup) also reads the entire graph and all payloads. Budget for those reads separately.
+## Can I run without a local cache directory?
+
+Yes. Pass `vecgo.WithDiskCacheSize(0)` when opening a remote store. Add `vecgo.WithBlockCacheSize(0)` to read directly from the store. A remote open still loads flat segments into memory.
+
+For sparse graph or payload reads, try smaller blocks and compare requests and bytes at the storage adapter. Disk hits check the block length and CRC32C. A damaged block triggers a fresh read. [Full verification](@/deployment.md#verify-a-backup) reads every graph and payload in the selected version.
 
 ## On each query
 

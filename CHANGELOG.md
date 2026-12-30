@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.5.0](https://github.com/hupe1980/vecgo/compare/v0.4.0...v0.5.0) · 2026-12-30
+
+Existing v0.4.0 indexes use the same storage format and open directly.
+
+### Breaking changes
+
+- `metadata.NewFilterSet` copies its inputs. Replace access to `Filters` with `Len()` and `At(i)`. Build a new set to change a condition. JSON decoding requires a `Filters` array. Use `{"Filters":[]}` to clear it.
+- `WithBlockCacheSize(0)` disables the remote memory cache. Omit it for 256 MiB.
+- Local blob keys must be canonical slash-separated relative paths. The `.vecgo-tmp-` prefix is reserved for pending writes.
+
+### Added
+
+- `Replace` swaps a live record for a complete revision with a fresh ID. A failed edit leaves the original visible.
+- `SearchIDs` ranks a supplied set of IDs exactly, with optional metadata filters and field selection.
+- `WithDiskCacheSize(0)` skips local cache files. `WithCacheBlockSize(n)` controls the block size for both tiers.
+- `WithVerification()` also reads back new graphs and payloads before publication.
+
+### Performance and fixes
+
+- Flat segments compare posting counts for lists, ranges and equalities. `ScalarChoices(i)` exposes prepared choices without copying the list.
+- Searches skip fully deleted segments and share deletion checks across readers. Failed searches clear statistics. Reads reject incomplete batches and invalid projected vectors or scores.
+- Failed inserts leave active rows unchanged. Compaction preserves publication capacity for pending edits and groups adjacent reads of remote graph rows.
+- Disk hits check length and CRC32C before reuse. Cancellation between publication writes stays retryable.
+- Local stores keep their original path across working-directory changes and list nested objects. Vacuum checks for omitted manifests at the boundaries of gaps in version history.
+
 ## [0.4.0](https://github.com/hupe1980/vecgo/compare/v0.3.0...v0.4.0) · 2026-12-30
 
 **Indexes created with v0.3.0 keep working.** Both releases use storage format 6.

@@ -1,83 +1,56 @@
 package engine
 
 import (
+	"math/bits"
 	"slices"
-	"sync"
 
-	"github.com/hupe1980/vecgo/internal/segment"
+	"github.com/hupe1980/vecgo/model"
 )
 
-// VersionedTombstones stores the earliest deletion sequence per physical row.
-// Active row numbers pack a shard into the high bits, so use sparse storage.
-type VersionedTombstones struct {
-	mu      sync.RWMutex
-	deleted map[uint32]uint64
+// Active row IDs include a shard prefix. Only allocate occupied words.
+// Ranking holds the engine read lock through eligibility checks. Each
+// historical handle reconstructs its own set from the published rows.
+type deletedRows struct {
+	words map[uint32]uint64
+	count int
 }
 
-func NewVersionedTombstones(_ int) *VersionedTombstones { return &VersionedTombstones{} }
+func (d *deletedRows) Matches(row uint32) bool {
+	return d == nil || d.words[row>>6]&(1<<(row&63)) == 0
+}
 
-func (v *VersionedTombstones) MarkDeleted(row uint32, lsn uint64) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.deleted == nil {
-		v.deleted = make(map[uint32]uint64)
+func (d *deletedRows) size() int {
+	if d == nil {
+		return 0
 	}
-	if prev, ok := v.deleted[row]; !ok || lsn < prev {
-		v.deleted[row] = lsn
+	return d.count
+}
+
+func (d *deletedRows) rows() []uint32 {
+	if d == nil {
+		return nil
 	}
-}
-
-func (v *VersionedTombstones) IsDeleted(row uint32, lsn uint64) bool {
-	v.mu.RLock()
-	at, ok := v.deleted[row]
-	v.mu.RUnlock()
-	return ok && at <= lsn
-}
-
-func (v *VersionedTombstones) rows(lsn uint64) []uint32 {
-	v.mu.RLock()
-	defer v.mu.RUnlock()
-	out := make([]uint32, 0, len(v.deleted))
-	for row, at := range v.deleted {
-		if at <= lsn {
-			out = append(out, row)
+	out := make([]uint32, 0, d.count)
+	for word, mask := range d.words {
+		for mask != 0 {
+			out = append(out, word<<6|uint32(bits.TrailingZeros64(mask)))
+			mask &= mask - 1
 		}
 	}
 	slices.Sort(out)
 	return out
 }
 
-func (v *VersionedTombstones) Count(lsn uint64) int {
-	v.mu.RLock()
-	defer v.mu.RUnlock()
-	n := 0
-	for _, at := range v.deleted {
-		if at <= lsn {
-			n++
-		}
+// Called during recovery or under the writer lock.
+func (e *Engine) markDeleted(id model.SegmentID, row uint32) {
+	d := e.tombstones[id]
+	if d == nil {
+		d = &deletedRows{words: make(map[uint32]uint64)}
+		e.tombstones[id] = d
 	}
-	return n
-}
-
-type TombstoneFilter struct {
-	vt  *VersionedTombstones
-	lsn uint64
-}
-
-func (tf *TombstoneFilter) Matches(row uint32) bool { return !tf.vt.IsDeleted(row, tf.lsn) }
-func (tf *TombstoneFilter) MatchesBatch(ids []uint32, out []bool) {
-	for i, row := range ids {
-		out[i] = tf.Matches(row)
+	word, bit := row>>6, uint64(1)<<(row&63)
+	if old := d.words[word]; old&bit == 0 {
+		d.words[word] = old | bit
+		d.count++
 	}
-}
-
-func (tf *TombstoneFilter) AsBitmap() segment.Bitmap { return nil }
-func (e *Engine) acquireTombstoneFilter(v *VersionedTombstones, lsn uint64) segment.Filter {
-	v.mu.RLock()
-	empty := len(v.deleted) == 0
-	v.mu.RUnlock()
-	if empty {
-		return nil
-	}
-	return &TombstoneFilter{v, lsn}
 }

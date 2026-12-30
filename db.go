@@ -76,6 +76,13 @@ func (db *DB) Search(ctx context.Context, q []float32, k int, opts ...SearchOpti
 	return db.engine.Search(ctx, q, k, opts...)
 }
 
+// SearchIDs ranks only the supplied live IDs using full vectors. A filter
+// narrows the selection further. Zero, missing and repeated IDs are ignored.
+// An empty list returns no results. Equal scores sort by ascending ID.
+func (db *DB) SearchIDs(ctx context.Context, q []float32, ids []ID, k int, opts ...SearchOption) ([]Candidate, error) {
+	return db.engine.SearchIDs(ctx, q, ids, k, opts...)
+}
+
 // SearchIter iterates over a completed search. Breaking early stops delivery.
 func (db *DB) SearchIter(ctx context.Context, q []float32, k int, opts ...SearchOption) iter.Seq2[Candidate, error] {
 	return db.engine.SearchIter(ctx, q, k, opts...)
@@ -137,6 +144,14 @@ func (db *DB) Insert(ctx context.Context, vec []float32, doc metadata.Document, 
 	return db.engine.Insert(ctx, vec, doc, payload)
 }
 
+// Replace atomically retires old and inserts a complete record with a fresh ID.
+// It returns ErrNotFound if old is no longer live. Nil metadata or payload
+// leaves that field empty in the new record. Earlier versions keep their data.
+// A failed edit leaves the live set unchanged. Commit to publish the change.
+func (db *DB) Replace(ctx context.Context, old ID, vec []float32, doc metadata.Document, payload []byte) (ID, error) {
+	return db.engine.Replace(ctx, old, vec, doc, payload)
+}
+
 // BatchInsert makes the group visible together and returns IDs in input
 // order. On error no new record is visible, though IDs may be consumed.
 // Optional metadata and payload slices must match the vector count.
@@ -149,7 +164,8 @@ func (db *DB) BatchInsertDeferred(ctx context.Context, vectors [][]float32, mds 
 	return db.engine.BatchInsertDeferred(ctx, vectors, mds, payloads)
 }
 
-// Delete removes an ID from the live view. Commit to publish the deletion.
+// Delete hides an ID from the live view. Commit to publish the deletion.
+// Retained versions can still contain the record.
 func (db *DB) Delete(ctx context.Context, id ID) (err error) {
 	return db.engine.Delete(ctx, id)
 }

@@ -3,7 +3,6 @@ module github.com/hupe1980/vecgo
 go 1.26.0
 
 require (
-	github.com/RoaringBitmap/roaring/v2 v2.37.0
 	github.com/aws/aws-sdk-go-v2 v1.51.4
 	github.com/aws/aws-sdk-go-v2/config v1.34.5
 	github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager v0.6.12
@@ -31,7 +30,6 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/sso v1.41.5 // indirect
 	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.46.5 // indirect
 	github.com/aws/aws-sdk-go-v2/service/sts v1.57.5 // indirect
-	github.com/bits-and-blooms/bitset v1.30.3 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
@@ -40,7 +38,6 @@ require (
 	github.com/klauspost/crc32 v1.3.0 // indirect
 	github.com/minio/crc64nvme v1.1.1 // indirect
 	github.com/minio/md5-simd v1.1.2 // indirect
-	github.com/mschoch/smat v0.2.0 // indirect
 	github.com/philhofer/fwd v1.2.1 // indirect
 	github.com/rs/xid v1.6.0 // indirect
 	github.com/stretchr/objx v0.9.0 // indirect

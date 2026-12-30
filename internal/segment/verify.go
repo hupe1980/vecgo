@@ -5,11 +5,36 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 
 	"github.com/hupe1980/vecgo/blobstore"
 	"github.com/hupe1980/vecgo/internal/hash"
 	"github.com/hupe1980/vecgo/internal/streamio"
+	"github.com/hupe1980/vecgo/metadata"
 )
+
+// ValidScore must be checked before heap admission. A NaN can otherwise
+// disappear as a losing candidate once the heap fills.
+func ValidScore(score float32) bool {
+	return score >= -math.MaxFloat32 && score <= math.MaxFloat32
+}
+
+// DecodeMetadata classifies invalid stored values without masking storage failures.
+func DecodeMetadata(dst *metadata.Document, raw []byte) error {
+	if err := dst.UnmarshalBinaryInto(raw); err != nil {
+		return fmt.Errorf("%w: metadata: %w", ErrCorrupt, err)
+	}
+	return nil
+}
+
+// MatchMetadata checks a stored document without projecting it.
+func MatchMetadata(fs *metadata.FilterSet, raw []byte) (bool, error) {
+	ok, err := fs.MatchesBinary(raw)
+	if err != nil {
+		return false, fmt.Errorf("%w: metadata: %w", ErrCorrupt, err)
+	}
+	return ok, nil
+}
 
 // ReadFull classifies a truncated segment record as corrupt.
 func ReadFull(ctx context.Context, r io.Reader, data []byte) error {

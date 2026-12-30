@@ -26,15 +26,7 @@ func (e *Engine) TextSearch(ctx context.Context, text string, k int, opts ...fun
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		elapsed := time.Since(start)
-		if o.Stats != nil {
-			o.Stats.TotalDurationMicros = elapsed.Microseconds()
-			o.Stats.CandidatesReturned = len(rows)
-			o.Stats.Strategy = "text"
-		}
-		e.metrics.OnSearch(elapsed, "text", k, len(rows), err)
-	}()
+	defer func() { e.reportSearch(start, o, "text", len(rows), err) }()
 	view, err := e.beginRead(ctx)
 	if err != nil {
 		return nil, err
@@ -74,6 +66,7 @@ func (view *readView) rankText(ctx context.Context, text string, limit int, filt
 		return nil, nil, ctx.Err()
 	}
 	e := view.engine
+	var probe rowProbe
 	eligible := func(id model.ID) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
@@ -82,19 +75,7 @@ func (view *readView) rankText(ctx context.Context, text string, limit int, filt
 		if !ok || filter == nil {
 			return ok, nil
 		}
-		seg := view.snap.segment(loc.SegmentID)
-		if seg == nil {
-			return false, ErrCorrupt
-		}
-		row := uint32(loc.RowID)
-		var keys [1]model.ID
-		if err := seg.FetchIDs(ctx, []uint32{row}, keys[:]); err != nil {
-			return false, err
-		}
-		if keys[0] != id {
-			return false, ErrCorrupt
-		}
-		return seg.MatchesMetadata(ctx, row, filter)
+		return probe.matches(ctx, view.snap, id, loc, filter)
 	}
 	var hits []model.Candidate
 	var err error

@@ -42,7 +42,7 @@ type FixtureConfig struct {
 // - Zipfian: Hot keys, cache behavior, planner lies (global vs local selectivity)
 // - Segment-local skew: Tests whether planner trusts global stats blindly (Snowflake killer)
 // - Correlated: Tests ANN + filter interaction (realistic embeddings)
-// - Boolean adversarial: Tests bitmap operations, allocation stress
+// - Boolean adversarial: Compound predicates with mixed selectivity
 var StandardFixtures = []FixtureConfig{
 	// Small fixtures for CI
 	{Name: "uniform_128d_10k", Dim: 128, NumVecs: 10_000, BucketCount: 100, Distribution: "uniform", Seed: 42},
@@ -370,7 +370,7 @@ func generateCorrelatedData(rng *testutil.RNG, cfg FixtureConfig) ([][]float32, 
 }
 
 // generateBooleanAdversarialData creates a bimodal distribution designed to
-// stress-test bitmap operations and compound filter evaluation.
+// exercise compound predicates with mixed selectivity.
 //
 // Creates two bucket fields:
 // - bucket: bimodal (10% selective, 90% dense)

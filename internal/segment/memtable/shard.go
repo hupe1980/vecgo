@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"slices"
 	"sync"
-	"unique"
 
 	"github.com/hupe1980/vecgo/distance"
 	"github.com/hupe1980/vecgo/internal/arena"
@@ -23,6 +22,7 @@ type shard struct {
 	acquirer     arena.MemoryAcquirer
 	payloadBytes int64
 	id           model.SegmentID
+	rowLimit     uint32
 	shardIdx     uint8 // Index of this shard (0-15)
 	dim          int
 	metric       distance.Metric
@@ -67,8 +67,13 @@ func newShard(_ context.Context, id model.SegmentID, shardIdx uint8, dim int, me
 		return nil, err
 	}
 
+	// Reserve the last packed row so the table count also fits in uint32.
+	limit := uint32(rowIdMask + 1)
+	if shardIdx == shardMask {
+		limit--
+	}
 	return &shard{
-		id: id, shardIdx: shardIdx, dim: dim, metric: metric, acquirer: acquirer, vectors: store,
+		id: id, shardIdx: shardIdx, rowLimit: limit, dim: dim, metric: metric, acquirer: acquirer, vectors: store,
 	}, nil
 }
 
@@ -98,65 +103,23 @@ func (s *shard) ensureGraph() error {
 	return nil
 }
 
-// Insert adds a vector to the memtable.
-// Returns the assigned RowID.
-func (s *shard) Insert(ctx context.Context, id model.ID, vec []float32) (model.RowID, error) {
-	return s.InsertWithPayload(ctx, id, vec, nil, nil)
-}
-
-// InsertDeferred adds a vector without building the HNSW graph (Bulk Load).
-// NOTE: Context is checked at shard boundary only. HNSW operations are context-free.
-func (s *shard) InsertDeferred(ctx context.Context, id model.ID, vec []float32, md metadata.Document, payload []byte) (model.RowID, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
+// insertLocked runs under mu after ensureGraph. Check capacity before
+// allocating a graph node, even when earlier inserts left gaps.
+func (s *shard) insertLocked(id model.ID, vec []float32, md metadata.Document, payload []byte, deferred bool) (model.RowID, error) {
+	if s.idx.NextOrdinal() >= s.rowLimit {
+		return 0, fmt.Errorf("active shard %d is full: commit before inserting more rows", s.shardIdx)
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if err := s.ensureGraph(); err != nil {
-		return 0, err
+	var rowID model.RowID
+	var err error
+	if deferred || s.metric == distance.MetricDot {
+		rowID, err = s.idx.InsertDeferred(vec)
+	} else {
+		rowID, err = s.idx.Insert(vec)
 	}
-
-	// Insert into HNSW (Deferred Mode) - context-free, must complete once started
-	rowID, err := s.idx.InsertDeferred(vec)
 	if err != nil {
 		return 0, err
 	}
 
-	// Common metadata/payload/ID logic
-	return s.commitInsert(rowID, id, md, payload)
-}
-
-// InsertWithPayload adds a vector and metadata to the memtable.
-// NOTE: Context is checked at shard boundary only. HNSW operations are context-free.
-func (s *shard) InsertWithPayload(ctx context.Context, id model.ID, vec []float32, md metadata.Document, payload []byte) (model.RowID, error) {
-	if s.metric == distance.MetricDot {
-		return s.InsertDeferred(ctx, id, vec, md, payload)
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if err := s.ensureGraph(); err != nil {
-		return 0, err
-	}
-
-	// Insert into HNSW - context-free, must complete once started
-	rowID, err := s.idx.Insert(vec)
-	if err != nil {
-		return 0, err
-	}
-
-	return s.commitInsert(rowID, id, md, payload)
-}
-
-// commitInsert completes an insert by storing metadata and payload.
-// Must be called under s.mu lock.
-func (s *shard) commitInsert(rowID model.RowID, id model.ID, md metadata.Document, payload []byte) (model.RowID, error) {
 	// Intern metadata
 	var interned metadata.InternedDocument
 	if md != nil {
@@ -187,7 +150,7 @@ func (s *shard) commitInsert(rowID model.RowID, id model.ID, md metadata.Documen
 	s.payloads.Append(slices.Clone(payload))
 	s.payloadBytes += int64(len(payload))
 
-	return rowID, nil
+	return model.RowID(s.shardIdx)<<28 | rowID, nil
 }
 
 // GetID returns the external ID for a given internal row ID.
@@ -229,7 +192,7 @@ func (s *shard) Metric() distance.Metric {
 	return s.metric
 }
 
-func (s *shard) search(ctx context.Context, q []float32, k int, filter segment.Filter, opts model.SearchOptions, keys []unique.Handle[string], searcherCtx *searcher.Searcher) error {
+func (s *shard) search(ctx context.Context, q []float32, k int, filter segment.Filter, opts model.SearchOptions, searcherCtx *searcher.Searcher) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -247,7 +210,7 @@ func (s *shard) search(ctx context.Context, q []float32, k int, filter segment.F
 	// The HNSW filter receives shard-local row numbers. Exact scans apply
 	// eligibility to the packed segment row before bounding the result set.
 	if opts.Exact {
-		return s.scanLocked(ctx, q, k, filter, opts, keys, searcherCtx)
+		return s.scanLocked(ctx, q, k, filter, opts, searcherCtx)
 	}
 
 	hnswOpts := &idxhnsw.SearchOptions{
@@ -267,7 +230,7 @@ func (s *shard) search(ctx context.Context, q []float32, k int, filter segment.F
 	if sr.Candidates.Len() < min(k, s.idx.VectorCount()) {
 		sr.Candidates.Reset()
 		sr.FilterGateStats.GraphFallbacks++
-		return s.scanLocked(ctx, q, k, filter, opts, keys, sr)
+		return s.scanLocked(ctx, q, k, filter, opts, sr)
 	}
 
 	// Merge local candidates into the global heap using packed row IDs.
@@ -301,12 +264,11 @@ func (s *shard) search(ctx context.Context, q []float32, k int, filter segment.F
 	return nil
 }
 
-func (s *shard) scanLocked(ctx context.Context, q []float32, k int, filter segment.Filter, opts model.SearchOptions, keys []unique.Handle[string], searcherCtx *searcher.Searcher) error {
+func (s *shard) scanLocked(ctx context.Context, q []float32, k int, filter segment.Filter, opts model.SearchOptions, searcherCtx *searcher.Searcher) error {
 	score, err := distance.Provider(s.metric)
 	if err != nil {
 		return err
 	}
-rows:
 	for row := range uint32(s.ids.Count()) {
 		if row&255 == 0 && ctx.Err() != nil {
 			return ctx.Err()
@@ -321,12 +283,13 @@ rows:
 		if filter != nil && !filter.Matches(global) {
 			continue
 		}
-		if len(keys) > 0 {
-			doc, _ := s.metadata.Get(row)
-			for i, key := range keys {
-				if value, ok := doc[key]; !ok || !opts.Filter.Filters[i].MatchesValue(value) {
-					continue rows
-				}
+		if opts.Filter != nil {
+			doc, ok := s.metadata.Get(row)
+			if !ok {
+				return segment.ErrCorrupt
+			}
+			if !opts.Filter.MatchesInterned(doc) {
+				continue
 			}
 		}
 		vec, ok := s.vectors.GetVector(model.RowID(row))

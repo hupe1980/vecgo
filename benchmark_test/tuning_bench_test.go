@@ -8,7 +8,6 @@ import (
 
 	"github.com/hupe1980/vecgo"
 	"github.com/hupe1980/vecgo/blobstore"
-	"github.com/hupe1980/vecgo/internal/engine"
 	"github.com/hupe1980/vecgo/metadata"
 	"github.com/hupe1980/vecgo/model"
 	"github.com/hupe1980/vecgo/testutil"
@@ -203,7 +202,7 @@ func BenchmarkRemoteFirstRead(b *testing.B) {
 		label := "default"
 		if size > 0 {
 			label = "64KiB"
-			opts = append(opts, engine.WithBlockCacheBlockSize(size))
+			opts = append(opts, vecgo.WithCacheBlockSize(size))
 		}
 		for _, step := range []int{0, 1, 95, 96} {
 			b.Run(fmt.Sprintf("%s/stride%d", label, step), func(b *testing.B) {

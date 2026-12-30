@@ -14,6 +14,8 @@ type CacheKey struct {
 // Returned slices must be treated as read-only.
 // Note: ctx is reserved for future cancellation support (e.g., disk/network caches).
 type BlockCache interface {
+	// Contains is a hint for read coalescing. It performs no I/O or promotion.
+	Contains(key CacheKey) bool
 	// Get returns a cached block. ok=false if missing.
 	Get(ctx context.Context, key CacheKey) (b []byte, ok bool)
 	// Set caches a block. Implementations may copy or retain; caller must treat b as immutable.

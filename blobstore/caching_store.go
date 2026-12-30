@@ -141,6 +141,9 @@ func (b *CachingBlob) ReadAt(ctx context.Context, p []byte, off int64) (int, err
 		blockLen := min(b.blockSize, size-(pos-start))
 		observed := b.fills.Load()
 		if data, ok := b.cache.Get(ctx, key); ok && int64(len(data)) == blockLen {
+			if err := ctx.Err(); err != nil {
+				return total, err
+			}
 			total += copy(p[total:], data[start:])
 			continue
 		}
@@ -151,7 +154,10 @@ func (b *CachingBlob) ReadAt(ctx context.Context, p []byte, off int64) (int, err
 			next := key
 			for int64(len(p)-total)-run >= b.blockSize {
 				next.Offset++
-				if _, ok := b.cache.Get(ctx, next); ok {
+				if err := ctx.Err(); err != nil {
+					return total, err
+				}
+				if b.cache.Contains(next) {
 					break
 				}
 				run += b.blockSize
@@ -170,6 +176,9 @@ func (b *CachingBlob) ReadAt(ctx context.Context, p []byte, off int64) (int, err
 		}
 		data, err := b.loadBlock(ctx, key, blockLen, pos-start, observed)
 		if err != nil {
+			return total, err
+		}
+		if err := ctx.Err(); err != nil {
 			return total, err
 		}
 		total += copy(p[total:], data[start:])

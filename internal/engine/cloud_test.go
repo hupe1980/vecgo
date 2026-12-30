@@ -3,6 +3,9 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -117,10 +120,10 @@ func TestRemote_WithoutDiskCache(t *testing.T) {
 	require.NoError(t, writer.Commit(ctx))
 	require.NoError(t, writer.Close())
 
-	// Open without specifying disk cache dir (should use temp dir with memory-only cache)
+	// Use only the memory cache.
 	reader, err := OpenRemote(ctx, store,
 		ReadOnly(),
-		WithBlockCacheSize(1<<20), // 1MB block cache only
+		WithBlockCacheSize(1<<20), WithDiskCacheSize(0),
 	)
 	require.NoError(t, err)
 	defer reader.Close()
@@ -158,7 +161,7 @@ func TestRemote_WithDiskCache(t *testing.T) {
 	reader, err := OpenRemote(ctx, store,
 		ReadOnly(),
 		WithCacheDir(cacheDir),
-		WithDiskCache(cacheDir, 10<<20, 1<<20), // 10MB disk cache, 1MB blocks
+		WithBlockCacheSize(0), WithDiskCacheSize(10<<20), WithCacheBlockSize(1<<20),
 	)
 	require.NoError(t, err)
 	defer reader.Close()
@@ -174,10 +177,12 @@ func TestRemote_WithDiskCache(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, len(results1), len(results2))
 
-	// Verify cache stats show hits
-	hits, misses := reader.CacheStats()
-	assert.Positive(t, misses)
-	assert.Positive(t, hits)
+	// Disk admission is asynchronous.
+	require.Eventually(t, func() bool {
+		_, err := reader.Search(ctx, query, 10)
+		hits, misses := reader.CacheStats()
+		return err == nil && hits > 0 && misses > 0
+	}, 3*time.Second, time.Millisecond)
 }
 
 // TestRemote_ConcurrentReaders verifies multiple readers can share the same store.
@@ -299,4 +304,79 @@ func TestRemote_DeleteOperations(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, results, 1)
 	assert.Equal(t, id2, results[0].ID)
+}
+
+func TestCacheModes(t *testing.T) {
+	f := recovery(t, true, true)
+	ctx := t.Context()
+	parent := t.TempDir()
+	sentinel := filepath.Join(parent, "keep")
+	require.NoError(t, os.WriteFile(sentinel, []byte("caller"), 0600))
+	for _, memory := range []bool{false, true} {
+		for _, disk := range []bool{false, true} {
+			t.Run(fmt.Sprintf("memory=%t/disk=%t", memory, disk), func(t *testing.T) {
+				var opts []Option
+				if !memory {
+					opts = append(opts, WithBlockCacheSize(0))
+				}
+				if disk {
+					opts = append(opts, WithCacheDir(parent))
+				} else {
+					// Even a file as parent is fine if no disk cache is needed.
+					opts = append(opts, WithDiskCacheSize(0), WithCacheDir(sentinel))
+				}
+				meter := &recoveryMeter{BlobStore: f.store}
+				db, err := OpenRemote(ctx, meter, opts...)
+				require.NoError(t, err)
+				defer db.Close()
+				require.Equal(t, memory, db.blockCache != nil)
+				require.Equal(t, disk, db.diskCache != nil)
+				if disk {
+					require.Equal(t, parent, filepath.Dir(db.cacheRoot))
+					require.DirExists(t, db.cacheRoot)
+					require.EqualValues(t, 10<<30, db.diskCacheSize)
+				} else {
+					require.Empty(t, db.cacheRoot)
+				}
+				if memory {
+					require.EqualValues(t, 256<<20, db.blockCacheSize)
+				}
+				require.EqualValues(t, 4<<20, db.cacheBlockSize)
+				t.Logf("cold segment reads=%d ranges=%d requested=%d", meter.reads, meter.ranges, meter.bytes+meter.pointBytes)
+				for range 2 {
+					rec, err := db.Get(ctx, 3)
+					require.NoError(t, err)
+					require.Equal(t, []float32{3, 2}, rec.Vector)
+					require.Equal(t, "teal", string(rec.Payload))
+				}
+				if !disk && !memory {
+					hits, misses := db.CacheStats()
+					require.Zero(t, hits+misses)
+				}
+				require.NoError(t, db.Close())
+				if disk {
+					require.NoDirExists(t, db.cacheRoot)
+				}
+			})
+		}
+	}
+	for _, opt := range []Option{WithBlockCacheSize(-1), WithDiskCacheSize(-1), WithCacheBlockSize(-1)} {
+		_, err := f.open(WithCacheDir(sentinel), opt)
+		require.ErrorIs(t, err, ErrInvalidArgument)
+	}
+	_, err := f.open(WithCacheDir(parent), WithVersion(f.version+1))
+	require.Error(t, err)
+	files, err := os.ReadDir(parent)
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	raw, err := os.ReadFile(sentinel)
+	require.NoError(t, err)
+	require.Equal(t, "caller", string(raw))
+	local := recovery(t, false, true)
+	db, err := local.open(WithCacheDir(sentinel))
+	require.NoError(t, err)
+	require.Nil(t, db.blockCache)
+	require.Nil(t, db.diskCache)
+	require.Empty(t, db.cacheRoot)
+	require.NoError(t, db.Close())
 }

@@ -83,8 +83,18 @@ func TestBoundedSizeTieredPolicy(t *testing.T) {
 			} else {
 				require.NotNil(t, gotTask)
 				assert.Equal(t, tt.want, gotTask.Segments)
-				// We won't verify TargetLevel in this generic loop unless we update struct
 			}
 		})
+	}
+}
+
+func TestEditTierProgress(t *testing.T) {
+	policy := BoundedSizeTieredPolicy{Threshold: 3}
+	const gib = 1 << 30
+	for _, size := range []int64{gib + 1, 3 * gib, 1<<63 - 1} {
+		task := policy.Pick([]SegmentStats{{ID: 3, Size: gib}, {ID: 1, Size: size}, {ID: 2, Size: gib}})
+		require.NotNil(t, task)
+		require.Equal(t, []model.SegmentID{2, 3}, task.Segments)
+		require.Equal(t, 4, task.TargetLevel)
 	}
 }

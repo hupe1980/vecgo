@@ -1,26 +1,14 @@
 package engine
 
 import (
-	"slices"
-
 	"github.com/hupe1980/vecgo/metadata"
 	"github.com/hupe1980/vecgo/model"
 )
 
-func combineFilters(a, b *metadata.FilterSet) *metadata.FilterSet {
-	if a == nil {
-		return b
-	}
-	if b == nil {
-		return a
-	}
-	return metadata.NewFilterSet(slices.Concat(a.Filters, b.Filters)...)
-}
-
 // WithFilter adds predicates to the search conjunction.
 func WithFilter(filter *metadata.FilterSet) func(*model.SearchOptions) {
 	return func(opts *model.SearchOptions) {
-		opts.Filter = combineFilters(opts.Filter, filter)
+		opts.Filter = opts.Filter.And(filter)
 	}
 }
 

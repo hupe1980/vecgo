@@ -1,13 +1,17 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hupe1980/vecgo/blobstore"
 	"github.com/hupe1980/vecgo/distance"
@@ -239,8 +243,8 @@ func TestVerifiedCompaction(t *testing.T) {
 
 type recoveryMeter struct {
 	blobstore.BlobStore
-	ranges, reads int
-	bytes         int64
+	ranges, reads     int
+	bytes, pointBytes int64
 }
 type measuredBlob struct {
 	blobstore.Blob
@@ -256,6 +260,7 @@ func (s *recoveryMeter) Open(ctx context.Context, key string) (blobstore.Blob, e
 }
 func (b measuredBlob) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
 	b.meter.reads++
+	b.meter.pointBytes += int64(len(p))
 	return b.Blob.ReadAt(ctx, p, off)
 }
 func (b measuredBlob) ReadRange(ctx context.Context, off, n int64) (io.ReadCloser, error) {
@@ -348,7 +353,269 @@ func TestVerifyCounters(t *testing.T) {
 	db.lsn.Store(10)
 	db.manifest.NextSegmentID = math.MaxUint64
 	_, err = db.Insert(ctx, []float32{2, 3}, nil, nil)
-	require.NoError(t, err)
-	require.ErrorIs(t, db.Commit(ctx), ErrIDExhausted)
+	require.ErrorIs(t, err, ErrIDExhausted)
+	require.NoError(t, db.Commit(ctx))
 	require.ErrorIs(t, db.Compact([]model.SegmentID{f.info.ID}, 1), ErrIDExhausted)
+}
+
+// A successful source checksum must not let a damaged cache hit become
+// the input to a newly checksummed graph.
+func TestDiskCompaction(t *testing.T) {
+	f := recovery(t, true, true)
+	ctx := t.Context()
+	raw := f.read(t, f.info.Path)
+	h, err := diskann.DecodeHeader(raw)
+	require.NoError(t, err)
+	db, err := f.open(WithBlockCacheSize(0), WithDiskANNThreshold(1))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	require.Eventually(t, func() bool {
+		_, err := db.Get(ctx, 3, VectorField)
+		hits, _ := db.CacheStats()
+		return err == nil && hits > 0
+	}, 3*time.Second, time.Millisecond)
+	loc, ok := db.pkIndex.Get(3)
+	require.True(t, ok)
+	offset := h.VectorOffset + 4*uint64(h.Dim)*uint64(loc.RowID)
+	files, err := filepath.Glob(filepath.Join(db.cacheRoot, "block-*"))
+	require.NoError(t, err)
+	var edited bool
+	for _, path := range files {
+		block, err := os.ReadFile(path)
+		require.NoError(t, err)
+		if bytes.Equal(raw, block) {
+			binary.LittleEndian.PutUint32(block[offset:], math.Float32bits(19))
+			require.NoError(t, os.WriteFile(path, block, 0600))
+			edited = true
+		}
+	}
+	require.True(t, edited)
+	require.NoError(t, db.Compact([]model.SegmentID{f.info.ID}, 1))
+	require.NoError(t, db.Close())
+	rd, err := f.open(WithVerification())
+	require.NoError(t, err)
+	defer rd.Close()
+	rec, err := rd.Get(ctx, 3)
+	require.NoError(t, err)
+	require.Equal(t, []float32{3, 2}, rec.Vector)
+	require.Equal(t, "teal", string(rec.Payload))
+}
+
+type stageStore struct {
+	blobstore.BlobStore
+	damage      string
+	cancelAfter string
+	cancel      context.CancelFunc
+	writes      int
+}
+
+func (s *stageStore) Put(ctx context.Context, key string, data []byte) error {
+	s.writes++
+	if s.damage != "" && strings.HasSuffix(key, s.damage) {
+		data = bytes.Clone(data)
+		data[len(data)-1] ^= 1
+	}
+	err := s.BlobStore.Put(ctx, key, data)
+	if err == nil && s.cancel != nil && (strings.HasSuffix(key, s.cancelAfter) || strings.HasPrefix(key, s.cancelAfter)) {
+		s.cancel()
+	}
+	return err
+}
+
+func TestStageVerification(t *testing.T) {
+	for _, suffix := range []string{".bin", ".payload"} {
+		t.Run(suffix, func(t *testing.T) {
+			f := recovery(t, true, false)
+			ctx := t.Context()
+			head := f.read(t, "CURRENT")
+			store := &stageStore{BlobStore: f.store, damage: suffix}
+			db, err := OpenRemote(ctx, store, WithVerification(), WithDiskANNThreshold(1))
+			require.NoError(t, err)
+			defer db.Close()
+			id, err := db.Insert(ctx, []float32{6, 2}, nil, []byte("cyan"))
+			require.NoError(t, err)
+			write := func() error {
+				if suffix == ".bin" {
+					return db.Compact([]model.SegmentID{f.info.ID}, 1)
+				}
+				return db.Commit(ctx)
+			}
+			require.ErrorIs(t, write(), ErrCorrupt)
+			require.Equal(t, head, f.read(t, "CURRENT"))
+			require.Equal(t, f.version, db.Stats().ManifestID)
+			rec, err := db.Get(ctx, id)
+			require.NoError(t, err)
+			require.Equal(t, "cyan", string(rec.Payload))
+			store.damage = ""
+			require.NoError(t, write())
+			require.NoError(t, db.Commit(ctx))
+			require.NoError(t, db.Close())
+			rd, err := f.open(WithVerification())
+			require.NoError(t, err)
+			defer rd.Close()
+			for k, want := range map[model.ID]string{3: "teal", id: "cyan"} {
+				rec, err := rd.Get(ctx, k)
+				require.NoError(t, err)
+				require.Equal(t, want, string(rec.Payload))
+			}
+		})
+	}
+}
+
+func TestStageCancellation(t *testing.T) {
+	for index, key := range []string{".bin", ".payload", "MANIFEST-", "CURRENT"} {
+		t.Run(key, func(t *testing.T) {
+			f := recovery(t, true, false)
+			head := f.read(t, "CURRENT")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			store := &stageStore{BlobStore: f.store, cancelAfter: key, cancel: cancel}
+			db, err := OpenRemote(ctx, store, WithVerification())
+			require.NoError(t, err)
+			defer db.Close()
+			id, err := db.Insert(ctx, []float32{6, 2}, nil, []byte("cyan"))
+			require.NoError(t, err)
+			err = db.Commit(ctx)
+			require.Equal(t, index+1, store.writes)
+			if key == "CURRENT" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, context.Canceled)
+				require.NotErrorIs(t, err, ErrPublicationUnknown)
+				require.Equal(t, head, f.read(t, "CURRENT"))
+				store.cancel = nil
+				require.NoError(t, db.Commit(t.Context()))
+			}
+			require.NoError(t, db.Close())
+			rd, err := f.open(WithVerification())
+			require.NoError(t, err)
+			defer rd.Close()
+			rec, err := rd.Get(t.Context(), id)
+			require.NoError(t, err)
+			require.Equal(t, "cyan", string(rec.Payload))
+		})
+	}
+}
+
+type shortKeys struct{ segment.Segment }
+
+func (shortKeys) RowCount() uint32 { return 4097 }
+func (shortKeys) FetchIDs(_ context.Context, rows []uint32, dst []model.ID) error {
+	for i, row := range rows {
+		if row < 4096 {
+			dst[i] = model.ID(row + 1)
+		}
+	}
+	return nil
+}
+
+type badRow struct {
+	segment.Segment
+	row uint32
+	vec []float32
+}
+
+func (s badRow) Iterate(_ context.Context, yield func(uint32, model.ID, []float32, metadata.Document, []byte) error) error {
+	return yield(s.row, 1, s.vec, nil, nil)
+}
+
+func TestStageSelection(t *testing.T) {
+	ctx := t.Context()
+	seen := 0
+	err := walkIDs(ctx, shortKeys{}, manifest.SegmentInfo{MinID: 1, MaxID: 4096}, func(uint32, model.ID) error { seen++; return nil })
+	require.ErrorIs(t, err, ErrCorrupt)
+	require.Equal(t, 4096, seen)
+	e, store := retainedFixture(t)
+	before, err := store.List(ctx, "")
+	require.NoError(t, err)
+	base := e.current.Load().segments[3].Segment
+	for _, s := range []badRow{{base, 1, []float32{1}}, {base, 0, []float32{float32(math.NaN())}}, {base, 0, []float32{math.MaxFloat32}}, {base, 0, nil}} {
+		out, err := e.buildSegment(ctx, 12, 1, []segment.Segment{s}, map[model.SegmentID][]uint32{})
+		require.ErrorIs(t, err, ErrCorrupt)
+		require.Nil(t, out)
+	}
+	after, err := store.List(ctx, "")
+	require.NoError(t, err)
+	require.ElementsMatch(t, before, after)
+}
+
+func TestStageReadCost(t *testing.T) {
+	for _, verify := range []bool{false, true} {
+		meter := &recoveryMeter{BlobStore: blobstore.NewMemoryStore()}
+		opts := []Option{WithDimension(2), WithMetric(distance.MetricL2), WithDiskCacheSize(0), WithBlockCacheSize(0)}
+		if verify {
+			opts = append(opts, WithVerification())
+		}
+		db, err := OpenRemote(t.Context(), meter, opts...)
+		require.NoError(t, err)
+		defer db.Close()
+		const size = 128 << 10
+		_, err = db.Insert(t.Context(), []float32{1, 2}, nil, make([]byte, size))
+		require.NoError(t, err)
+		require.NoError(t, db.Commit(t.Context()))
+		want := db.SegmentInfo()[0].Size
+		if !verify {
+			want -= size
+		}
+		require.Equal(t, want, meter.bytes)
+		require.Equal(t, 2, meter.ranges)
+		require.Zero(t, meter.reads)
+		t.Logf("verify=%t ranges=%d bytes=%d", verify, meter.ranges, meter.bytes)
+		require.NoError(t, db.Close())
+	}
+}
+
+type stageReadStore struct {
+	blobstore.BlobStore
+	fail error
+	open int
+}
+type stageReadBlob struct {
+	blobstore.Blob
+	store *stageReadStore
+}
+
+func (s *stageReadStore) Open(ctx context.Context, key string) (blobstore.Blob, error) {
+	b, err := s.BlobStore.Open(ctx, key)
+	if err == nil && strings.HasPrefix(key, "segment_") && s.fail != nil {
+		s.open++
+		return stageReadBlob{b, s}, nil
+	}
+	return b, err
+}
+func (b stageReadBlob) ReadRange(context.Context, int64, int64) (io.ReadCloser, error) {
+	return nil, b.store.fail
+}
+func (b stageReadBlob) Close() error {
+	b.store.open--
+	return b.Blob.Close()
+}
+
+func TestStageReadFailure(t *testing.T) {
+	f := recovery(t, true, false)
+	ctx := t.Context()
+	head := f.read(t, "CURRENT")
+	store := &stageReadStore{BlobStore: f.store}
+	db, err := OpenRemote(ctx, store, WithVerification())
+	require.NoError(t, err)
+	defer db.Close()
+	id, err := db.Insert(ctx, []float32{6, 2}, nil, []byte("cyan"))
+	require.NoError(t, err)
+	for _, failure := range []error{context.Canceled, io.ErrClosedPipe} {
+		store.fail = failure
+		err = db.Commit(ctx)
+		require.ErrorIs(t, err, failure)
+		require.NotErrorIs(t, err, ErrPublicationUnknown)
+		require.Zero(t, store.open)
+		require.Equal(t, head, f.read(t, "CURRENT"))
+	}
+	store.fail = nil
+	require.NoError(t, db.Commit(ctx))
+	require.NoError(t, db.Close())
+	rd, err := f.open(WithVerification())
+	require.NoError(t, err)
+	defer rd.Close()
+	rec, err := rd.Get(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, "cyan", string(rec.Payload))
 }

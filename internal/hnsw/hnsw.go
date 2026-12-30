@@ -447,6 +447,12 @@ func (h *HNSW) addConnectionPrune(s *searcher.Searcher, scratch *scratch, g *gra
 	return h.setConnections(g, sourceID, level, finalConns)
 }
 
+// NextOrdinal includes gaps left by failed allocations. A caller using it
+// for admission must serialize inserts until the allocation completes.
+func (h *HNSW) NextOrdinal() uint32 {
+	return h.currentGraph.Load().nextIDAtomic.Load()
+}
+
 // AllocateID returns a new ID.
 func (h *HNSW) AllocateID() model.RowID {
 	return h.allocateID(h.currentGraph.Load())
@@ -1232,37 +1238,10 @@ func (h *HNSW) knnSearchInternal(q []float32, k int, opts *SearchOptions, buf *[
 
 	dist := h.distanceTo(q)
 
-	// Optimization: Hybrid Filtered Search
-	// If the filter exposes a bitmap and selectivity is low, scan the bitmap directly.
-	if opts != nil && opts.Filter != nil {
-		if bm, ok := opts.Filter.(segment.Bitmap); ok {
-			g := h.currentGraph.Load()
-			if g != nil {
-				total := g.countAtomic.Load()
-				card := bm.Cardinality()
-
-				// Heuristic: If match count is small (< 2% or < 2000), brute force the bitmap.
-				// Traversing HNSW for very sparse targets is wasteful.
-				const (
-					selectivityThreshold = 0.02
-					absoluteThreshold    = 2000
-				)
-
-				if total > 0 && (float64(card) < float64(total)*selectivityThreshold || card < absoluteThreshold) {
-					if err := h.searchBitmap(s, k, bm, &dist); err != nil {
-						return err
-					}
-					goto extractResults
-				}
-			}
-		}
-	}
-
 	if err := h.searchExecute(s, k, opts, &dist); err != nil {
 		return err
 	}
 
-extractResults:
 	// Extract results from s.Candidates to buf
 	results := s.Candidates
 	// MaxHeap pops worst first, so we need to pop (Len-k) items first
@@ -1325,7 +1304,7 @@ func (h *HNSW) searchExecute(s *searcher.Searcher, k int, opts *SearchOptions, d
 		s.Visited.EnsureCapacity(graphSize)
 	}
 
-	ef := h.determineEF(k, opts, g.countAtomic.Load())
+	ef := h.determineEF(k, opts)
 
 	// Reserve only what this shard could visit. The frontier can grow
 	// as closer neighbors are discovered.
@@ -1366,37 +1345,10 @@ func (h *HNSW) prepareQuery(s *searcher.Searcher, q []float32) ([]float32, error
 	return q, nil
 }
 
-func (h *HNSW) determineEF(k int, opts *SearchOptions, totalCount int64) int {
+func (h *HNSW) determineEF(k int, opts *SearchOptions) int {
 	ef := h.opts.EF
 	if opts != nil && opts.EFSearch > 0 {
 		ef = opts.EFSearch
-	}
-
-	// Dynamic EF expansion for filtered search.
-	// We expand ef inversely proportional to selectivity to ensure we find enough matching candidates.
-	// ef' = ef / p, where p = card/total.
-	// But we rely on brute-force fallback for p < 0.02, so p >= 0.02.
-	// Max expansion factor is 50x.
-	if opts != nil && opts.Filter != nil {
-		if bm, ok := opts.Filter.(segment.Bitmap); ok && totalCount > 0 {
-			card := bm.Cardinality()
-			if card > 0 && card < uint64(totalCount) {
-				// Use floating point math for precision
-				selectivity := float64(card) / float64(totalCount)
-				if selectivity > 0 {
-					expanded := float64(ef) / selectivity
-
-					// Clamp to avoid excessive expansion that could hurt latency/memory
-					// Just in case selectivity is extremely low but somehow we didn't take the brute-force path.
-					// (The brute-force path threshold is defined in KNNSearchWithBuffer, but KNNSearchStream relies on this too)
-					const maxExpansion = 20000
-					if expanded > maxExpansion {
-						expanded = maxExpansion
-					}
-					ef = int(expanded)
-				}
-			}
-		}
 	}
 
 	if ef < k {
@@ -1684,31 +1636,4 @@ func newDistanceFunc(metric distance.Metric) (distance.Func, error) {
 	default:
 		return nil, fmt.Errorf("unsupported metric: %v", metric)
 	}
-}
-
-// searchBitmap performs a brute-force search over the IDs in the bitmap.
-// This is used for highly selective filters where graph traversal is inefficient.
-func (h *HNSW) searchBitmap(s *searcher.Searcher, k int, bm segment.Bitmap, dist *queryDistance) error {
-	s.Candidates.Reset()
-
-	g := h.currentGraph.Load()
-	if g == nil {
-		return fmt.Errorf("hnsw graph is nil")
-	}
-
-	bm.ForEach(func(idU32 uint32) bool {
-		// Check tombstones (must check if deleted)
-		if g.tombstones.Test(idU32) {
-			return true
-		}
-
-		id := model.RowID(idU32)
-		score := dist.at(id)
-
-		// Use TryPushBounded for O(log k) bounded push
-		s.Candidates.TryPushBounded(searcher.PriorityQueueItem{Node: id, Distance: score}, k)
-		return true
-	})
-
-	return nil
 }

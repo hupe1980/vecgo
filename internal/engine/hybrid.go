@@ -20,7 +20,7 @@ func (e *Engine) HybridSearch(ctx context.Context, q []float32, text string, k, 
 	if err != nil {
 		return nil, err
 	}
-	defer func() { e.metrics.OnSearch(time.Since(start), "hybrid", o.K, len(rows), err) }()
+	defer func() { e.reportSearch(start, o, "hybrid", len(rows), err) }()
 	if rrfK < 0 {
 		return nil, fmt.Errorf("%w: negative rank constant", ErrInvalidArgument)
 	}
@@ -31,13 +31,6 @@ func (e *Engine) HybridSearch(ctx context.Context, q []float32, text string, k, 
 	defer view.release()
 	if err := e.checkText(); err != nil {
 		return nil, err
-	}
-	if o.Stats != nil {
-		defer func() {
-			o.Stats.TotalDurationMicros = time.Since(start).Microseconds()
-			o.Stats.CandidatesReturned = len(rows)
-			o.Stats.Strategy = "hybrid"
-		}()
 	}
 	// A plug-in can reuse the caller's filter during the lexical search.
 	o.Filter = o.Filter.Clone()

@@ -66,22 +66,45 @@ func (e *Engine) Insert(ctx context.Context, vec []float32, doc metadata.Documen
 	if err = e.writable(ctx); err != nil {
 		return 0, err
 	}
-	if err = e.validateRecord(vec, doc); err != nil {
+	return e.insert(ctx, 0, vec, doc, payload)
+}
+
+// Replace uses the live original as a precondition. A concurrent edit of the
+// same ID cannot silently replace a newer edition.
+func (e *Engine) Replace(ctx context.Context, old model.ID, vec []float32, doc metadata.Document, payload []byte) (model.ID, error) {
+	if err := e.writable(ctx); err != nil {
+		return 0, err
+	}
+	if old == 0 {
+		return 0, fmt.Errorf("%w: expected a positive record ID", ErrInvalidArgument)
+	}
+	return e.insert(ctx, old, vec, doc, payload)
+}
+
+func (e *Engine) insert(ctx context.Context, old model.ID, vec []float32, doc metadata.Document, payload []byte) (model.ID, error) {
+	if err := e.validateRecord(vec, doc); err != nil {
 		return 0, err
 	}
 	e.mu.Lock()
 	defer e.finishWrite()
-	if err = e.writable(ctx); err != nil {
+	if err := e.writable(ctx); err != nil {
 		return 0, err
 	}
-	return e.insertLocked(ctx, vec, doc, payload)
+	if old != 0 && e.lexicalErr != nil {
+		return 0, e.lexicalErr
+	}
+	return e.insertLocked(ctx, vec, doc, payload, old)
+}
+
+// An edit needs a sequence number and must leave room to publish it.
+func (e *Engine) canEdit() bool {
+	return e.lsn.Load() < math.MaxUint64-1 && e.manifest.ID < math.MaxUint64
 }
 
 // All callers hold the writer lock. Check the entire range before
 // advancing the watermark, including for parallel imports.
 func (e *Engine) reserveIDs(n uint64) (model.ID, error) {
-	// Leave one sequence number for publishing the completed prefix.
-	if n > ^uint64(0)-e.lastID || e.lsn.Load() >= math.MaxUint64-1 {
+	if n > math.MaxUint64-e.lastID || !e.canEdit() || e.nextSegmentID() == math.MaxUint64 {
 		return 0, ErrIDExhausted
 	}
 	first := e.lastID + 1
@@ -89,7 +112,16 @@ func (e *Engine) reserveIDs(n uint64) (model.ID, error) {
 	return model.ID(first), nil
 }
 
-func (e *Engine) insertLocked(ctx context.Context, vec []float32, doc metadata.Document, payload []byte) (model.ID, error) {
+// A nonzero old ID makes this a conditional replacement. Staging and
+// retirement share one sequence so a final sequence remains for commit.
+func (e *Engine) insertLocked(ctx context.Context, vec []float32, doc metadata.Document, payload []byte, old model.ID) (model.ID, error) {
+	var prev model.Location
+	if old != 0 {
+		var ok bool
+		if prev, ok = e.pkIndex.Get(old); !ok {
+			return 0, fmt.Errorf("%w: id %d", ErrNotFound, old)
+		}
+	}
 	active := e.current.Load().active
 	id, err := e.reserveIDs(1)
 	if err != nil {
@@ -99,14 +131,31 @@ func (e *Engine) insertLocked(ctx context.Context, vec []float32, doc metadata.D
 	if err != nil {
 		return 0, err
 	}
-	lsn := e.lsn.Add(1)
+	e.lsn.Add(1)
 	if e.lexicalIndex != nil {
-		if err := e.indexText(id, doc[e.lexicalField].StringValue()); err != nil {
-			e.tombstones[active.ID()].MarkDeleted(uint32(row), lsn)
-			return 0, err
+		text := doc[e.lexicalField].StringValue()
+		err = e.indexText(id, text)
+		if err == nil && old != 0 {
+			// Successful deletion is irreversible. Do not observe a later cancellation.
+			err = ctx.Err()
+			if err == nil {
+				err = e.deleteText(old)
+			}
+			if err != nil && text != "" {
+				err = errors.Join(err, e.deleteText(id))
+			}
 		}
+	} else if old != 0 {
+		err = ctx.Err()
+	}
+	if err != nil {
+		e.markDeleted(active.ID(), uint32(row))
+		return 0, err
 	}
 	e.pkIndex.Upsert(id, model.Location{SegmentID: active.ID(), RowID: row})
+	if old != 0 {
+		e.retire(old, prev)
+	}
 	return id, nil
 }
 
@@ -162,7 +211,7 @@ func (e *Engine) insertMany(ctx context.Context, vectors [][]float32, mds []meta
 		ids[i] = first + model.ID(i)
 	}
 	rows, err := active.InsertBatch(ctx, ids, vectors, mds, payloads, deferred)
-	lsn := e.lsn.Add(1)
+	e.lsn.Add(1)
 	indexed := 0
 	var texts []string
 	if err == nil && e.lexicalIndex != nil {
@@ -200,7 +249,7 @@ func (e *Engine) insertMany(ctx context.Context, vectors [][]float32, mds []meta
 		// before making the table available for queries or a subsequent flush.
 		for i, row := range rows {
 			if key, ok := active.GetID(ctx, uint32(row)); ok && key == ids[i] {
-				e.tombstones[active.ID()].MarkDeleted(uint32(row), lsn)
+				e.markDeleted(active.ID(), uint32(row))
 			}
 		}
 		return nil, err
@@ -248,7 +297,7 @@ func (e *Engine) deleteLocked(id model.ID) error {
 	if !exists {
 		return nil
 	}
-	if e.lsn.Load() >= math.MaxUint64-1 {
+	if !e.canEdit() {
 		return ErrIDExhausted
 	}
 	if e.lexicalIndex != nil {
@@ -256,9 +305,13 @@ func (e *Engine) deleteLocked(id model.ID) error {
 			return err
 		}
 	}
-	lsn := e.lsn.Add(1)
-	e.tombstones[loc.SegmentID].MarkDeleted(uint32(loc.RowID), lsn)
+	e.lsn.Add(1)
+	e.retire(id, loc)
+	return nil
+}
+
+func (e *Engine) retire(id model.ID, loc model.Location) {
+	e.markDeleted(loc.SegmentID, uint32(loc.RowID))
 	e.pkIndex.Delete(id)
 	e.dirtyDeletes = true
-	return nil
 }

@@ -85,3 +85,48 @@ func TestDiskCacheWriteLifetime(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, files, 1)
 }
+
+func TestDiskIntegrity(t *testing.T) {
+	c := newDisk(t, t.TempDir())
+	key := CacheKey{Handle: 1}
+	for _, damage := range []string{"fake", "x", "longer"} {
+		c.Set(t.Context(), key, []byte("real"))
+		c.wg.Wait()
+		path := c.items[key].Value.(diskBlock).path
+		require.NoError(t, os.WriteFile(path, []byte(damage), 0600))
+		got, ok := c.Get(t.Context(), key)
+		require.False(t, ok)
+		require.Nil(t, got)
+		require.NoFileExists(t, path)
+		require.Zero(t, c.currentSize)
+	}
+	c.Set(t.Context(), key, []byte("real"))
+	c.wg.Wait()
+	got, ok := c.Get(t.Context(), key)
+	require.True(t, ok)
+	require.Equal(t, "real", string(got))
+}
+
+func BenchmarkDiskHit(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{{"64KiB", 64 << 10}, {"4MiB", 4 << 20}} {
+		b.Run(tc.name, func(b *testing.B) {
+			size := tc.size
+			c, err := NewDiskBlockCache(DiskCacheConfig{RootDir: b.TempDir(), MaxSizeBytes: int64(size)})
+			require.NoError(b, err)
+			defer c.Close()
+			key := CacheKey{Handle: 1}
+			c.Set(b.Context(), key, make([]byte, size))
+			c.wg.Wait()
+			b.SetBytes(int64(size))
+			b.ReportAllocs()
+			for b.Loop() {
+				if data, ok := c.Get(b.Context(), key); !ok || len(data) != size {
+					b.Fatal("expected a full disk hit")
+				}
+			}
+		})
+	}
+}

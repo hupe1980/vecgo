@@ -281,3 +281,28 @@ func TestGraphPayloadMismatch(t *testing.T) {
 	_, err = OpenRemote(ctx, s, WithVersion(m.ID))
 	require.ErrorIs(t, err, ErrCorrupt)
 }
+
+func TestStableLocalIndex(t *testing.T) {
+	ctx := t.Context()
+	home, other := t.TempDir(), t.TempDir()
+	t.Chdir(home)
+	db, err := OpenLocal(ctx, "index", WithDimension(1), WithMetric(distance.MetricL2))
+	require.NoError(t, err)
+	defer db.Close()
+	_, err = db.Insert(ctx, []float32{1}, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, db.Commit(ctx))
+	t.Chdir(other)
+	id, err := db.Insert(ctx, []float32{2}, nil, []byte("second"))
+	require.NoError(t, err)
+	require.NoError(t, db.Commit(ctx))
+	require.NoError(t, db.Close())
+	require.NoDirExists(t, "index")
+	t.Chdir(home)
+	rd, err := OpenLocal(ctx, "index", ReadOnly(), WithVerification())
+	require.NoError(t, err)
+	defer rd.Close()
+	rec, err := rd.Get(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, "second", string(rec.Payload))
+}

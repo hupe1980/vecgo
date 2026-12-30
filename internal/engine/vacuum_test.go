@@ -3,6 +3,8 @@ package engine
 import (
 	"context"
 	"errors"
+	"io"
+	"slices"
 	"testing"
 	"time"
 
@@ -24,6 +26,9 @@ type inventoryStore struct {
 
 func (s *inventoryStore) List(ctx context.Context, prefix string) ([]string, error) {
 	names, err := s.faultStore.List(ctx, prefix)
+	if prefix == "MANIFEST-" && (s.fault == "omit" || s.fault == "ambiguous") {
+		names = slices.DeleteFunc(names, func(key string) bool { return key == "MANIFEST-000001.bin" })
+	}
 	if prefix == "MANIFEST-" && s.fault == "duplicate" {
 		names = append(names, "MANIFEST-000002.bin")
 	}
@@ -356,4 +361,47 @@ func TestVacuumSharedPayloadConflict(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, names, "segment_1.payload")
 	require.Contains(t, names, "MANIFEST-000001.bin")
+}
+
+func TestInventoryGap(t *testing.T) {
+	for _, fault := range []string{"omit", "ambiguous"} {
+		t.Run(fault, func(t *testing.T) {
+			db, s := vacuumFixture(t)
+			ctx := t.Context()
+			s.fault = fault
+			want := ErrCorrupt
+			if fault == "ambiguous" {
+				want = io.ErrClosedPipe
+			}
+			before := s.writes
+			preview, err := db.PreviewVacuum(ctx, RetentionPolicy{KeepVersions: 2})
+			require.ErrorIs(t, err, want)
+			require.Empty(t, preview.Versions)
+			require.Empty(t, preview.Files)
+			require.ErrorIs(t, db.Vacuum(ctx), want)
+			require.Equal(t, before, s.writes)
+			s.fault = ""
+			reader, err := OpenRemote(ctx, s, WithVersion(1), WithVerification())
+			require.NoError(t, err)
+			rec, err := reader.Get(ctx, 1)
+			require.NoError(t, err)
+			require.Equal(t, "original", string(rec.Payload))
+			require.NoError(t, reader.Close())
+			require.NoError(t, db.Vacuum(ctx))
+			require.NoError(t, db.Vacuum(ctx))
+			reader, err = OpenRemote(ctx, s, ReadOnly(), WithVerification())
+			require.NoError(t, err)
+			defer reader.Close()
+			rec, err = reader.Get(ctx, 1)
+			require.NoError(t, err)
+			require.Equal(t, "original", string(rec.Payload))
+		})
+	}
+}
+
+func (s *inventoryStore) Open(ctx context.Context, key string) (blobstore.Blob, error) {
+	if key == "MANIFEST-000001.bin" && s.fault == "ambiguous" {
+		return nil, errors.Join(blobstore.ErrNotFound, io.ErrClosedPipe)
+	}
+	return s.faultStore.Open(ctx, key)
 }

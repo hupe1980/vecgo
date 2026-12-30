@@ -7,5 +7,8 @@
 //		metadata.Filter{Key: "price", Operator: metadata.OpLessThan, Value: metadata.Int(100)},
 //	)
 //
-// Pass the set to vecgo.WithFilter for vector or hybrid search.
+// NewFilterSet copies the operands. Reuse the set with vecgo.WithFilter
+// for ranked searches or vecgo.WithScanFilter for a scan. OpIn compares the
+// whole field to each alternative. An empty list of alternatives matches
+// nothing. An empty set of conditions matches everything.
 package metadata

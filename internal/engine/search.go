@@ -44,10 +44,24 @@ func searchOptions(k int, opts []func(*model.SearchOptions)) (model.SearchOption
 		return o, fmt.Errorf("%w: %w", ErrInvalidArgument, err)
 	}
 	o.K = k
-	if o.Filter != nil && len(o.Filter.Filters) == 0 {
+	if o.Filter.Len() == 0 {
 		o.Filter = nil
 	}
 	return o, nil
+}
+
+func (e *Engine) reportSearch(start time.Time, o model.SearchOptions, strategy string, n int, err error) {
+	elapsed := time.Since(start)
+	if st := o.Stats; st != nil {
+		if err != nil {
+			*st = model.QueryStats{}
+		} else {
+			st.TotalDurationMicros = elapsed.Microseconds()
+			st.Strategy = strategy
+			st.CandidatesReturned = n
+		}
+	}
+	e.metrics.OnSearch(elapsed, strategy, o.K, n, err)
 }
 
 // Search returns owned candidates in best-first order.
@@ -62,14 +76,7 @@ func (e *Engine) Search(ctx context.Context, q []float32, k int, opts ...func(*m
 func (e *Engine) search(ctx context.Context, q []float32, o model.SearchOptions, threshold *float32) (out []model.Candidate, err error) {
 	start := time.Now()
 	strategy := ""
-	defer func() {
-		if o.Stats != nil {
-			o.Stats.TotalDurationMicros = time.Since(start).Microseconds()
-			o.Stats.CandidatesReturned = len(out)
-			o.Stats.Strategy = strategy
-		}
-		e.metrics.OnSearch(time.Since(start), strategy, o.K, len(out), err)
-	}()
+	defer func() { e.reportSearch(start, o, strategy, len(out), err) }()
 	view, err := e.beginRead(ctx)
 	if err != nil {
 		return nil, err
@@ -98,13 +105,28 @@ func (e *Engine) SearchIter(ctx context.Context, q []float32, k int, opts ...fun
 	}
 }
 
-// rank uses one visibility boundary and compares full scores across segments.
-func (view *readView) rank(ctx context.Context, q []float32, o model.SearchOptions, threshold *float32, strategy *string) ([]model.Candidate, error) {
-	e := view.engine
+func (e *Engine) prepareQuery(ctx context.Context, q []float32) ([]float32, error) {
 	if err := e.validateVector(q); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if e.metric == distance.MetricCosine {
+		var ok bool
+		q, ok = distance.NormalizeL2Copy(q)
+		if !ok {
+			return nil, fmt.Errorf("%w: zero cosine query", ErrInvalidArgument)
+		}
+	}
+	return q, nil
+}
+
+// rank uses one visibility boundary and compares full scores across segments.
+func (view *readView) rank(ctx context.Context, q []float32, o model.SearchOptions, threshold *float32, strategy *string) ([]model.Candidate, error) {
+	e := view.engine
+	q, err := e.prepareQuery(ctx, q)
+	if err != nil {
 		return nil, err
 	}
 	live := e.pkIndex.Count()
@@ -112,12 +134,6 @@ func (view *readView) rank(ctx context.Context, q []float32, o model.SearchOptio
 	if k == 0 {
 		*strategy = "empty"
 		return nil, nil
-	}
-	if e.metric == distance.MetricCosine {
-		q = slices.Clone(q)
-		if !distance.NormalizeL2InPlace(q) {
-			return nil, fmt.Errorf("%w: zero cosine query", ErrInvalidArgument)
-		}
 	}
 	o.NProbes = min(o.NProbes, live)
 	pool := int(min(float64(live), math.Ceil(float64(k)*float64(o.RefineFactor))))
@@ -137,12 +153,17 @@ func (view *readView) rank(ctx context.Context, q []float32, o model.SearchOptio
 			return err
 		}
 		rows := seg.RowCount()
-		if rows == 0 {
+		deleted := e.tombstones[seg.ID()]
+		retired := uint32(deleted.size())
+		if retired > rows {
+			return ErrCorrupt
+		}
+		if retired == rows {
 			return nil
 		}
 		var filter segment.Filter
-		if t := e.tombstones[seg.ID()]; t != nil {
-			filter = e.acquireTombstoneFilter(t, e.lsn.Load())
+		if retired > 0 {
+			filter = deleted
 		}
 		local := o
 		kind, reason := "flat", ""
@@ -202,14 +223,10 @@ func (view *readView) rank(ctx context.Context, q []float32, o model.SearchOptio
 		if err != nil || o.Stats == nil {
 			return err
 		}
-		encoding := "None"
-		if enc, ok := seg.(interface{ Encoding() string }); ok {
-			encoding = enc.Encoding()
-		}
 		stats := o.Stats
 		stats.SegmentsSearched++
 		stats.SegmentStats = append(stats.SegmentStats, model.SegmentQueryStats{
-			SegmentID: seg.ID(), IndexType: kind, Reason: reason, Encoding: encoding, DurationMicros: time.Since(t).Microseconds(),
+			SegmentID: seg.ID(), IndexType: kind, Reason: reason, Encoding: segmentEncoding(seg), DurationMicros: time.Since(t).Microseconds(),
 			DistanceComputations: int64(s.FilterGateStats.DistanceComputations - before.DistanceComputations),
 			NodesVisited:         int64(s.FilterGateStats.NodesVisited - before.NodesVisited),
 			CandidatesFound:      s.FilterGateStats.CandidatesEvaluated - before.CandidatesEvaluated,
@@ -234,7 +251,7 @@ func (view *readView) rank(ctx context.Context, q []float32, o model.SearchOptio
 		s.Results = append(s.Results, c.ToModel())
 	}
 	for _, r := range s.Results {
-		if math.IsInf(float64(r.Score), 0) || math.IsNaN(float64(r.Score)) {
+		if !segment.ValidScore(r.Score) {
 			return nil, fmt.Errorf("%w: nonfinite score", ErrCorrupt)
 		}
 	}
@@ -249,15 +266,7 @@ func (view *readView) rank(ctx context.Context, q []float32, o model.SearchOptio
 	if err := view.materialize(ctx, s.Results, o, s); err != nil {
 		return nil, err
 	}
-	slices.SortFunc(s.Results, func(a, b model.Candidate) int {
-		if c := cmp.Compare(a.Score, b.Score); c != 0 {
-			if descending {
-				return -c
-			}
-			return c
-		}
-		return cmp.Compare(a.ID, b.ID)
-	})
+	sortScores(s.Results, descending)
 	if o.Stats != nil {
 		st := &s.FilterGateStats
 		o.Stats.MergeTimeMicros = time.Since(merge).Microseconds()
@@ -272,6 +281,25 @@ func (view *readView) rank(ctx context.Context, q []float32, o model.SearchOptio
 		return nil, err
 	}
 	return slices.Clone(s.Results), nil
+}
+
+func segmentEncoding(seg segment.Segment) string {
+	if enc, ok := seg.(interface{ Encoding() string }); ok {
+		return enc.Encoding()
+	}
+	return "None"
+}
+
+func sortScores(rows []model.Candidate, descending bool) {
+	slices.SortFunc(rows, func(a, b model.Candidate) int {
+		if c := cmp.Compare(a.Score, b.Score); c != 0 {
+			if descending {
+				return -c
+			}
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
 }
 
 func (snap *Snapshot) segment(id model.SegmentID) segment.Segment {
@@ -319,7 +347,7 @@ func rankSegment(ctx context.Context, seg segment.Segment, q []float32, k, pool 
 	}
 	s.FilterGateStats.DistanceComputations += len(refined)
 	for _, c := range refined {
-		if c.Approx || math.IsNaN(float64(c.Score)) || math.IsInf(float64(c.Score), 0) {
+		if c.Approx || !segment.ValidScore(c.Score) {
 			return fmt.Errorf("%w: invalid rerank score", ErrCorrupt)
 		}
 		winners.TryPushBounded(searcher.FromModel(c), k)
@@ -332,35 +360,51 @@ func bySegment(a, b model.Candidate) int { return cmp.Compare(a.Loc.SegmentID, b
 
 // Validate all winners together. Only the final field reads may outlive the lock.
 func (view *readView) materialize(ctx context.Context, results []model.Candidate, o model.SearchOptions, s *searcher.Searcher) error {
-	cols := s.ScratchCols[:0]
-	if o.IncludeVector {
-		cols = append(cols, "vector")
-	}
-	if o.IncludeMetadata {
-		cols = append(cols, "metadata")
-	}
-	if o.IncludePayload {
-		cols = append(cols, "payload")
-	}
 	if err := view.engine.checkLocations(results); err != nil {
 		return err
+	}
+	if len(results) == 0 || !o.IncludeVector && !o.IncludeMetadata && !o.IncludePayload {
+		return nil
+	}
+	view.detach()
+	return view.project(ctx, results, o, s)
+}
+
+// project reads pinned physical locations only. A newer writer may already
+// have retired these IDs or moved their rows to another segment.
+func (view *readView) project(ctx context.Context, results []model.Candidate, o model.SearchOptions, s *searcher.Searcher) error {
+	cols := s.ScratchCols[:0]
+	if o.IncludeVector {
+		cols = append(cols, segment.ColVector)
+	}
+	if o.IncludeMetadata {
+		cols = append(cols, segment.ColMetadata)
+	}
+	if o.IncludePayload {
+		cols = append(cols, segment.ColPayload)
 	}
 	if len(cols) == 0 || len(results) == 0 {
 		return nil
 	}
-	view.detach()
 	snap := view.snap
 	arena := segment.GetFetchArena()
 	defer segment.PutFetchArena(arena)
 	slices.SortFunc(results, bySegment)
+	limit := 256
+	if o.IncludeVector {
+		limit = vectorBatchSize(view.engine.dim)
+	}
 	for len(results) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		id := results[0].Loc.SegmentID
 		seg := snap.segment(id)
+		if seg == nil {
+			return fmt.Errorf("%w: missing segment %d", ErrCorrupt, id)
+		}
 		n := 1
-		for n < min(256, len(results)) && results[n].Loc.SegmentID == id {
+		for n < min(limit, len(results)) && results[n].Loc.SegmentID == id {
 			n++
 		}
 		rows := results[:n]
@@ -369,10 +413,7 @@ func (view *readView) materialize(ctx context.Context, results []model.Candidate
 		for _, row := range rows {
 			s.ScratchIDs = append(s.ScratchIDs, uint32(row.Loc.RowID))
 		}
-		batch, err := seg.FetchInto(ctx, s.ScratchIDs, cols, arena)
-		if err == nil {
-			err = ctx.Err()
-		}
+		batch, err := view.engine.fetchRecords(ctx, seg, s.ScratchIDs, cols, arena)
 		if err != nil {
 			return err
 		}

@@ -26,7 +26,7 @@ var (
 	// ErrBackpressure is returned when the system is under heavy load and rejects the operation.
 	ErrBackpressure = resource.ErrMemoryLimitExceeded
 
-	// ErrIDExhausted means a record, segment or sequence number would wrap.
+	// ErrIDExhausted means a record, segment, publication or sequence number would wrap.
 	ErrIDExhausted = errors.New("ID range exhausted")
 
 	// ErrNotFound is returned when a requested ID is not found.

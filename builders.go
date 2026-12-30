@@ -87,7 +87,8 @@ func (b *WriteBatch) DiscardPrefix(n int) error {
 	return nil
 }
 
-// Clear resets the batch for reuse.
+// Clear drops the queued operations for reuse. It neither undoes applied
+// writes nor securely wipes the buffers that held their data.
 func (b *WriteBatch) Clear() {
 	clear(b.ops)
 	b.ops = b.ops[:0]

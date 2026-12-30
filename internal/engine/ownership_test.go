@@ -27,7 +27,7 @@ func TestScanFilterOwnership(t *testing.T) {
 	for _, err := range db.Scan(ctx, WithScanFilter(fs)) {
 		require.NoError(t, err)
 		n++
-		clear(fs.Filters[0].Value.A)
+		*fs = *metadata.NewFilterSet(metadata.Filter{Key: "x", Operator: metadata.OpIn, Value: metadata.Array(nil)})
 	}
 	require.Equal(t, 2, n)
 }

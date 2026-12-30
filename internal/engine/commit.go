@@ -54,14 +54,14 @@ func (e *Engine) publish(ctx context.Context, next *manifest.Manifest) error {
 	return err
 }
 
-// Keep the installed manifest identical to the published one. On reopen,
-// the new active table reserves the next unused segment ID until flush.
-func (e *Engine) nextManifest() manifest.Manifest {
-	next := *e.manifest
-	if next.NextSegmentID == e.current.Load().active.ID() {
-		next.NextSegmentID++
+// On reopen the active table starts at the persisted cursor. A rotation
+// or a new compacted segment must skip that slot and leave a successor.
+func (e *Engine) nextSegmentID() model.SegmentID {
+	id := e.manifest.NextSegmentID
+	if id == e.current.Load().active.ID() && id < math.MaxUint64 {
+		id++
 	}
-	return next
+	return id
 }
 
 // Commit keeps the active table intact until all writes, including CURRENT,
@@ -98,8 +98,11 @@ func (e *Engine) CommitVersion(ctx context.Context) (version uint64, err error) 
 		e.logger.Info("Flush started", "segmentID", active.ID(), "rowCount", count)
 	}
 
-	next := e.nextManifest()
-	if e.lsn.Load() == math.MaxUint64 || count > 0 && next.NextSegmentID == math.MaxUint64 {
+	next := *e.manifest
+	if count > 0 {
+		next.NextSegmentID = e.nextSegmentID()
+	}
+	if next.ID == math.MaxUint64 || e.lsn.Load() == math.MaxUint64 || count > 0 && next.NextSegmentID == math.MaxUint64 {
 		return 0, ErrIDExhausted
 	}
 	next.Segments = slices.Clone(next.Segments)
@@ -107,7 +110,7 @@ func (e *Engine) CommitVersion(ctx context.Context) (version uint64, err error) 
 	next.MaxLSN = e.lsn.Load() + 1
 	if e.dirtyDeletes {
 		for i, info := range next.Segments {
-			next.Segments[i].Deleted = e.tombstones[info.ID].rows(next.MaxLSN)
+			next.Segments[i].Deleted = e.tombstones[info.ID].rows()
 		}
 	}
 	var out *stagedSegment
@@ -154,12 +157,11 @@ func (e *Engine) CommitVersion(ctx context.Context) (version uint64, err error) 
 func (e *Engine) install(next *manifest.Manifest, out *stagedSegment, fresh *memtable.MemTable, retired []model.SegmentID) {
 	prev := e.current.Load()
 	snap := prev.Clone()
-	lsn := e.lsn.Add(1)
+	e.lsn.Add(1)
 	if fresh != nil {
 		delete(e.tombstones, snap.active.ID())
 		snap.active.DecRef()
 		snap.active = fresh
-		e.tombstones[fresh.ID()] = NewVersionedTombstones(0)
 	}
 	for _, id := range retired {
 		snap.segments[id].DecRef()
@@ -170,16 +172,14 @@ func (e *Engine) install(next *manifest.Manifest, out *stagedSegment, fresh *mem
 		sid := out.info.ID
 		snap.segments[sid] = NewRefCountedSegment(out.seg)
 		out.seg = nil // ownership transferred to the snapshot
-		vt := NewVersionedTombstones(0)
 		for row, id := range out.ids {
 			// A delete during compaction belongs to the live view only until commit.
 			if _, ok := e.pkIndex.Get(id); !ok {
-				vt.MarkDeleted(uint32(row), lsn)
+				e.markDeleted(sid, uint32(row))
 				continue
 			}
 			e.pkIndex.Upsert(id, model.Location{SegmentID: sid, RowID: model.RowID(row)})
 		}
-		e.tombstones[sid] = vt
 	}
 	snap.RebuildSorted()
 	e.manifest = next

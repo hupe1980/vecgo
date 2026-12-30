@@ -69,7 +69,7 @@ func (e *Engine) ApplyBatch(ctx context.Context, ops []BatchOp) ([]model.ID, err
 		}
 		var err error
 		if op.Type == OpInsert {
-			ids[i], err = e.insertLocked(ctx, op.Vector, op.Metadata, op.Payload)
+			ids[i], err = e.insertLocked(ctx, op.Vector, op.Metadata, op.Payload, 0)
 		} else {
 			err = e.deleteLocked(op.ID)
 		}

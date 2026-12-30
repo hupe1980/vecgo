@@ -42,12 +42,13 @@ func (b remoteBackend) open(ctx context.Context, opts ...Option) (*engine.Engine
 	return engine.OpenRemote(ctx, b.store, opts...)
 }
 
-// Local selects a directory dedicated to one index.
+// Local selects a directory dedicated to one index. Open resolves relative
+// paths once. Keep the directory in place while the handle is in use.
 func Local(path string) Backend {
 	return localBackend(path)
 }
 
-// Remote uses a blob store and a disposable local cache.
+// Remote uses a blob store with optional memory and disk caches.
 func Remote(store blobstore.BlobStore) Backend {
 	return remoteBackend{store: store}
 }
@@ -87,7 +88,8 @@ func (db *DB) BatchInsertRecords(ctx context.Context, records []Record) ([]ID, e
 }
 
 // Vacuum removes expired versions and unreferenced segments. Coordinate
-// cleanup with readers that may still use those versions.
+// cleanup with readers that may still use those versions. Vacuum does
+// not guarantee physical erasure.
 func (db *DB) Vacuum(ctx context.Context) error {
 	return db.engine.Vacuum(ctx)
 }
@@ -160,7 +162,8 @@ var (
 // WithDiskANNThreshold sets the minimum eligible row count for L2 graph compaction.
 func WithDiskANNThreshold(rows int) Option { return engine.WithDiskANNThreshold(rows) }
 
-// WithCompactionThreshold sets the segment count that triggers size-tiered compaction.
+// WithCompactionThreshold sets the number of segments in one size tier
+// that triggers automatic selection. The default is four.
 func WithCompactionThreshold(count int) Option { return engine.WithCompactionThreshold(count) }
 
 // WithQuantization selects an encoding for compacted segments.
@@ -186,13 +189,15 @@ func Create(dim int, metric Metric) Option {
 	}
 }
 
-// WithCacheDir sets the parent directory for a remote handle’s temporary cache.
+// WithCacheDir sets the parent for a remote handle’s private disk cache.
+// It defaults to the system temporary directory. WithDiskCacheSize(0) skips it.
 func WithCacheDir(dir string) Option {
 	return engine.WithCacheDir(dir)
 }
 
 // WithVerification checks every segment and payload in the selected version
 // before Open returns. It reads entire remote objects, including deleted rows.
+// Writers also verify new segments and payloads before publishing them.
 // Use it to validate a backup in trusted storage.
 func WithVerification() Option { return engine.WithVerification() }
 
@@ -240,8 +245,8 @@ func WithoutData() SearchOption {
 	}
 }
 
-// WithStats writes execution details to stats. Give each concurrent query
-// its own destination. Use QueryStats.Explain for a readable summary.
+// WithStats records query work on success and clears stats on error.
+// Give each concurrent query its own destination. Call stats.Explain for a summary.
 func WithStats(stats *QueryStats) SearchOption {
 	return func(o *model.SearchOptions) {
 		o.Stats = (*model.QueryStats)(stats)
@@ -337,9 +342,21 @@ func WithMetricsObserver(observer MetricsObserver) Option {
 }
 
 // WithBlockCacheSize sets the remote in-memory block cache size in bytes.
-// Zero selects the default of 256 MiB.
+// The default is 256 MiB. Zero disables the memory tier.
 func WithBlockCacheSize(size int64) Option {
 	return engine.WithBlockCacheSize(size)
+}
+
+// WithDiskCacheSize sets the remote disk cache capacity in bytes.
+// The default is 10 GiB. Zero disables disk caching and directory creation.
+func WithDiskCacheSize(size int64) Option {
+	return engine.WithDiskCacheSize(size)
+}
+
+// WithCacheBlockSize sets the read block size for both remote caches in bytes.
+// Zero selects the default of 4 MiB. Smaller blocks reduce overfetch on sparse reads.
+func WithCacheBlockSize(size int64) Option {
+	return engine.WithCacheBlockSize(size)
 }
 
 // WithMemoryLimit sets the managed memory budget in bytes. The default is

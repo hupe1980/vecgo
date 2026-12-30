@@ -7,9 +7,12 @@ Use the same machine, Go version, CPU settings, dataset, predicate and projectio
 ```sh
 go test ./benchmark_test -run '^TestRecallDenominator$'
 go test ./benchmark_test -run '^$' -bench '^BenchmarkSearchPaths$' -benchmem -count=5
+go test ./benchmark_test -run '^$' -bench '^BenchmarkEditedSearch$' -cpu=1,4 -benchmem -count=5
 go test ./benchmark_test -run '^$' -bench '^BenchmarkHybridSearch$' -benchmem
 go test ./benchmark_test -run '^$' -bench '^BenchmarkScanFields$' -benchmem -count=5
 ```
+
+EditedSearch measures exact top ten over a warm flat segment of 16,384 vectors with 16 dimensions. It deletes one row, every eighth row or every other row before timing. Parallel ns/op measures elapsed time per completed search across all workers. Measure per-request latency separately.
 
 ScanFields reads a committed flat segment of 4,096 eight-dimensional records with 1 KiB payloads. Compare all records, 128 full matches and the same 128 IDs. The benchmark checks the result count each iteration.
 
@@ -20,6 +23,17 @@ Recall counts each correct ID once and divides by the full number of eligible re
 HybridSearch compares vector recall and one-based reciprocal rank fusion. Its reference uses exhaustive vector scores and the same BM25 ranking. The lexical-only measurement uses the public TextSearch path and reports hit count.
 
 To isolate BM25 scoring, run `go test ./lexical/bm25 -run '^$' -bench '^BenchmarkQueries$' -benchmem -count=5`. The 4,096-document fixture compares a common keyword, 64 repetitions, four distinct terms, sparse matches and an absent term.
+
+## Compare edits and shortlist ranking
+
+```sh
+GOMAXPROCS=2 go test ./benchmark_test -count=1 -v -run '^Test(Replace|SearchIDs)Costs$' -paired-costs
+```
+
+Run on an idle host. Each pair alternates which arm runs first. Compare the median of five paired p95 ratios and check control stability. Bytes are process allocations per call, including any background work.
+
+- Replace edits 1,000 distinct records in a 4,096-row flat index. The control applies a successful delete and insert in one ordered batch. `prepare=true` includes batch construction. Repeat with BM25. Publication time is excluded.
+- SearchIDs ranks 256 distinct IDs per query against GetMany plus caller-side top ten. Both arms use the same 1,000 requests on a warm 16,384-row L2 graph with one deletion. Check IDs and scores on every request.
 
 ## Generate persistent fixtures
 
@@ -49,10 +63,11 @@ All 10,000 records match one keyword. A range filter admits 1% or 50% of rows, e
 
 ```sh
 go test ./blobstore -run '^$' -bench '^BenchmarkCacheHit$' -benchmem -count=5
+go test ./internal/cache -run '^$' -bench '^BenchmarkDiskHit$' -benchmem -count=5
 go test -race ./blobstore -run '^TestShared'
 ```
 
-The benchmark reads 128 bytes from a warm memory block. The concurrency tests pause the first fetch and count reads below the cache. Use provider measurements for network latency.
+The first benchmark reads 128 bytes from a warm memory block. The second reads and checks a full 64 KiB or 4 MiB disk cache block. The OS may keep both files in memory. The concurrency tests pause the first fetch and count reads below the cache. Use provider measurements for network latency.
 
 ## Read a page by ID
 
@@ -81,6 +96,22 @@ GOMAXPROCS=4 go test ./benchmark_test -run '^$' -bench '^BenchmarkRemoteFirstRea
 Each iteration opens a fresh remote reader, calls GetMany for 1 KiB bodies, closes the reader and checks the results. Time and allocations cover the whole iteration. The read and byte counters isolate GetMany. The store runs in memory.
 
 The flat segment holds 6,144 rows at 384 dimensions. Stride 0 reads one ID. The other cases read 64 IDs. Stride 96 stays in one insertion shard and 95 crosses all 16. Consecutive IDs can occupy different blocks. The 64 KiB case changes both cache tiers inside the benchmark.
+
+## Measure list membership
+
+```sh
+go test ./benchmark_test -run '^$' -bench '^BenchmarkMembership$' -cpu=1 -benchmem -count=5
+```
+
+Each request builds an `OpIn` filter with 4, 32 or 256 choices. One category selects 16 of 4,096 rows. Compare time and allocation per request across the active table, a flat segment and a compacted graph. The fixture checks the tenth result.
+
+## Combine a category list with a price range
+
+```sh
+go test ./benchmark_test -run '^$' -bench '^BenchmarkCombinedFilters$' -cpu=1 -benchmem -count=5
+```
+
+The price range accepts every row. The category list admits 16 of 4,096. Compare fresh and reused filters at each list size. The final case measures an ID-only scan that rejects all rows.
 
 ## Replay a filtered workload
 

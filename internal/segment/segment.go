@@ -96,7 +96,7 @@ type Segment interface {
 	// Results are written to dst.
 	FetchIDs(ctx context.Context, rows []uint32, dst []model.ID) error
 
-	// Iterate iterates over all vectors in the segment.
+	// Iterate borrows each vector for the duration of the callback.
 	// The context is used for cancellation during long iterations.
 	Iterate(ctx context.Context, fn func(rowID uint32, id model.ID, vec []float32, md metadata.Document, payload []byte) error) error
 
@@ -110,37 +110,7 @@ type Segment interface {
 	Close() error
 }
 
-// Bitmap is an abstract, segment-local set of RowIDs.
-// It is intentionally minimal: implementations may wrap roaring-like bitmaps,
-// simple bitsets, or posting lists.
-type Bitmap interface {
-	// Contains reports whether id is present in the set.
-	Contains(id uint32) bool
-
-	// Cardinality returns the number of elements in the set.
-	Cardinality() uint64
-
-	// ForEach calls fn for each id in the set (ascending order if available).
-	// Stop early if fn returns false.
-	ForEach(fn func(id uint32) bool)
-
-	// ToArrayInto copies all elements into dst, returning the populated slice.
-	// If dst has insufficient capacity, a new slice may be allocated.
-	// This is the zero-alloc bulk extraction path.
-	ToArrayInto(dst []uint32) []uint32
-}
-
-// Filter abstracts bitmap or predicate logic.
+// Filter checks eligibility by physical row within one segment.
 type Filter interface {
-	// Matches checks if a RowID passes the filter.
 	Matches(id uint32) bool
-
-	// MatchesBatch checks a batch of RowIDs, writing results to out.
-	// Contract: len(out) must be >= len(ids); only the first len(ids) entries are written.
-	// Implementations should use vectorized comparisons where possible.
-	MatchesBatch(ids []uint32, out []bool)
-
-	// AsBitmap returns a bitmap view if the filter can be represented that way.
-	// Implementations may still expose richer types via type assertions.
-	AsBitmap() Bitmap
 }

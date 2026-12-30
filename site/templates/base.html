@@ -58,6 +58,7 @@
        "description":{{ summary | json_encode | safe }},"programmingLanguage":"Go","codeRepository":"{{ repo | safe }}",
        "inLanguage":"en","mainEntityOfPage":"{{ home | safe }}",
        "license":"https://www.apache.org/licenses/LICENSE-2.0","runtimePlatform":"Go 1.26 or newer",
+       "codeSampleType":"library","keywords":["embedded vector database","Go","BM25","hybrid search","metadata filtering"],
        "image":"{{ cover | safe }}","subjectOf":[
          {% for guide in root.pages %}{"@id":"{{ guide.permalink | safe }}#article","@type":"TechArticle","url":"{{ guide.permalink | safe }}","headline":{{ guide.title | json_encode | safe }}}{% if not loop.last %},{% endif %}{% endfor %}
        ]}

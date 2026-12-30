@@ -30,7 +30,7 @@ import (
 // - Zipfian: Hot keys, cache behavior, planner lies
 // - Segment-local skew: Planner correctness (Snowflake killer)
 // - Correlated: ANN + filter interaction
-// - Boolean adversarial: Bitmap operations, allocation stress
+// - Boolean adversarial: Compound predicates with mixed selectivity
 func BenchmarkFastSearch(b *testing.B) {
 	ctx := context.Background()
 
