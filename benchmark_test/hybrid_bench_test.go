@@ -85,13 +85,13 @@ func BenchmarkHybridSearch(b *testing.B) {
 
 	b.Run("LexicalOnly", func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
-			if _, err := lexIdx.Search(ctx, qText, 10); err != nil {
+			if _, err := e.TextSearch(ctx, qText, 10); err != nil {
 				b.Fatal(err)
 			}
 		}
 		b.StopTimer()
 
-		res, err := lexIdx.Search(ctx, qText, 10)
+		res, err := e.TextSearch(ctx, qText, 10)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -129,11 +129,11 @@ func naiveHybridSearch(b *testing.B, ctx context.Context, data [][]float32, pks 
 	// 4. Sort Final
 	type candidate struct {
 		pk    model.ID
-		score float32
+		score float64
 	}
 	candidates := make([]candidate, 0, len(finalScores))
 	for pk, score := range finalScores {
-		candidates = append(candidates, candidate{pk: pk, score: float32(score)})
+		candidates = append(candidates, candidate{pk: pk, score: score})
 	}
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].score == candidates[j].score {

@@ -27,10 +27,14 @@ func TestMemTable_InsertWithPayload_Coverage(t *testing.T) {
 	assert.Equal(t, expectedRowID, rowID1)
 
 	// Verify payload
-	batch, err := m.Fetch(context.Background(), []uint32{uint32(rowID1)}, []string{"payload"})
+	batch, err := m.FetchInto(context.Background(), []uint32{uint32(rowID1)}, []string{"payload"}, segment.NewFetchArena())
 	require.NoError(t, err)
 	require.Equal(t, 1, batch.RowCount())
 	assert.Equal(t, payload1, batch.Payload(0))
+	batch.Payload(0)[0] = 'X'
+	again, err := m.FetchInto(t.Context(), []uint32{uint32(rowID1)}, nil, segment.NewFetchArena())
+	require.NoError(t, err)
+	require.Equal(t, []byte("payload1"), again.Payload(0))
 
 	assert.Greater(t, m.Size(), int64(0))
 

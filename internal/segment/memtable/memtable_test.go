@@ -9,6 +9,7 @@ import (
 
 	"github.com/hupe1980/vecgo/distance"
 	"github.com/hupe1980/vecgo/internal/searcher"
+	"github.com/hupe1980/vecgo/internal/segment"
 	"github.com/hupe1980/vecgo/metadata"
 	"github.com/hupe1980/vecgo/model"
 	"github.com/stretchr/testify/assert"
@@ -45,7 +46,7 @@ func TestMemTable_BasicCRUD(t *testing.T) {
 	assert.Equal(t, uint32(2), mt.RowCount())
 
 	// Fetch Full using returned IDs
-	batch, err := mt.Fetch(context.Background(), []uint32{uint32(id1), uint32(id2)}, nil)
+	batch, err := mt.FetchInto(context.Background(), []uint32{uint32(id1), uint32(id2)}, nil, segment.NewFetchArena())
 	require.NoError(t, err)
 	require.Equal(t, 2, batch.RowCount())
 	assert.Equal(t, id1User, batch.ID(0))
@@ -58,7 +59,7 @@ func TestMemTable_BasicCRUD(t *testing.T) {
 	assert.Nil(t, batch.Metadata(1))
 
 	// Fetch Columns
-	batchCols, err := mt.Fetch(context.Background(), []uint32{uint32(id1)}, []string{"vector", "payload"})
+	batchCols, err := mt.FetchInto(context.Background(), []uint32{uint32(id1)}, []string{"vector", "payload"}, segment.NewFetchArena())
 	require.NoError(t, err)
 	assert.Equal(t, vec1, batchCols.Vector(0))
 	assert.Equal(t, "payload1", string(batchCols.Payload(0)))
@@ -96,7 +97,7 @@ func TestMemTable_BasicCRUD(t *testing.T) {
 	// Operations after close should fail
 	_, err = mt.Insert(context.Background(), id1User, vec1)
 	assert.Error(t, err)
-	_, err = mt.Fetch(context.Background(), []uint32{0}, nil)
+	_, err = mt.FetchInto(context.Background(), []uint32{0}, nil, segment.NewFetchArena())
 	assert.Error(t, err)
 }
 
@@ -241,7 +242,7 @@ func TestMemTable_Errors(t *testing.T) {
 	_, err = mt.Rerank(context.Background(), nil, []model.Candidate{{}}, nil)
 	assert.Error(t, err)
 
-	_, err = mt.Fetch(context.Background(), []uint32{0}, nil)
+	_, err = mt.FetchInto(context.Background(), []uint32{0}, nil, segment.NewFetchArena())
 	assert.Error(t, err)
 
 	err = mt.FetchIDs(context.Background(), []uint32{0}, nil)

@@ -38,15 +38,17 @@
   <meta name="twitter:title" content="{{ title }}">
   <meta name="twitter:description" content="{{ summary }}">
   <meta name="twitter:image" content="{{ cover | safe }}">
+  <meta name="twitter:image:alt" content="Vecgo, an embedded vector database for Go. A query connected to its three nearest neighbors.">
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
     "@graph": [
       {"@type":"WebSite","@id":"{{ home | safe }}#website","name":"Vecgo","url":"{{ home | safe }}","inLanguage":"en","about":{"@id":"{{ home | safe }}#software"}},
       {% if page %}
-      {"@type":"TechArticle","mainEntityOfPage":"{{ canonical | safe }}","headline":{{ page.title | json_encode | safe }},"url":"{{ canonical | safe }}","inLanguage":"en",
-       "description":{{ summary | json_encode | safe }},"isPartOf":{"@id":"{{ home | safe }}#website"},
-       "about":{"@type":"SoftwareSourceCode","@id":"{{ home | safe }}#software","name":"Vecgo","codeRepository":"{{ repo | safe }}","programmingLanguage":"Go"}},
+      {"@type":"TechArticle","@id":"{{ canonical | safe }}#article","mainEntityOfPage":"{{ canonical | safe }}","headline":{{ page.title | json_encode | safe }},"url":"{{ canonical | safe }}","inLanguage":"en",
+       "description":{{ summary | json_encode | safe }},"articleSection":{{ page.extra.group | json_encode | safe }},
+       "image":"{{ cover | safe }}","isPartOf":{"@id":"{{ home | safe }}#website"},
+       "about":{"@type":"SoftwareSourceCode","@id":"{{ home | safe }}#software","name":"Vecgo","url":"{{ home | safe }}","codeRepository":"{{ repo | safe }}","programmingLanguage":"Go"}},
       {"@type":"BreadcrumbList","itemListElement":[
         {"@type":"ListItem","position":1,"name":"Vecgo","item":"{{ home | safe }}"},
         {"@type":"ListItem","position":2,"name":{{ page.title | json_encode | safe }},"item":"{{ canonical | safe }}"}
@@ -56,7 +58,9 @@
        "description":{{ summary | json_encode | safe }},"programmingLanguage":"Go","codeRepository":"{{ repo | safe }}",
        "inLanguage":"en","mainEntityOfPage":"{{ home | safe }}",
        "license":"https://www.apache.org/licenses/LICENSE-2.0","runtimePlatform":"Go 1.26 or newer",
-       "image":"{{ cover | safe }}","subjectOf":{"@type":"TechArticle","url":"{{ quickstart | safe }}"}}
+       "image":"{{ cover | safe }}","subjectOf":[
+         {% for guide in root.pages %}{"@id":"{{ guide.permalink | safe }}#article","@type":"TechArticle","url":"{{ guide.permalink | safe }}","headline":{{ guide.title | json_encode | safe }}}{% if not loop.last %},{% endif %}{% endfor %}
+       ]}
       {% endif %}
     ]
   }

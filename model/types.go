@@ -53,7 +53,7 @@ type SearchOptions struct {
 	// K is the number of nearest neighbors to return.
 	K int
 
-	// RefineFactor is the multiplier for the candidate pool size before reranking.
+	// RefineFactor is the multiplier for each segment’s candidate pool before reranking.
 	// e.g., if K=10 and RefineFactor=2.0, we search for 20 candidates and rerank.
 	RefineFactor float32
 
@@ -63,7 +63,7 @@ type SearchOptions struct {
 	// Filter is the metadata filter to apply.
 	Filter *metadata.FilterSet
 
-	// NProbes is the number of partitions to probe (for IVF indexes).
+	// NProbes sets graph breadth or the initial partition count.
 	// If 0, a default is used.
 	NProbes int
 
@@ -78,7 +78,8 @@ type SearchOptions struct {
 }
 
 // QueryStats contains measurements from the most recent query. Search time
-// includes predicate evaluation. Merge time includes reranking and projection.
+// includes predicate evaluation and reranking. Merge time covers the final
+// threshold, projection and result order.
 type QueryStats struct {
 	TotalDurationMicros   int64
 	SearchTimeMicros      int64
@@ -100,10 +101,10 @@ type SegmentQueryStats struct {
 	// SegmentID is the unique identifier of the segment.
 	SegmentID SegmentID
 
-	// IndexType is the search path ("exact", "hnsw", "diskann" or "flat").
+	// IndexType is the search path ("exact", "hnsw", "diskann", "flat" or "mixed").
 	IndexType string
 
-	// Reason explains why this segment used exhaustive scoring.
+	// Reason explains why some or all of this segment used exhaustive scoring.
 	Reason string
 
 	// Encoding is the stored vector encoding, independent of the query strategy.
@@ -126,6 +127,9 @@ type SegmentQueryStats struct {
 func (s *QueryStats) Explain() string {
 	if s == nil {
 		return "no stats collected"
+	}
+	if s.Strategy == "text" {
+		return fmt.Sprintf("text search took %d µs, %d results", s.TotalDurationMicros, s.CandidatesReturned)
 	}
 	path := s.Strategy
 	unit := "segments"

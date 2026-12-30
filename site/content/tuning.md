@@ -1,5 +1,5 @@
 +++
-title = "Measure recall and latency"
+title = "Measure vector search recall and latency"
 description = "Compare a query with an exhaustive ranking on the same records. QueryStats shows the chosen search path, its cost and why Vecgo used an exact scan."
 path = "guides/tuning"
 weight = 50
@@ -11,18 +11,20 @@ group = "Search"
 
 ## Start with a reference
 
-Use the same query, filter, k and database version for both calls. Compare the returned IDs to an exhaustive search with `WithExact()`. Count a hit once and divide by the number of eligible reference results. Track empty-reference queries separately. Exact ranking breaks equal scores by ascending ID before the cutoff. Approximate retrieval can miss a member of a tied group.
+Run the same query, filter and k against one retained version. Use `WithExact()` for the reference. Recall@k is the fraction of reference IDs present in the result. Count each ID once and report empty references separately. If only eight records qualify and six appear, recall@10 is 6/8, or 75%.
 
 ```go
 var stats vecgo.QueryStats
 hits, err := db.Search(ctx, query, 10, vecgo.WithStats(&stats), vecgo.WithoutData())
 ```
 
-After a successful call, inspect `stats.Explain()` and `stats.SegmentStats`. Each segment lists its search path and stored encoding. For exact scans, `SegmentStats[i].Reason` explains the choice. Distance counts include graph entry points and reranking. Threshold searches report the number of hits that passed the cutoff. Time is reported in microseconds. Use a separate stats destination per concurrent call.
+Inspect `stats.Explain()` after success. Each entry in `stats.SegmentStats` reports the search path and encoding. `Reason` explains a scan. Distance counts include graph entry points and reranking. Times are in microseconds. Give concurrent requests separate stats destinations.
+
+`BatchSearch` runs queries in parallel. Its statistics describe the last query in input order. For a latency distribution, time each request separately.
 
 ## How hard is a filter?
 
-Two predicates can each match 10% of a collection while returning very different neighbors. For each query, find the unfiltered rank of its tenth eligible result. A high rank shows how far a search that filters after ranking would have to look. If fewer than ten records match, report that case separately. Compare this rank with actual visits, p95 latency and storage reads in the [filter workload](https://github.com/hupe1980/vecgo/tree/main/benchmark_test).
+Even at the same match rate, eligible records can cluster near or far from a query. Find the unfiltered rank of the tenth eligible result. Report queries with fewer than ten matches separately. Compare rank, p95 latency and storage reads in the [filter workload](https://github.com/hupe1980/vecgo/tree/main/benchmark_test).
 
 ## Why did Vecgo scan the vectors?
 
@@ -32,10 +34,13 @@ Two predicates can each match 10% of a collection while returning very different
 | Metadata filter | Only eligible records contribute to the ranking |
 | Deleted rows | The search must skip physical rows that are no longer live |
 | Deferred inserts | The active table includes records without graph links |
-| Graph budget covers average shard | A scan avoids graph overhead on a small table |
-| Graph returned too few candidates | The traversal ended early, so Vecgo retries the segment exactly |
+| Active dot product | A direct scan handles vectors of widely different lengths |
+| Candidate pool covers active table | The query already needs every active row |
+| Graph returned too few candidates in an active shard | Vecgo rescans that shard and reports a mixed path |
+| Graph budget covers at least a quarter of an average shard | A scan avoids queue and neighbor traversal costs on small tables |
+| Graph returned too few candidates | The disk graph traversal ended early, so Vecgo retries the segment exactly |
 
-Run `go run ./examples/explain` in the checkout to compare active and committed rows.
+Run `go run ./examples/explain` from the repository root to compare active and committed rows.
 
 ## Reproduce the comparison
 
@@ -58,6 +63,8 @@ Run `go test -count=1 -v ./internal/simd -run TestKernelTails` from the reposito
 - Compare representative queries across sparse, common and clustered metadata values.
 - Increase graph breadth or partition probes until recall meets your target. Reranking helps when a coarse encoding misorders candidates.
 - Compare `WithoutData()` with the columns your application actually needs.
-- Measure write latency during commit, reopen time and cache misses separately. Include concurrent writes if your application serves them.
+- Measure from Open to the first result and repeat on a warm handle. Compare adjacent IDs with a random sample. Consecutive IDs can occupy different storage blocks.
+- Count requests and bytes at the storage adapter. `CacheStats` counts lookups across both cache tiers. Concurrent partial reads can share one fetch.
+- Measure write latency during commit. Include concurrent writes if your application serves them.
 
 [See benchmark details](https://github.com/hupe1980/vecgo/tree/main/benchmark_test).

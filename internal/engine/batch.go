@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/hupe1980/vecgo/metadata"
 	"github.com/hupe1980/vecgo/model"
@@ -56,6 +57,10 @@ func (e *Engine) ApplyBatch(ctx context.Context, ops []BatchOp) ([]model.ID, err
 	defer e.finishWrite()
 	if err := e.writable(ctx); err != nil {
 		return nil, err
+	}
+	// A lexical callback may clear or refill the submitted WriteBatch.
+	if e.lexicalIndex != nil {
+		ops = slices.Clone(ops)
 	}
 	ids := make([]model.ID, n)
 	for i, op := range ops {

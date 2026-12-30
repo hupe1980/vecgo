@@ -27,9 +27,9 @@ func WithScanFields(fields ...Field) ScanOption {
 	return func(c *ScanConfig) { c.Fields = append(c.Fields, selected...) }
 }
 
-// A scan pins both halves of the mapping. A callback can move a row to
-// a new segment or close the database without invalidating the old pair.
-func (e *Engine) pinScan(ctx context.Context) (*Snapshot, pk.View, error) {
+// Pin key pages and any segments needed for this scan in one critical
+// section. A key-only iterator can outlive the files it enumerates.
+func (e *Engine) pinScan(ctx context.Context, keysOnly bool) (*Snapshot, pk.View, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -38,8 +38,11 @@ func (e *Engine) pinScan(ctx context.Context) (*Snapshot, pk.View, error) {
 	if e.closed.Load() {
 		return nil, nil, ErrClosed
 	}
-	snap := e.current.Load()
-	e.pin(snap)
+	var snap *Snapshot
+	if !keysOnly {
+		snap = e.current.Load()
+		e.pin(snap)
+	}
 	return snap, e.pkIndex.Pin(), nil
 }
 
@@ -47,7 +50,9 @@ func (e *Engine) releaseScan(snap *Snapshot, view pk.View) {
 	e.mu.Lock()
 	view.Release()
 	e.mu.Unlock()
-	e.unpin(snap)
+	if snap != nil {
+		e.unpin(snap)
+	}
 }
 
 // Scan takes a fresh view at iteration start. It never holds the engine
@@ -76,20 +81,31 @@ func (e *Engine) Scan(ctx context.Context, opts ...ScanOption) iter.Seq2[*model.
 			return
 		}
 		filter := cfg.Filter.Clone()
-		snap, view, err := e.pinScan(ctx)
+		filtered := filter != nil && len(filter.Filters) != 0
+		idsOnly := !filtered && cols != nil && len(cols) == 0
+		snap, view, err := e.pinScan(ctx, idsOnly)
 		if err != nil {
 			yield(nil, err)
 			return
 		}
 		defer e.releaseScan(snap, view)
-		arena := segment.GetFetchArena()
-		defer segment.PutFetchArena(arena)
+		var arena *segment.FetchArena
+		if !idsOnly {
+			arena = segment.GetFetchArena()
+			defer segment.PutFetchArena(arena)
+		}
 		for id, loc := range view.All() {
 			if err := ctx.Err(); err != nil {
 				yield(nil, err)
 				return
 			}
-			if filter != nil && len(filter.Filters) != 0 {
+			if idsOnly {
+				if !yield(&model.Record{ID: id}, nil) {
+					return
+				}
+				continue
+			}
+			if filtered {
 				seg := snap.segment(loc.SegmentID)
 				if seg == nil {
 					yield(nil, ErrCorrupt)

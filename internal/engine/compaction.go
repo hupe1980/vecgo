@@ -57,7 +57,7 @@ func (e *Engine) CompactWithContext(ctx context.Context, ids []model.SegmentID, 
 		deleted[id] = nil
 		inputs = append(inputs, snap.segments[id])
 	}
-	next := *e.manifest
+	next := e.nextManifest()
 	if next.NextSegmentID == math.MaxUint64 {
 		return ErrIDExhausted
 	}
@@ -169,9 +169,6 @@ func storedError(name string, err error) error {
 
 // Open takes ownership of both objects once the descriptor passes admission.
 func (e *Engine) openStored(ctx context.Context, info manifest.SegmentInfo, verify bool) (segment.Segment, error) {
-	if info.RowCount == 0 || info.Size <= 0 || !info.HasPayload && info.DirectoryCRC != 0 || !info.Graph && info.KeysCRC != 0 {
-		return nil, ErrCorrupt
-	}
 	blob, err := e.store.Open(ctx, info.Path)
 	if err != nil {
 		return nil, storedError(info.Path, err)
@@ -272,6 +269,9 @@ func (e *Engine) buildSegment(ctx context.Context, id model.SegmentID, level int
 			} else if _, found := slices.BinarySearch(skip, row); found {
 				return nil
 			}
+			if int(info.RowCount) >= rows {
+				return fmt.Errorf("%w: extra live row building segment %d", ErrCorrupt, id)
+			}
 			if err := add(key, v, md, p); err != nil {
 				return err
 			}
@@ -286,8 +286,8 @@ func (e *Engine) buildSegment(ctx context.Context, id model.SegmentID, level int
 			return nil, err
 		}
 	}
-	if info.RowCount == 0 {
-		return nil, nil
+	if int(info.RowCount) != rows {
+		return nil, fmt.Errorf("%w: segment %d produced %d of %d live rows", ErrCorrupt, id, info.RowCount, rows)
 	}
 	if err := finish(ctx); err != nil {
 		return nil, err

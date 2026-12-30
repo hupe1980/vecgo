@@ -1,6 +1,7 @@
 package vectorstore
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"github.com/hupe1980/vecgo/internal/conv"
 	"github.com/hupe1980/vecgo/internal/hash"
 	"github.com/hupe1980/vecgo/internal/mem"
+	"github.com/hupe1980/vecgo/internal/streamio"
 	"github.com/hupe1980/vecgo/model"
 )
 
@@ -24,11 +26,10 @@ type VectorSnapshot struct {
 }
 
 // ComputeDistance computes the distance between a vector in the snapshot and a query.
-// It performs no bounds checking for maximum performance (assumes valid IDs from HNSW graph).
-// Use with caution.
+// The snapshot includes deleted slots for graph navigation. A row added
+// after the snapshot may be outside its data slice.
 func (vs *VectorSnapshot) ComputeDistance(id model.RowID, q []float32, metric distance.Metric) (float32, bool) {
 	idx := int(id) * vs.dim
-	// Manual bounds check for safety in production, can be removed with build tags if desired
 	if idx < 0 || idx+vs.dim > len(vs.data) {
 		return 3.402823466e+38, false // MaxFloat32
 	}
@@ -58,62 +59,6 @@ func (s *ColumnarStore) Snapshot() VectorSnapshot {
 		data: *data,
 		dim:  int(s.dim),
 	}
-}
-
-// OptimizedDistanceComputer returns a function that computes distance without interface overhead.
-// The returned function is safe for concurrent use.
-func (s *ColumnarStore) OptimizedDistanceComputer(metric distance.Metric) (func(model.RowID, []float32) float32, bool) {
-	dim := int(s.dim)
-
-	// fast path for L2
-	if metric == distance.MetricL2 {
-		return func(id model.RowID, q []float32) float32 {
-			dataPtr := s.data.Load()
-			if dataPtr == nil {
-				return 3.402823466e+38 // math.MaxFloat32
-			}
-			data := *dataPtr
-			idx := int(id) * dim
-			if idx < 0 || idx+dim > len(data) {
-				return 3.402823466e+38 // math.MaxFloat32
-			}
-			return distance.SquaredL2(data[idx:idx+dim], q)
-		}, true
-	}
-
-	// fast path for Dot/Cosine
-	if metric == distance.MetricDot || metric == distance.MetricCosine {
-		return func(id model.RowID, q []float32) float32 {
-			dataPtr := s.data.Load()
-			if dataPtr == nil {
-				return 3.402823466e+38 // math.MaxFloat32
-			}
-			data := *dataPtr
-			idx := int(id) * dim
-			if idx < 0 || idx+dim > len(data) {
-				return 3.402823466e+38 // math.MaxFloat32
-			}
-			return distance.Dot(data[idx:idx+dim], q)
-		}, true
-	}
-
-	distFn, err := distance.Provider(metric)
-	if err != nil {
-		return nil, false
-	}
-
-	return func(id model.RowID, q []float32) float32 {
-		dataPtr := s.data.Load()
-		if dataPtr == nil {
-			return 3.402823466e+38 // math.MaxFloat32
-		}
-		data := *dataPtr
-		idx := int(id) * dim
-		if idx < 0 || idx+dim > len(data) {
-			return 3.402823466e+38 // math.MaxFloat32
-		}
-		return distFn(data[idx:idx+dim], q)
-	}, true
 }
 
 // ColumnarStore is a high-performance columnar vector store.
@@ -750,7 +695,7 @@ func (s *ColumnarStore) ReadFrom(r io.Reader) (int64, error) {
 	// Create a byte slice view of the aligned memory
 	vecBytes := unsafe.Slice((*byte)(unsafe.Pointer(&vecData[0])), vecSize)
 
-	n2, err := io.ReadFull(tr, vecBytes)
+	n2, err := streamio.ReadFull(context.Background(), tr, vecBytes)
 	read += int64(n2)
 	if err != nil {
 		return read, err
@@ -764,7 +709,7 @@ func (s *ColumnarStore) ReadFrom(r io.Reader) (int64, error) {
 	deleted := make([]uint64, numBlocks)
 	for i := range deleted {
 		var buf [8]byte
-		n3, err := io.ReadFull(tr, buf[:])
+		n3, err := streamio.ReadFull(context.Background(), tr, buf[:])
 		read += int64(n3)
 		if err != nil {
 			return read, err
@@ -775,7 +720,7 @@ func (s *ColumnarStore) ReadFrom(r io.Reader) (int64, error) {
 
 	// Read and verify checksum
 	var checksumBuf [4]byte
-	n4, err := io.ReadFull(r, checksumBuf[:])
+	n4, err := streamio.ReadFull(context.Background(), r, checksumBuf[:])
 	read += int64(n4)
 	if err != nil {
 		return read, err

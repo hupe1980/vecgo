@@ -34,15 +34,16 @@ type FileHeader struct {
 	_                [6]byte // Padding to align offsets to 8 bytes
 
 	// Offsets
-	VectorOffset     uint64   // Full precision vectors
-	GraphOffset      uint64   // Adjacency list (fixed size per node: R * 4 bytes)
-	PQCodesOffset    uint64   // PQ compressed vectors
-	BQCodesOffset    uint64   // SignNorm codes
-	PQCodebookOffset uint64   // PQ codebooks (if PQ enabled)
-	PKOffset         uint64   // Primary keys (uint64)
-	MetadataOffset   uint64   // Offset to start of metadata
-	Checksum         uint32   // CRC32C of the body
-	_                [20]byte // Reserved
+	VectorOffset     uint64 // Full precision vectors
+	GraphOffset      uint64 // Adjacency list (fixed size per node: R * 4 bytes)
+	PQCodesOffset    uint64 // PQ compressed vectors
+	BQCodesOffset    uint64 // SignNorm codes
+	PQCodebookOffset uint64 // PQ codebooks (if PQ enabled)
+	PKOffset         uint64 // Primary keys (uint64)
+	MetadataOffset   uint64 // Offset to start of metadata
+	Checksum         uint32 // CRC32C of the body
+	PayloadMode      segment.PayloadMode
+	_                [19]byte // Reserved
 }
 
 const HeaderSize = 128
@@ -70,6 +71,7 @@ func (h *FileHeader) Encode() []byte {
 	binary.LittleEndian.PutUint64(buf[88:], h.PKOffset)
 	binary.LittleEndian.PutUint64(buf[96:], h.MetadataOffset)
 	binary.LittleEndian.PutUint32(buf[104:], h.Checksum)
+	buf[108] = byte(h.PayloadMode)
 	return buf
 }
 
@@ -105,6 +107,7 @@ func DecodeHeader(buf []byte) (*FileHeader, error) {
 	h.PKOffset = binary.LittleEndian.Uint64(buf[88:])
 	h.MetadataOffset = binary.LittleEndian.Uint64(buf[96:])
 	h.Checksum = binary.LittleEndian.Uint32(buf[104:])
+	h.PayloadMode = segment.PayloadMode(buf[108])
 
 	return h, nil
 }

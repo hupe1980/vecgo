@@ -47,6 +47,10 @@ type NodeSegment [nodeSegmentSize]atomic.Uint64
 
 // Options represents the options for configuring HNSW.
 type Options struct {
+	// Exclusive allows in-place adjacency updates when the owner excludes
+	// every other reader and writer throughout a mutation.
+	Exclusive bool
+
 	Dimension        int
 	M                int
 	EF               int
@@ -107,12 +111,8 @@ type HNSW struct {
 	dimensionAtomic atomic.Int32
 	distanceFunc    distance.Func
 	vectors         vectorstore.VectorStore
-	distOp          func(model.RowID, []float32) float32 // Optimized distance calc
-	rngSeed         atomic.Uint64                        // Lock-free RNG seed
 
-	// Prefetch hint (optional, type-asserted from vectors)
-	// Non-nil if VectorStore implements PrefetchHint interface
-	vectorPrefetch vectorstore.PrefetchHint
+	rngSeed atomic.Uint64 // Lock-free RNG seed
 
 	// Configuration
 	maxConnectionsPerLayer int
@@ -137,14 +137,6 @@ func (h *HNSW) Close() error {
 	return nil
 }
 
-// DistFunc computes the distance from a query/source vector to a target node ID.
-type DistFunc func(id model.RowID) float32
-
-// BoundedDistFunc computes distance with early exit when exceeding bound.
-// Returns (distance, exceeded) where exceeded=true means distance > bound.
-// Used for distance short-circuiting optimization in HNSW search.
-type BoundedDistFunc func(id model.RowID, bound float32) (dist float32, exceeded bool)
-
 type scratch struct {
 	floats  []float32
 	results []SearchResult
@@ -154,8 +146,8 @@ type scratch struct {
 	heuristicResult     []searcher.PriorityQueueItem
 	heuristicResultVecs [][]float32
 
-	// Connection scratch buffer
-	connections []Neighbor
+	// Pruning reverse links reuses connections and heuristicResult.
+	forward, connections []Neighbor
 }
 
 // Name returns the name of the index.
@@ -218,31 +210,6 @@ func New(optFns ...func(o *Options)) (*HNSW, error) {
 		h.vectors, err = vectorstore.New(opts.Dimension, opts.MemoryAcquirer)
 		if err != nil {
 			return nil, err
-		}
-	}
-
-	// Set up vector prefetching if supported by the vector store
-	// This enables hiding memory latency by prefetching neighbor vectors
-	// into CPU cache before they're needed for distance computation
-	if ph, ok := h.vectors.(vectorstore.PrefetchHint); ok {
-		h.vectorPrefetch = ph
-	}
-
-	// Optimize distance calculation
-	if cs, ok := h.vectors.(interface {
-		OptimizedDistanceComputer(distance.Metric) (func(model.RowID, []float32) float32, bool)
-	}); ok {
-		if fn, ok := cs.OptimizedDistanceComputer(opts.DistanceType); ok {
-			h.distOp = fn
-		}
-	}
-	if h.distOp == nil {
-		h.distOp = func(id model.RowID, q []float32) float32 {
-			d, ok := h.vectors.ComputeDistance(id, q, opts.DistanceType)
-			if !ok {
-				return math.MaxFloat32
-			}
-			return d
 		}
 	}
 
@@ -376,17 +343,15 @@ func (h *HNSW) getConnectionsBuf(g *graph, id model.RowID, layer int, buf []Neig
 		return buf[:0]
 	}
 
-	count := node.GetCount(g.arena, layer, h.maxConnectionsPerLayer, h.maxConnectionsLayer0)
-	if cap(buf) < count {
-		// If buffer is too small, allocate a new one.
-		// We don't want to grow the scratch buffer permanently if we hit a very dense node,
-		// but for HNSW max connections are bounded by M/M0.
-		// So this allocation should be rare if scratch is sized correctly.
-		buf = make([]Neighbor, count)
+	// Read exactly one published list. Loading the pointer for each
+	// element could mix generations while a concurrent writer replaces it.
+	raw := node.GetConnectionsRaw(g.arena, layer, h.maxConnectionsPerLayer, h.maxConnectionsLayer0)
+	if cap(buf) < len(raw) {
+		buf = make([]Neighbor, len(raw))
 	}
-	buf = buf[:count]
-	for i := 0; i < count; i++ {
-		buf[i] = node.GetConnection(g.arena, layer, i, h.maxConnectionsPerLayer, h.maxConnectionsLayer0)
+	buf = buf[:len(raw)]
+	for i, v := range raw {
+		buf[i] = NeighborFromUint64(v)
 	}
 	return buf
 }
@@ -419,8 +384,7 @@ func (h *HNSW) setConnections(g *graph, id model.RowID, layer int, conns []Neigh
 		return nil
 	}
 
-	// Use COW replacement to ensure atomic visibility
-	return node.ReplaceConnections(g.arena, layer, conns, h.maxConnectionsPerLayer, h.maxConnectionsLayer0)
+	return node.setConnections(g.arena, layer, conns, h.maxConnectionsPerLayer, h.maxConnectionsLayer0, h.opts.Exclusive)
 }
 
 func (h *HNSW) addConnection(s *searcher.Searcher, scratch *scratch, g *graph, sourceID, targetID model.RowID, level int, dist float32) error {
@@ -438,54 +402,22 @@ func (h *HNSW) addConnection(s *searcher.Searcher, scratch *scratch, g *graph, s
 
 	conns := h.getConnectionsBuf(g, sourceID, level, scratch.connections)
 
-	// Check if already connected using binary search (conns is sorted)
-	// We assume conns is sorted. If not, we should sort it or use linear scan.
-	// For now, let's use linear scan but optimized.
-	// Actually, let's enforce sorting on insert.
-
-	// Linear scan is fine for small M (8-32).
-	// slices.Contains is optimized in Go 1.21+.
-	// Optimization: Use manual loop to avoid generic overhead
-	found := false
 	for _, c := range conns {
 		if c.ID == targetID {
-			found = true
-			break
+			return nil
 		}
 	}
-	if found {
-		return nil
-	}
-
 	maxM := h.maxConnectionsPerLayer
 	if level == 0 {
 		maxM = h.maxConnectionsLayer0
 	}
 
 	if len(conns) < maxM {
-		return h.addConnectionSimple(g, sourceID, level, conns, targetID, dist)
+		conns = append(conns, Neighbor{ID: targetID, Dist: dist})
+		return h.setConnections(g, sourceID, level, conns)
 	}
 
 	return h.addConnectionPrune(s, scratch, g, sourceID, level, conns, targetID, dist, maxM)
-}
-
-func (h *HNSW) addConnectionSimple(g *graph, sourceID model.RowID, level int, conns []Neighbor, targetID model.RowID, dist float32) error {
-	// Use COW to add the new connection
-	// With monotonic arena, old connection list memory remains valid but is logically dead
-	node := h.getNode(g, sourceID)
-	if node.IsZero() {
-		return nil
-	}
-
-	var newConns []Neighbor
-	if cap(conns) >= len(conns)+1 {
-		newConns = conns[:len(conns)+1]
-	} else {
-		newConns = make([]Neighbor, len(conns)+1)
-		copy(newConns, conns)
-	}
-	newConns[len(conns)] = Neighbor{ID: targetID, Dist: dist}
-	return h.setConnections(g, sourceID, level, newConns)
 }
 
 func (h *HNSW) addConnectionPrune(s *searcher.Searcher, scratch *scratch, g *graph, sourceID model.RowID, level int, conns []Neighbor, targetID model.RowID, dist float32, maxM int) error {
@@ -503,15 +435,6 @@ func (h *HNSW) addConnectionPrune(s *searcher.Searcher, scratch *scratch, g *gra
 	// Use scratch for selectNeighbors
 	neighbors := h.selectNeighbors(candidates, maxM, scratch)
 
-	// Reuse scratch.connections for finalConns if possible, or allocate if needed.
-	// But wait, setConnections copies data. So we can use scratch.connections!
-	// We need to be careful not to overwrite what we are reading if we were reading from scratch.connections.
-	// In this block, 'conns' (the input) is backed by scratch.connections.
-	// 'neighbors' is backed by scratch.heuristicResult.
-	// So we can safely reuse scratch.connections for the output to setConnections,
-	// effectively overwriting the input 'conns' which we don't need anymore.
-
-	// Ensure scratch.connections has enough capacity (it should, maxM)
 	if cap(scratch.connections) < len(neighbors) {
 		scratch.connections = make([]Neighbor, len(neighbors), maxM)
 	}
@@ -617,9 +540,10 @@ func (h *HNSW) ApplyBatchInsert(ids []model.RowID, vectors [][]float32) error {
 
 	// Limit concurrency to avoid overwhelming the system
 	concurrency := runtime.GOMAXPROCS(0)
-	if len(vectors) < concurrency {
-		concurrency = len(vectors)
+	if h.opts.Exclusive {
+		concurrency = 1
 	}
+	concurrency = min(concurrency, len(vectors))
 
 	var firstErr error
 	var errMu sync.Mutex
@@ -701,23 +625,13 @@ func (h *HNSW) insert(g *graph, v []float32, id model.RowID, layer int, useProvi
 		return 0, err
 	}
 
-	// If updating an existing node, preserve its connections to maintain graph connectivity
-	// during the update. The new node will start with the old connections, which effectively
-	// serves as finding the "entry point" for the insertion search from the node's previous location.
+	// Only the new, unpublished node can be populated in place here.
 	if useProvidedID {
-		if oldNode := h.getNode(g, id); !oldNode.IsZero() {
-			oldLevel := oldNode.Level(g.arena)
-			minLevel := layer
-			if oldLevel < minLevel {
-				minLevel = oldLevel
-			}
-
-			// Copy connections from old node to new node
-			for l := 0; l <= minLevel; l++ {
+		if old := h.getNode(g, id); !old.IsZero() {
+			for l := 0; l <= min(layer, old.Level(g.arena)); l++ {
 				conns := h.getConnections(g, id, l)
-				node.SetCount(g.arena, l, len(conns), h.maxConnectionsPerLayer, h.maxConnectionsLayer0)
-				for i, c := range conns {
-					node.SetConnection(g.arena, l, i, c, h.maxConnectionsPerLayer, h.maxConnectionsLayer0)
+				if err := node.setConnections(g.arena, l, conns, h.maxConnectionsPerLayer, h.maxConnectionsLayer0, true); err != nil {
+					return 0, err
 				}
 			}
 		}
@@ -735,24 +649,13 @@ func (h *HNSW) insert(g *graph, v []float32, id model.RowID, layer int, useProvi
 	// Publish node so it can be found
 	h.setNode(g, id, node)
 
-	// Create distFunc for insertion traversal
-	var distFunc DistFunc
-	if snapshottable, ok := h.vectors.(interface {
-		Snapshot() vectorstore.VectorSnapshot
-	}); ok {
-		snap := snapshottable.Snapshot()
-		distFunc = func(nid model.RowID) float32 {
-			d, _ := snap.ComputeDistance(nid, vec, h.opts.DistanceType)
-			return d
-		}
-	} else {
-		distFunc = func(nid model.RowID) float32 {
-			return h.dist(vec, nid)
-		}
-	}
-
-	wasFirst, err := h.performInsertion(g, id, vec, layer, distFunc)
+	dist := h.distanceTo(vec)
+	wasFirst, err := h.performInsertion(g, id, layer, &dist)
 	if err != nil {
+		// Linking may already have exposed the node to other neighbors.
+		// It was never counted, so hide it without decrementing the live count.
+		g.tombstones.Grow(uint32(id) + 1)
+		g.tombstones.Set(uint32(id))
 		return 0, err
 	}
 
@@ -819,7 +722,7 @@ func (h *HNSW) determineLayer(id model.RowID, layer int, useProvidedID bool) int
 	return int(math.Floor(-math.Log(r) * h.layerMultiplier))
 }
 
-func (h *HNSW) performInsertion(g *graph, id model.RowID, vec []float32, layer int, distFunc DistFunc) (bool, error) {
+func (h *HNSW) performInsertion(g *graph, id model.RowID, layer int, dist *queryDistance) (bool, error) {
 	retries := 0
 	for {
 		// Handle First Node
@@ -833,7 +736,7 @@ func (h *HNSW) performInsertion(g *graph, id model.RowID, vec []float32, layer i
 		}
 
 		// Insert into Graph
-		err := h.insertNode(g, id, vec, layer, distFunc)
+		err := h.insertNode(g, id, layer, dist)
 		if errors.Is(err, ErrEntryPointDeleted) {
 			retries++
 			if retries > 10 {
@@ -867,7 +770,7 @@ func (h *HNSW) updateEntryPoint(g *graph, id model.RowID, layer int) {
 }
 
 // insertNode performs the graph traversal and linking.
-func (h *HNSW) insertNode(g *graph, id model.RowID, vec []float32, layer int, distFunc DistFunc) error {
+func (h *HNSW) insertNode(g *graph, id model.RowID, layer int, dist *queryDistance) error {
 	epID := g.entryPointAtomic.Load()
 
 	// Handle case where entry point was deleted concurrently
@@ -876,7 +779,7 @@ func (h *HNSW) insertNode(g *graph, id model.RowID, vec []float32, layer int, di
 	}
 
 	currID := model.RowID(epID)
-	currDist := distFunc(currID)
+	currDist := dist.at(currID)
 
 	// Acquire Searcher
 	s := searcher.Get()
@@ -889,7 +792,7 @@ func (h *HNSW) insertNode(g *graph, id model.RowID, vec []float32, layer int, di
 		for changed {
 			changed = false
 			h.visitConnections(g, currID, level, func(next Neighbor) bool {
-				nextDist := distFunc(next.ID)
+				nextDist := dist.at(next.ID)
 				if nextDist < currDist {
 					currID = next.ID
 					currDist = nextDist
@@ -906,7 +809,7 @@ func (h *HNSW) insertNode(g *graph, id model.RowID, vec []float32, layer int, di
 
 	for level := min(layer, maxLevel); level >= 0; level-- {
 		// Search layer (no filtering during insertion)
-		h.searchLayer(s, g, vec, currID, currDist, level, h.opts.EF, nil, 0, distFunc)
+		h.searchLayer(s, g, currID, currDist, level, h.opts.EF, nil, dist)
 		candidates := s.Candidates
 
 		// Update entry point for next level
@@ -923,25 +826,22 @@ func (h *HNSW) insertNode(g *graph, id model.RowID, vec []float32, layer int, di
 
 		neighbors := h.selectNeighbors(candidates, maxConns, scratch)
 
-		// Extract IDs for setConnections - reuse scratch.connections to avoid allocation
-		if cap(scratch.connections) < len(neighbors) {
-			scratch.connections = make([]Neighbor, len(neighbors), maxConns)
-		}
-		neighborConns := scratch.connections[:len(neighbors)]
-		for i, n := range neighbors {
-			neighborConns[i] = Neighbor{ID: n.Node, Dist: n.Distance}
+		// Keep the entire forward list stable while reverse lists are pruned.
+		scratch.forward = scratch.forward[:0]
+		for _, n := range neighbors {
+			scratch.forward = append(scratch.forward, Neighbor{ID: n.Node, Dist: n.Distance})
 		}
 
 		// Add bidirectional connections
 		g.shardedLocks[uint64(id)%uint64(len(g.shardedLocks))].Lock()
-		err := h.setConnections(g, id, level, neighborConns)
+		err := h.setConnections(g, id, level, scratch.forward)
 		g.shardedLocks[uint64(id)%uint64(len(g.shardedLocks))].Unlock()
 		if err != nil {
 			return err
 		}
 
-		for _, neighbor := range neighbors {
-			if err := h.addConnection(s, scratch, g, neighbor.Node, id, level, neighbor.Distance); err != nil {
+		for _, neighbor := range scratch.forward {
+			if err := h.addConnection(s, scratch, g, neighbor.ID, id, level, neighbor.Dist); err != nil {
 				return err
 			}
 		}
@@ -1073,121 +973,11 @@ func (h *HNSW) fillUpNeighbors(result []searcher.PriorityQueueItem, candidates [
 	return result
 }
 
-// highSelectivityThreshold is the filter pass rate above which predicate-aware
-// traversal becomes a pessimization. Based on empirical profiling:
-// - At >30% selectivity, predicate-aware traversal dominates with heap operations
-// - The filter overhead (~15%) is dwarfed by PQ churn (~40%) and visited set (~12%)
-// - Unfiltered + post-filter avoids per-node filter checks in tight loops
-//
-// Industry practice (Snowflake, FAISS, Milvus):
-// - <5-10%:   predicate-aware (filter prunes aggressively)
-// - 10-30%:   hybrid (early filter → fallback)
-// - >30-40%:  unfiltered + post-filter (most nodes pass anyway)
-const highSelectivityThreshold = 0.3
-
-func (h *HNSW) searchLayer(s *searcher.Searcher, g *graph, query []float32, epID model.RowID, epDist float32, level int, ef int, filter segment.Filter, selectivity float64, distFunc DistFunc) {
-	// Strategy selection based on filter selectivity:
-	// - No filter: unfiltered path (fastest)
-	// - High selectivity (>30%): unfiltered + post-filter (avoid per-node filter checks)
-	// - Low selectivity (<30%): predicate-aware (filter-first traversal)
-	//
-	// Key insight from profiling: at high selectivity, predicate-aware traversal
-	// causes ~40% CPU in heap operations (siftDown/siftUp) + ~12% in visited set.
-	// Switching to unfiltered search eliminates this overhead.
-	if filter == nil {
-		h.searchLayerUnfiltered(s, g, query, epID, epDist, level, ef, distFunc)
-		return
-	}
-
-	// If selectivity hint provided and high (>30%), use unfiltered + post-filter.
-	// This avoids per-candidate filter checks when most candidates pass anyway.
-	// At 70% selectivity, this saves ~2x latency compared to predicate-aware.
-	if selectivity > highSelectivityThreshold {
-		h.searchLayerWithPostFilter(s, g, query, epID, epDist, level, ef, filter, selectivity, distFunc)
-		return
-	}
-
-	// Low selectivity or unknown: use predicate-aware for aggressive pruning.
-	// Predicate-aware excels when <10% of nodes pass the filter.
-	h.searchLayerPredicateAware(s, g, epID, epDist, level, ef, filter, distFunc)
-}
-
-// searchLayerWithPostFilter runs unfiltered search, then filters results.
-// Optimal for high selectivity (>30%) where most nodes pass the filter.
-// Avoids per-candidate filter checks in the tight traversal loop.
-//
-// EF strategy at high selectivity:
-// - At 30% selectivity: ~3.3x candidates needed → ef * 1.5 is safe
-// - At 50% selectivity: ~2x candidates needed → ef * 1.2 is safe
-// - At 70-90%: most pass anyway → ef * 1.1 is safe
-//
-// Key insight: DON'T expand ef aggressively at high selectivity.
-// The original 2x expansion caused PQ churn to dominate (~40% CPU).
-// Instead, use a modest expansion inversely proportional to selectivity.
-func (h *HNSW) searchLayerWithPostFilter(s *searcher.Searcher, g *graph, query []float32, epID model.RowID, epDist float32, level int, ef int, filter segment.Filter, selectivity float64, distFunc DistFunc) {
-	// Calculate adaptive EF based on selectivity.
-	// At high selectivity, we need minimal expansion since most nodes pass.
-	// Formula: expandedEF = ef * (1 + (1-selectivity)*0.5)
-	// - At 30% selectivity: ef * 1.35
-	// - At 50% selectivity: ef * 1.25
-	// - At 90% selectivity: ef * 1.05
-	var expandedEF int
-	if selectivity > 0 {
-		expansionFactor := 1.0 + (1.0-selectivity)*0.5
-		expandedEF = int(float64(ef) * expansionFactor)
-	} else {
-		// Unknown selectivity - use conservative 1.5x
-		expandedEF = ef + ef/2
-	}
-
-	// Cap to avoid excessive exploration, but lower cap than before
-	if expandedEF > ef*2 {
-		expandedEF = ef * 2
-	}
-	if expandedEF > 500 {
-		expandedEF = 500 // Tighter cap to avoid PQ explosion
-	}
-
-	h.searchLayerUnfiltered(s, g, query, epID, epDist, level, expandedEF, distFunc)
-
-	// Post-filter: keep only candidates that pass the filter
-	results := s.Candidates
-	n := results.Len()
-	if n == 0 {
-		return
-	}
-
-	// Extract all candidates, filter, rebuild heap
-	// Use ScratchResults as temporary storage
-	s.ScratchResults = s.ScratchResults[:0]
-	for results.Len() > 0 {
-		item, _ := results.PopItem()
-		// Check filter + tombstone
-		if filter.Matches(uint32(item.Node)) && !g.tombstones.Test(uint32(item.Node)) {
-			s.ScratchResults = append(s.ScratchResults, item)
-		}
-	}
-
-	// Rebuild results heap with filtered candidates (capped at ef)
-	for i := range s.ScratchResults {
-		if results.Len() < ef {
-			results.PushItem(s.ScratchResults[i])
-		} else {
-			results.PushItemBounded(s.ScratchResults[i], ef)
-		}
-	}
-}
-
-// searchLayerUnfiltered is the optimized path for queries without filters.
-// This avoids the overhead of filter checks in the tight inner loop.
-// Uses distance short-circuiting for 10-20% latency reduction when ef candidates are found.
-// Uses bounded exploration heap to cap candidate queue at efSearch.
-// Uses CheckAndVisitWithEpoch with hoisted epoch for ~8-10% speedup on visited checks.
-// Uses vector prefetching to hide memory latency for neighbor distance computation.
-// Uses frozen-mode plain loads when arena is frozen for 15-25% QPS improvement.
-func (h *HNSW) searchLayerUnfiltered(s *searcher.Searcher, g *graph, query []float32, epID model.RowID, epDist float32, level int, ef int, distFunc DistFunc) {
+// searchLayer explores the closest pending point first. Only the
+// result set is bounded by ef. Its worst score gates new pending visits.
+func (h *HNSW) searchLayer(s *searcher.Searcher, g *graph, epID model.RowID, epDist float32, level int, ef int, filter segment.Filter, dist *queryDistance) {
 	h.initializeSearch(s, epID)
-	h.processEntryPointUnfiltered(s, g, epID, epDist)
+	h.processEntryPoint(s, g, epID, epDist, filter)
 
 	candidates := s.ScratchCandidates
 	results := s.Candidates
@@ -1197,41 +987,12 @@ func (h *HNSW) searchLayerUnfiltered(s *searcher.Searcher, g *graph, query []flo
 	// Check if bounded distance is available (L2 metric only)
 	useShortCircuit := h.opts.DistanceType == distance.MetricL2
 
-	// Exploration heap cap: limit to 2*ef to avoid queue explosion
-	// FAISS/DiskANN use bounded exploration to reduce heap churn
-	explorationCap := ef * 2
-
-	// Hoist epoch and capacity check for maximum performance in inner loop
-	// This eliminates field loads and bounds checks per visited check
 	visitedCapacity := visited.Capacity()
-	graphSize := int(g.countAtomic.Load())
-	canUseUnsafe := visitedCapacity >= graphSize
 	epoch := visited.Epoch() // Hoist epoch once per search
 
-	// Vector prefetching: hoist interface check outside loop
-	// Prefetch hints neighbor vectors into CPU cache before distance computation
-	prefetcher := h.vectorPrefetch
-
-	// FROZEN-MODE OPTIMIZATION: Check once at search entry.
-	// After Freeze(), arena is read-only and we can use plain loads
-	// instead of atomics for 15-25% QPS improvement.
 	isFrozen := g.arena.IsFrozen()
 
-	// Adaptive ef tracking: shrink exploration cap when distances plateau
-	// This reduces heap churn when frontier is dense.
-	// Very conservative to avoid precision loss:
-	// - Only trigger after 8 stagnant iterations
-	// - Only shrink by small increments (ef/8)
-	// - Never shrink below 1.75x ef
-	stagnantIterations := 0
-	var lastBestDist float32 = math.MaxFloat32
-	const stagnantThreshold = 8
-	minExplorationCap := ef + ef*3/4 // Don't shrink below 1.75x ef
-
-	// Reusable prefetch buffer to avoid allocations
-	// Size 32 is typical max neighbors in HNSW (M0 = 2*M where M=16 is common)
-	var prefetchBuf [32]model.RowID
-	var prefetchCount int
+	var neighbors [32]model.RowID
 
 	for candidates.Len() > 0 {
 		curr, _ := candidates.PopItem()
@@ -1241,22 +1002,6 @@ func (h *HNSW) searchLayerUnfiltered(s *searcher.Searcher, g *graph, query []flo
 			worst, _ := results.TopItem()
 			if curr.Distance > worst.Distance && results.Len() >= ef {
 				break
-			}
-
-			// Adaptive ef: track if best distance is improving
-			if worst.Distance < lastBestDist*0.999 { // 0.1% improvement threshold
-				lastBestDist = worst.Distance
-				stagnantIterations = 0
-			} else if results.Len() >= ef {
-				stagnantIterations++
-				// Shrink exploration cap when distances plateau
-				if stagnantIterations >= stagnantThreshold && explorationCap > minExplorationCap {
-					explorationCap -= ef / 8 // Shrink by 12.5% of ef
-					if explorationCap < minExplorationCap {
-						explorationCap = minExplorationCap
-					}
-					stagnantIterations = 0
-				}
 			}
 		}
 
@@ -1270,21 +1015,13 @@ func (h *HNSW) searchLayerUnfiltered(s *searcher.Searcher, g *graph, query []flo
 				raw = node.GetConnectionsRaw(g.arena, level, h.maxConnectionsPerLayer, h.maxConnectionsLayer0)
 			}
 
-			// PREFETCH OPTIMIZATION: Issue prefetch hints for all neighbor vectors
-			// before processing them. This hides memory latency by loading vectors
-			// into CPU cache while we do visited checks and other bookkeeping.
-			// The prefetch happens asynchronously and doesn't block.
-			if prefetcher != nil && len(raw) > 0 {
-				prefetchCount = 0
-				for i := 0; i < len(raw) && prefetchCount < len(prefetchBuf); i++ {
-					// Use plain load - safe because we already loaded raw slice
-					next := NeighborFromUint64(raw[i])
-					prefetchBuf[prefetchCount] = next.ID
-					prefetchCount++
+			// Hint the first neighborhood while checking visited rows.
+			if dist.fallback == nil {
+				n := min(len(raw), len(neighbors))
+				for i := range n {
+					neighbors[i] = NeighborFromUint64(raw[i]).ID
 				}
-				if prefetchCount > 0 {
-					prefetcher.Prefetch(prefetchBuf[:prefetchCount])
-				}
+				dist.snapshot.Prefetch(neighbors[:n])
 			}
 
 			// Get current worst distance for short-circuiting
@@ -1303,7 +1040,7 @@ func (h *HNSW) searchLayerUnfiltered(s *searcher.Searcher, g *graph, query []flo
 				// Combined check+visit: returns true if already visited
 				// Use fully optimized version with hoisted epoch when capacity is guaranteed
 				var alreadyVisited bool
-				if canUseUnsafe && int(next.ID) < visitedCapacity {
+				if uint64(next.ID) < uint64(visitedCapacity) {
 					alreadyVisited = visited.CheckAndVisitWithEpoch(next.ID, epoch)
 				} else {
 					alreadyVisited = visited.CheckAndVisit(next.ID)
@@ -1315,14 +1052,13 @@ func (h *HNSW) searchLayerUnfiltered(s *searcher.Searcher, g *graph, query []flo
 
 				// Distance short-circuiting: when we have enough results and L2 metric,
 				// use bounded distance to exit early if partial sum exceeds worst result.
-				// This saves 10-20% compute for high-dimensional vectors.
 				// Note: vectors should now be in L2 cache due to prefetching above.
 				var nextDist float32
 				if useShortCircuit && hasBound {
 					vec, ok := h.vectors.GetVector(next.ID)
 					if ok {
 						var exceeded bool
-						nextDist, exceeded = distance.SquaredL2Bounded(query, vec, bound)
+						nextDist, exceeded = distance.SquaredL2Bounded(dist.query, vec, bound)
 						stats.DistanceComputations++
 						if exceeded {
 							// Skip this candidate - partial distance already exceeds bound
@@ -1333,20 +1069,21 @@ func (h *HNSW) searchLayerUnfiltered(s *searcher.Searcher, g *graph, query []flo
 						nextDist = math.MaxFloat32
 					}
 				} else {
-					nextDist = distFunc(next.ID)
+					nextDist = dist.at(next.ID)
 					stats.DistanceComputations++
 				}
 
-				shouldExplore := true
-				if hasBound && nextDist > bound {
-					shouldExplore = false
-				}
+				if !hasBound || nextDist < bound {
+					candidates.PushItem(searcher.PriorityQueueItem{Node: next.ID, Distance: nextDist})
 
-				if shouldExplore {
-					// Bounded exploration: cap queue size to avoid heap explosion
-					candidates.TryPushBounded(searcher.PriorityQueueItem{Node: next.ID, Distance: nextDist}, explorationCap)
-
-					// Only check tombstones (no filter)
+					// A rejected row may be the only bridge to a closer match.
+					if filter != nil {
+						if !filter.Matches(uint32(next.ID)) {
+							stats.NodesRejectedByFilter++
+							continue
+						}
+						stats.NodesPassedFilter++
+					}
 					if !g.tombstones.Test(uint32(next.ID)) {
 						results.PushItemBounded(searcher.PriorityQueueItem{Node: next.ID, Distance: nextDist}, ef)
 						// Update bound for next iteration
@@ -1359,176 +1096,6 @@ func (h *HNSW) searchLayerUnfiltered(s *searcher.Searcher, g *graph, query []flo
 				}
 			}
 		}
-	}
-}
-
-// searchLayerPredicateAware implements ACORN-style predicate-aware graph traversal.
-// Key optimizations for 20-40% speedup on high-selectivity (50-90%) filters:
-// 1. Check predicate BEFORE distance computation (cheap O(1) bitmap vs expensive O(d) SIMD)
-// 2. Use cached edge distances for navigation through filtered-out nodes
-// 3. Adaptive termination that doesn't quit early when results are sparse
-// 4. Two-queue separation: navigation candidates vs result candidates
-// 5. Filter gate tracking for query feedback and adaptive traversal
-// 6. Vector prefetching to hide memory latency for distance computation
-// 7. Frozen-mode plain loads when arena is frozen for 15-25% QPS improvement
-func (h *HNSW) searchLayerPredicateAware(s *searcher.Searcher, g *graph, epID model.RowID, epDist float32, level int, ef int, filter segment.Filter, distFunc DistFunc) {
-	h.initializeSearch(s, epID)
-	h.processEntryPoint(s, g, epID, epDist, filter)
-
-	candidates := s.ScratchCandidates // Navigation candidates (explore graph)
-	results := s.Candidates           // Result candidates (pass filter)
-	visited := s.Visited
-	stats := &s.FilterGateStats // Track filter effectiveness
-
-	// Vector prefetching: hoist interface check outside loop
-	prefetcher := h.vectorPrefetch
-
-	// FROZEN-MODE OPTIMIZATION: Check once at search entry
-	isFrozen := g.arena.IsFrozen()
-
-	// Adaptive filter gating threshold:
-	// As we accumulate more results, we can afford to be more aggressive about
-	// skipping filtered-out nodes. This adapts to the actual filter selectivity.
-	consecutiveFilterMisses := 0
-	const filterMissGateThreshold = 10 // After N consecutive misses, tighten gating
-
-	// Reusable prefetch buffer to avoid allocations
-	var prefetchBuf [32]model.RowID
-	var prefetchCount int
-
-	for candidates.Len() > 0 {
-		curr, _ := candidates.PopItem()
-
-		// Adaptive termination for filtered search:
-		// Don't terminate early if we haven't found enough results, even if
-		// navigation candidates look worse. Filtered-out nodes may lead to
-		// nodes that pass the filter.
-		if results.Len() >= ef {
-			worst, _ := results.TopItem()
-			if curr.Distance > worst.Distance {
-				break
-			}
-		}
-
-		node := h.getNode(g, curr.Node)
-		if !node.IsZero() {
-			// Use frozen-mode plain loads when arena is read-only
-			var raw []uint64
-			if isFrozen {
-				raw = node.GetConnectionsRawFrozen(g.arena, level, h.maxConnectionsPerLayer, h.maxConnectionsLayer0)
-			} else {
-				raw = node.GetConnectionsRaw(g.arena, level, h.maxConnectionsPerLayer, h.maxConnectionsLayer0)
-			}
-
-			// PREFETCH OPTIMIZATION: For predicate-aware search, we prefetch vectors
-			// for ALL neighbors since we don't know which will pass the filter yet.
-			// Even filtered-out nodes may need distance computation for navigation.
-			// The prefetch happens asynchronously while we do filter checks.
-			if prefetcher != nil && len(raw) > 0 {
-				prefetchCount = 0
-				for i := 0; i < len(raw) && prefetchCount < len(prefetchBuf); i++ {
-					// Use plain load - raw slice already acquired
-					next := NeighborFromUint64(raw[i])
-					prefetchBuf[prefetchCount] = next.ID
-					prefetchCount++
-				}
-				if prefetchCount > 0 {
-					prefetcher.Prefetch(prefetchBuf[:prefetchCount])
-				}
-			}
-
-			for i := 0; i < len(raw); i++ {
-				// Use plain load - raw slice already acquired
-				next := NeighborFromUint64(raw[i])
-
-				// Combined check+visit: returns true if already visited
-				if visited.CheckAndVisit(next.ID) {
-					continue
-				}
-				stats.NodesVisited++
-
-				// PREDICATE-FIRST EVALUATION (ACORN optimization)
-				// Check filter BEFORE computing distance - O(1) bitmap lookup vs O(d) SIMD
-				passesFilter := filter.Matches(uint32(next.ID))
-				isDeleted := g.tombstones.Test(uint32(next.ID))
-
-				// Track filter effectiveness for query feedback
-				if passesFilter {
-					stats.NodesPassedFilter++
-					consecutiveFilterMisses = 0
-				} else {
-					stats.NodesRejectedByFilter++
-					consecutiveFilterMisses++
-				}
-
-				// Deferred distance computation decision with adaptive gating
-				// Note: vectors should now be in L2 cache due to prefetching above.
-				var nextDist float32
-				if passesFilter && !isDeleted {
-					// Node passes filter - MUST compute distance for results
-					nextDist = distFunc(next.ID)
-					stats.DistanceComputations++
-				} else if results.Len() < ef/2 {
-					// Haven't found enough results yet - explore more aggressively
-					// Use cached edge distance if available, otherwise compute
-					if next.Dist > 0 {
-						nextDist = next.Dist // Use pre-computed edge distance
-					} else {
-						nextDist = distFunc(next.ID)
-						stats.DistanceComputations++
-					}
-				} else if results.Len() < ef {
-					// Have some results but not full - be selective about exploration
-					// Adaptive gating: if we've had many consecutive filter misses,
-					// the filter is highly selective - skip more aggressively
-					if consecutiveFilterMisses > filterMissGateThreshold {
-						stats.ExpansionsSkipped++
-						continue // Skip - filter is highly selective
-					}
-					// Only compute distance if edge suggests this is a good candidate
-					if next.Dist > 0 && results.Len() > 0 {
-						worst, _ := results.TopItem()
-						if next.Dist > worst.Distance*1.5 {
-							stats.ExpansionsSkipped++
-							continue // Skip obviously bad navigation candidates
-						}
-					}
-					nextDist = distFunc(next.ID)
-					stats.DistanceComputations++
-				} else {
-					// Have enough results - skip filtered nodes entirely
-					stats.ExpansionsSkipped++
-					continue
-				}
-
-				// Pruning check with adaptive threshold
-				shouldExplore := true
-				if results.Len() >= ef {
-					worst, _ := results.TopItem()
-					if nextDist > worst.Distance {
-						shouldExplore = false
-					}
-				}
-
-				if shouldExplore {
-					// Always add to navigation candidates for traversal
-					candidates.PushItem(searcher.PriorityQueueItem{Node: next.ID, Distance: nextDist})
-
-					// Only add to results if passes filter AND not deleted
-					if passesFilter && !isDeleted {
-						results.PushItemBounded(searcher.PriorityQueueItem{Node: next.ID, Distance: nextDist}, ef)
-					}
-				}
-			}
-		}
-	}
-}
-
-// processEntryPointUnfiltered handles entry point for unfiltered search.
-func (h *HNSW) processEntryPointUnfiltered(s *searcher.Searcher, g *graph, epID model.RowID, epDist float32) {
-	s.ScratchCandidates.PushItem(searcher.PriorityQueueItem{Node: epID, Distance: epDist})
-	if !g.tombstones.Test(uint32(epID)) {
-		s.Candidates.PushItem(searcher.PriorityQueueItem{Node: epID, Distance: epDist})
 	}
 }
 
@@ -1550,16 +1117,39 @@ func (h *HNSW) processEntryPoint(s *searcher.Searcher, g *graph, epID model.RowI
 	}
 }
 
-// dist computes distance between vector and node ID.
-func (h *HNSW) dist(v []float32, id model.RowID) float32 {
-	if h.distOp != nil {
-		return h.distOp(id, v)
+// Keep one query and vector view for the traversal. A columnar snapshot
+// avoids a store lookup for each neighbor.
+type queryDistance struct {
+	query    []float32
+	metric   distance.Metric
+	snapshot vectorstore.VectorSnapshot
+	fallback vectorstore.VectorStore
+}
+
+func (h *HNSW) distanceTo(q []float32) queryDistance {
+	d := queryDistance{query: q, metric: h.opts.DistanceType}
+	if store, ok := h.vectors.(interface {
+		Snapshot() vectorstore.VectorSnapshot
+	}); ok {
+		d.snapshot = store.Snapshot()
+	} else {
+		d.fallback = h.vectors
 	}
-	d, ok := h.vectors.ComputeDistance(id, v, h.opts.DistanceType)
+	return d
+}
+
+func (d *queryDistance) at(id model.RowID) float32 {
+	var score float32
+	var ok bool
+	if d.fallback == nil {
+		score, ok = d.snapshot.ComputeDistance(id, d.query, d.metric)
+	} else {
+		score, ok = d.fallback.ComputeDistance(id, d.query, d.metric)
+	}
 	if !ok {
 		return math.MaxFloat32
 	}
-	return d
+	return score
 }
 
 // Delete marks a node as deleted (logical delete).
@@ -1575,22 +1165,15 @@ func (h *HNSW) Delete(id model.RowID) error {
 	g.shardedLocks[uint64(id)%uint64(len(g.shardedLocks))].Lock()
 	defer g.shardedLocks[uint64(id)%uint64(len(g.shardedLocks))].Unlock()
 
-	// Ensure bitset capacity
-	g.tombstones.Grow(uint32(id) + 1)
-	if g.tombstones.Test(uint32(id)) {
+	// Allocation failures leave holes in the ID sequence. Only a published
+	// live node can become a deletion.
+	if h.getNode(g, id).IsZero() {
 		return nil
 	}
-	g.tombstones.Set(uint32(id))
-
-	// We do NOT remove from graph or release ID.
-	// This preserves graph connectivity and avoids O(N) entry point scans.
-	// The node remains in the graph but is ignored during searcher.
-
-	// We can optionally delete the vector data to save memory,
-	// but keeping it might be safer for concurrent readers.
-	// For now, we keep it.
-
-	g.countAtomic.Add(-1)
+	g.tombstones.Grow(uint32(id) + 1)
+	if !g.tombstones.TestAndSet(uint32(id)) {
+		g.countAtomic.Add(-1)
+	}
 	return nil
 }
 
@@ -1647,24 +1230,7 @@ func (h *HNSW) knnSearchInternal(q []float32, k int, opts *SearchOptions, buf *[
 		return err
 	}
 
-	var distFunc DistFunc
-	if snapshottable, ok := h.vectors.(interface {
-		Snapshot() vectorstore.VectorSnapshot
-	}); ok {
-		snap := snapshottable.Snapshot()
-		distFunc = func(id model.RowID) float32 {
-			d, _ := snap.ComputeDistance(id, q, h.opts.DistanceType)
-			return d
-		}
-	} else if h.distOp != nil {
-		distFunc = func(id model.RowID) float32 {
-			return h.distOp(id, q)
-		}
-	} else {
-		distFunc = func(id model.RowID) float32 {
-			return h.dist(q, id)
-		}
-	}
+	dist := h.distanceTo(q)
 
 	// Optimization: Hybrid Filtered Search
 	// If the filter exposes a bitmap and selectivity is low, scan the bitmap directly.
@@ -1683,7 +1249,7 @@ func (h *HNSW) knnSearchInternal(q []float32, k int, opts *SearchOptions, buf *[
 				)
 
 				if total > 0 && (float64(card) < float64(total)*selectivityThreshold || card < absoluteThreshold) {
-					if err := h.searchBitmap(s, k, bm, distFunc); err != nil {
+					if err := h.searchBitmap(s, k, bm, &dist); err != nil {
 						return err
 					}
 					goto extractResults
@@ -1692,7 +1258,7 @@ func (h *HNSW) knnSearchInternal(q []float32, k int, opts *SearchOptions, buf *[
 		}
 	}
 
-	if err := h.searchExecute(s, q, k, opts, distFunc); err != nil {
+	if err := h.searchExecute(s, k, opts, &dist); err != nil {
 		return err
 	}
 
@@ -1719,7 +1285,7 @@ extractResults:
 }
 
 // KNNSearchWithContext performs a K-nearest neighbor search using the provided Searcher context.
-// NOTE: Context is checked at entry only. Graph traversal is bounded by EF and context-free.
+// Cancellation is checked at entry. EF limits retained results, not visits.
 func (h *HNSW) KNNSearchWithContext(ctx context.Context, s *searcher.Searcher, q []float32, k int, opts *SearchOptions) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1731,32 +1297,13 @@ func (h *HNSW) KNNSearchWithContext(ctx context.Context, s *searcher.Searcher, q
 		return err
 	}
 
-	var distFunc DistFunc
-	// Try to get a snapshot for lock-free distance calculation
-	if snapshottable, ok := h.vectors.(interface {
-		Snapshot() vectorstore.VectorSnapshot
-	}); ok {
-		snap := snapshottable.Snapshot()
-		distFunc = func(id model.RowID) float32 {
-			d, _ := snap.ComputeDistance(id, q, h.opts.DistanceType)
-			return d
-		}
-	} else if h.distOp != nil {
-		distFunc = func(id model.RowID) float32 {
-			return h.distOp(id, q)
-		}
-	} else {
-		distFunc = func(id model.RowID) float32 {
-			return h.dist(q, id)
-		}
-	}
+	dist := h.distanceTo(q)
 
-	return h.searchExecute(s, q, k, opts, distFunc)
+	return h.searchExecute(s, k, opts, &dist)
 }
 
 // searchExecute is the context-free core search implementation.
-// Bounded by EF, no context checks during traversal.
-func (h *HNSW) searchExecute(s *searcher.Searcher, q []float32, k int, opts *SearchOptions, distFunc DistFunc) error {
+func (h *HNSW) searchExecute(s *searcher.Searcher, k int, opts *SearchOptions, dist *queryDistance) error {
 	g := h.currentGraph.Load()
 	if g == nil {
 		return fmt.Errorf("hnsw graph is nil")
@@ -1773,7 +1320,6 @@ func (h *HNSW) searchExecute(s *searcher.Searcher, q []float32, k int, opts *Sea
 	}
 
 	// Pre-size VisitedSet to avoid allocations during traversal
-	// Use graph size as hint; actual visits are typically 2-5% of graph
 	graphSize := int(g.countAtomic.Load())
 	if graphSize > 0 {
 		s.Visited.EnsureCapacity(graphSize)
@@ -1781,23 +1327,19 @@ func (h *HNSW) searchExecute(s *searcher.Searcher, q []float32, k int, opts *Sea
 
 	ef := h.determineEF(k, opts, g.countAtomic.Load())
 
-	// Pre-size PriorityQueues to EF to avoid growslice in hot path.
-	// This is critical - pprof shows growslice at ~20% CPU for mid-selectivity searches.
-	// Candidates (results) needs ef capacity, ScratchCandidates (exploration) needs 2*ef.
-	s.Candidates.EnsureCapacity(ef)
-	s.ScratchCandidates.EnsureCapacity(ef * 2)
+	// Reserve only what this shard could visit. The frontier can grow
+	// as closer neighbors are discovered.
+	s.Candidates.EnsureCapacity(min(graphSize, ef))
+	s.ScratchCandidates.EnsureCapacity(min(graphSize, 2*min(graphSize, ef)))
 
-	currID, currDist := h.greedySearch(s, g, model.RowID(epID), distFunc)
+	currID, currDist := h.greedySearch(s, g, model.RowID(epID), dist)
 
-	// 2. Search layer 0 with pre-filtering
 	var filter segment.Filter
-	var selectivity float64
 	if opts != nil {
 		filter = opts.Filter
-		selectivity = opts.Selectivity
 	}
 
-	h.searchLayer(s, g, q, currID, currDist, 0, ef, filter, selectivity, distFunc)
+	h.searchLayer(s, g, currID, currDist, 0, ef, filter, dist)
 	return nil
 }
 
@@ -1863,12 +1405,12 @@ func (h *HNSW) determineEF(k int, opts *SearchOptions, totalCount int64) int {
 	return ef
 }
 
-func (h *HNSW) greedySearch(s *searcher.Searcher, g *graph, epID model.RowID, distFunc DistFunc) (model.RowID, float32) {
+func (h *HNSW) greedySearch(s *searcher.Searcher, g *graph, epID model.RowID, dist *queryDistance) (model.RowID, float32) {
 	// 1. Greedy to layer 0
 	currID := epID
 	s.FilterGateStats.NodesVisited++
 	s.FilterGateStats.DistanceComputations++
-	currDist := distFunc(currID)
+	currDist := dist.at(currID)
 	maxLevel := int(g.maxLevelAtomic.Load())
 
 	// FROZEN-MODE OPTIMIZATION: Check once at entry
@@ -1892,7 +1434,7 @@ func (h *HNSW) greedySearch(s *searcher.Searcher, g *graph, epID model.RowID, di
 					next := NeighborFromUint64(raw[i])
 					s.FilterGateStats.NodesVisited++
 					s.FilterGateStats.DistanceComputations++
-					nextDist := distFunc(next.ID)
+					nextDist := dist.at(next.ID)
 					if nextDist < currDist {
 						currID = next.ID
 						currDist = nextDist
@@ -1912,10 +1454,6 @@ func (h *HNSW) KNNSearchStream(ctx context.Context, q []float32, k int, opts *Se
 			yield(SearchResult{}, err)
 			return
 		}
-		g := h.currentGraph.Load()
-		g.arena.IncRef()
-		defer g.arena.DecRef()
-
 		// Acquire Searcher
 		s := searcher.Get()
 		defer searcher.Put(s)
@@ -1926,44 +1464,11 @@ func (h *HNSW) KNNSearchStream(ctx context.Context, q []float32, k int, opts *Se
 			return
 		}
 
-		// Create distFunc
-		var distFunc DistFunc
-		if snapshottable, ok := h.vectors.(interface {
-			Snapshot() vectorstore.VectorSnapshot
-		}); ok {
-			snap := snapshottable.Snapshot()
-			distFunc = func(nid model.RowID) float32 {
-				d, _ := snap.ComputeDistance(nid, q, h.opts.DistanceType)
-				return d
-			}
-		} else if h.distOp != nil {
-			distFunc = func(nid model.RowID) float32 {
-				return h.distOp(nid, q)
-			}
-		} else {
-			distFunc = func(nid model.RowID) float32 {
-				return h.dist(q, nid)
-			}
-		}
-
-		epID := g.entryPointAtomic.Load()
-		if h.getNode(g, model.RowID(epID)).IsZero() {
+		dist := h.distanceTo(q)
+		if err := h.searchExecute(s, k, opts, &dist); err != nil {
+			yield(SearchResult{}, err)
 			return
 		}
-
-		ef := h.determineEF(k, opts, g.countAtomic.Load())
-
-		currID, currDist := h.greedySearch(s, g, model.RowID(epID), distFunc)
-
-		// 2. Search layer 0 with pre-filtering
-		var filter segment.Filter
-		var selectivity float64
-		if opts != nil {
-			filter = opts.Filter
-			selectivity = opts.Selectivity
-		}
-
-		h.searchLayer(s, g, q, currID, currDist, 0, ef, filter, selectivity, distFunc)
 		h.yieldResults(s.Candidates, k, yield)
 	}
 }
@@ -2005,25 +1510,7 @@ func (h *HNSW) BruteSearch(ctx context.Context, query []float32, k int, filter f
 		return nil, err
 	}
 
-	// Create distFunc
-	var distFunc DistFunc
-	if snapshottable, ok := h.vectors.(interface {
-		Snapshot() vectorstore.VectorSnapshot
-	}); ok {
-		snap := snapshottable.Snapshot()
-		distFunc = func(nid model.RowID) float32 {
-			d, _ := snap.ComputeDistance(nid, q, h.opts.DistanceType)
-			return d
-		}
-	} else if h.distOp != nil {
-		distFunc = func(nid model.RowID) float32 {
-			return h.distOp(nid, q)
-		}
-	} else {
-		distFunc = func(nid model.RowID) float32 {
-			return h.dist(q, nid)
-		}
-	}
+	dist := h.distanceTo(q)
 
 	nodes := g.nodes.Load()
 	if nodes != nil {
@@ -2031,7 +1518,7 @@ func (h *HNSW) BruteSearch(ctx context.Context, query []float32, k int, filter f
 			if seg == nil {
 				continue
 			}
-			if err := h.scanSegment(seg, i, k, filter, pq, distFunc); err != nil {
+			if err := h.scanSegment(seg, i, k, filter, pq, &dist); err != nil {
 				return nil, err
 			}
 		}
@@ -2045,7 +1532,7 @@ func (h *HNSW) BruteSearch(ctx context.Context, query []float32, k int, filter f
 	return res, nil
 }
 
-func (h *HNSW) scanSegment(seg *NodeSegment, segIdx int, k int, filter func(id model.RowID) bool, pq *searcher.PriorityQueue, distFunc DistFunc) error {
+func (h *HNSW) scanSegment(seg *NodeSegment, segIdx int, k int, filter func(id model.RowID) bool, pq *searcher.PriorityQueue, dist *queryDistance) error {
 	baseID := uint32(segIdx) * nodeSegmentSize
 	for j := range seg {
 		val := seg[j].Load()
@@ -2058,7 +1545,7 @@ func (h *HNSW) scanSegment(seg *NodeSegment, segIdx int, k int, filter func(id m
 			continue
 		}
 
-		d := distFunc(id)
+		d := dist.at(id)
 		if pq.Len() < k {
 			pq.PushItem(searcher.PriorityQueueItem{Node: id, Distance: d})
 		} else {
@@ -2201,7 +1688,7 @@ func newDistanceFunc(metric distance.Metric) (distance.Func, error) {
 
 // searchBitmap performs a brute-force search over the IDs in the bitmap.
 // This is used for highly selective filters where graph traversal is inefficient.
-func (h *HNSW) searchBitmap(s *searcher.Searcher, k int, bm segment.Bitmap, distFunc DistFunc) error {
+func (h *HNSW) searchBitmap(s *searcher.Searcher, k int, bm segment.Bitmap, dist *queryDistance) error {
 	s.Candidates.Reset()
 
 	g := h.currentGraph.Load()
@@ -2216,10 +1703,10 @@ func (h *HNSW) searchBitmap(s *searcher.Searcher, k int, bm segment.Bitmap, dist
 		}
 
 		id := model.RowID(idU32)
-		dist := distFunc(id)
+		score := dist.at(id)
 
 		// Use TryPushBounded for O(log k) bounded push
-		s.Candidates.TryPushBounded(searcher.PriorityQueueItem{Node: id, Distance: dist}, k)
+		s.Candidates.TryPushBounded(searcher.PriorityQueueItem{Node: id, Distance: score}, k)
 		return true
 	})
 

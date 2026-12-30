@@ -1,11 +1,14 @@
 package benchmark_test
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"testing"
 
 	"github.com/hupe1980/vecgo"
+	"github.com/hupe1980/vecgo/blobstore"
+	"github.com/hupe1980/vecgo/internal/engine"
 	"github.com/hupe1980/vecgo/metadata"
 	"github.com/hupe1980/vecgo/model"
 	"github.com/hupe1980/vecgo/testutil"
@@ -166,5 +169,79 @@ func BenchmarkReadPage(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// Different ID strides can touch very different numbers of physical blocks.
+func BenchmarkRemoteFirstRead(b *testing.B) {
+	const count = 6144
+	ctx := b.Context()
+	store := &readMeter{BlobStore: blobstore.NewMemoryStore()}
+	db, err := vecgo.Open(ctx, vecgo.Remote(store), vecgo.Create(384, vecgo.MetricL2))
+	if err != nil {
+		b.Fatal(err)
+	}
+	vectors, bodies := make([][]float32, count), make([][]byte, count)
+	for i := range vectors {
+		vectors[i] = make([]float32, 384)
+		vectors[i][0] = float32(i)
+		bodies[i] = make([]byte, 1024)
+		binary.LittleEndian.PutUint32(bodies[i], uint32(i))
+	}
+	ids, err := db.BatchInsertDeferred(ctx, vectors, nil, bodies)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := db.Commit(ctx); err != nil {
+		b.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		b.Fatal(err)
+	}
+	for _, size := range []int64{0, 64 << 10} {
+		opts := []vecgo.Option{vecgo.ReadOnly()}
+		label := "default"
+		if size > 0 {
+			label = "64KiB"
+			opts = append(opts, engine.WithBlockCacheBlockSize(size))
+		}
+		for _, step := range []int{0, 1, 95, 96} {
+			b.Run(fmt.Sprintf("%s/stride%d", label, step), func(b *testing.B) {
+				keys := make([]vecgo.ID, 64)
+				if step == 0 {
+					keys = keys[:1]
+				}
+				for i := range keys {
+					keys[i] = ids[1+i*step]
+				}
+				var calls, bytes int64
+				b.ReportAllocs()
+				for b.Loop() {
+					reader, err := vecgo.Open(ctx, vecgo.Remote(store), opts...)
+					if err != nil {
+						b.Fatal(err)
+					}
+					store.requests.Store(0)
+					store.bytes.Store(0)
+					rows, err := reader.GetMany(ctx, keys, vecgo.PayloadField)
+					calls += store.requests.Load()
+					bytes += store.bytes.Load()
+					if closeErr := reader.Close(); closeErr != nil {
+						b.Fatal(closeErr)
+					}
+					if err != nil || len(rows) != len(keys) {
+						b.Fatalf("read %d rows: %v", len(rows), err)
+					}
+					for i, row := range rows {
+						if row == nil || row.ID != keys[i] || len(row.Payload) != 1024 ||
+							binary.LittleEndian.Uint32(row.Payload) != uint32(1+i*step) {
+							b.Fatalf("incorrect row for ID %d", keys[i])
+						}
+					}
+				}
+				b.ReportMetric(float64(calls)/float64(b.N), "reads/lookup")
+				b.ReportMetric(float64(bytes)/float64(b.N), "bytes/lookup")
+			})
+		}
 	}
 }

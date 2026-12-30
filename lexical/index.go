@@ -7,7 +7,8 @@ import (
 )
 
 // Index supplies a keyword ranking for one database handle. Provide a fresh
-// instance for each open. Vecgo closes it after use or a failed rebuild.
+// instance for each open. Once options pass validation, Vecgo closes the
+// index when initialization fails or when the handle closes.
 // Search may run concurrently. Callbacks run inside a database operation and
 // must not call back into the same DB or retain an eligibility callback.
 type Index interface {
@@ -16,9 +17,17 @@ type Index interface {
 	// Delete removes a document. It must succeed for missing IDs, including
 	// records without text and cleanup after a failed Add.
 	Delete(id model.ID) error
-	// Search performs a keyword search and returns a list of candidates.
-	// The context can be used for cancellation.
+	// Search returns up to k unique IDs in rank order with finite scores.
+	// Vecgo ignores all other fields. Honor context cancellation.
 	Search(ctx context.Context, text string, k int) ([]model.Candidate, error)
 	// Close closes the index.
 	Close() error
+}
+
+// FilteredIndex can exclude ineligible IDs before the top-k cutoff.
+// Call accept synchronously during SearchFiltered and propagate errors.
+// Without this method a filtered query requests the full keyword ranking.
+type FilteredIndex interface {
+	Index
+	SearchFiltered(ctx context.Context, text string, k int, accept func(model.ID) (bool, error)) ([]model.Candidate, error)
 }

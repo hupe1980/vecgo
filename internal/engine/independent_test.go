@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"runtime"
 	"testing"
 	"time"
 
@@ -287,4 +288,73 @@ func TestReadRelease(t *testing.T) {
 			require.Empty(t, e.readPins)
 		}
 	}
+}
+
+func TestMembershipReads(t *testing.T) {
+	ctx := t.Context()
+	e := readFixture(t)
+	ref := e.current.Load().sortedSegments[0]
+	denied := errors.New("unexpected physical row access")
+	ref.Segment = finalFetch{ref.Segment, func([]uint32) error { return denied }}
+	r, err := e.Get(ctx, 1, IDField)
+	require.NoError(t, err)
+	require.Equal(t, &model.Record{ID: 1}, r)
+	rs, err := e.GetMany(ctx, []model.ID{1, 2, 1}, IDField, IDField)
+	require.NoError(t, err)
+	require.Equal(t, []*model.Record{{ID: 1}, nil, {ID: 1}}, rs)
+	rs[0].ID = 10
+	require.EqualValues(t, 1, rs[2].ID)
+	_, err = e.Get(ctx, 1, IDField, PayloadField)
+	require.ErrorIs(t, err, denied)
+	_, err = e.Insert(ctx, []float32{2}, nil, nil)
+	require.NoError(t, err)
+	var keys []model.ID
+	for r, err := range e.Scan(ctx, WithScanFields(IDField)) {
+		require.NoError(t, err)
+		require.Empty(t, e.readPins, "ID-only scans must not retain segment files")
+		keys = append(keys, r.ID)
+		if r.ID == 1 {
+			require.NoError(t, e.Delete(ctx, 2))
+			require.NoError(t, e.Close())
+		}
+	}
+	require.Equal(t, []model.ID{1, 2}, keys)
+}
+
+func TestBatchStats(t *testing.T) {
+	old := runtime.GOMAXPROCS(2)
+	defer runtime.GOMAXPROCS(old)
+	ctx := t.Context()
+	e := readFixture(t)
+	ref := e.current.Load().sortedSegments[0]
+	joined, release := make(chan struct{}, 2), make(chan struct{})
+	ref.Segment = finalFetch{ref.Segment, func([]uint32) error {
+		joined <- struct{}{}
+		<-release
+		return nil
+	}}
+	var stats model.QueryStats
+	opt := func(o *model.SearchOptions) { o.Stats = &stats }
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.BatchSearch(ctx, [][]float32{{1}, {2}}, 1, opt)
+		done <- err
+	}()
+	for range 2 {
+		select {
+		case <-joined:
+		case err := <-done:
+			t.Fatalf("batch returned before both fetches: %v", err)
+		case <-time.After(5 * time.Second):
+			close(release)
+			<-done
+			t.Fatal("stats serialized batch workers")
+		}
+	}
+	close(release)
+	require.NoError(t, <-done)
+	require.Equal(t, 1, stats.CandidatesReturned)
+	_, err := e.BatchSearch(ctx, [][]float32{{1}, nil}, 1, opt)
+	require.ErrorIs(t, err, ErrInvalidArgument)
+	require.Equal(t, model.QueryStats{}, stats)
 }

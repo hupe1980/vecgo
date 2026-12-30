@@ -12,11 +12,6 @@ import (
 	"github.com/hupe1980/vecgo/model"
 )
 
-// A selector-aware index can discard ineligible lexical matches before top-k.
-type filteredIndex interface {
-	SearchFiltered(context.Context, string, int, func(model.ID) (bool, error)) ([]model.Candidate, error)
-}
-
 // HybridSearch combines one-based ranks from eligible vector and text results.
 // Both rankings and the final projection use the same read view.
 func (e *Engine) HybridSearch(ctx context.Context, q []float32, text string, k, rrfK int, opts ...func(*model.SearchOptions)) (rows []model.Candidate, err error) {
@@ -34,8 +29,8 @@ func (e *Engine) HybridSearch(ctx context.Context, q []float32, text string, k, 
 		return nil, err
 	}
 	defer view.release()
-	if e.lexicalIndex == nil {
-		return nil, fmt.Errorf("%w: lexical index not configured", ErrInvalidArgument)
+	if err := e.checkText(); err != nil {
+		return nil, err
 	}
 	if o.Stats != nil {
 		defer func() {
@@ -57,72 +52,21 @@ func (e *Engine) HybridSearch(ctx context.Context, q []float32, text string, k, 
 	if err != nil || k == 0 {
 		return nil, err
 	}
-	snap := view.snap
-	eligible := func(id model.ID) (bool, error) {
-		loc, ok := e.pkIndex.Get(id)
-		if !ok || o.Filter == nil {
-			return ok, nil
-		}
-		seg := snap.segment(loc.SegmentID)
-		if seg == nil {
-			return false, ErrCorrupt
-		}
-		row := uint32(loc.RowID)
-		var keys [1]model.ID
-		if err := seg.FetchIDs(ctx, []uint32{row}, keys[:]); err != nil {
-			return false, err
-		}
-		if keys[0] != id {
-			return false, ErrCorrupt
-		}
-		return seg.MatchesMetadata(ctx, row, o.Filter)
-	}
-	var lex []model.Candidate
-	idx, filtered := e.lexicalIndex.(filteredIndex)
-	if filtered {
-		lex, err = idx.SearchFiltered(ctx, text, window, eligible)
-	} else {
-		// Plug-ins without selector support must expose the full ranking for a filter.
-		limit := window
-		if o.Filter != nil {
-			limit = live
-		}
-		lex, err = e.lexicalIndex.Search(ctx, text, limit)
-	}
+	lex, _, err := view.rankText(ctx, text, window, o.Filter)
 	if err != nil {
-		return nil, fmt.Errorf("lexical search: %w", err)
-	}
-	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	scores := make(map[model.ID]fusionRanks, len(vec))
 	for rank, row := range vec {
 		scores[row.ID] = fusionRanks{first: uint64(rank + 1)}
 	}
-	seen := make(map[model.ID]struct{}, min(window, len(lex)))
-	for _, row := range lex {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if _, ok := seen[row.ID]; ok {
-			continue
-		}
-		// Verify third-party results even when a plug-in implements SearchFiltered.
-		if ok, err := eligible(row.ID); err != nil {
-			return nil, err
-		} else if !ok {
-			continue
-		}
-		seen[row.ID] = struct{}{}
+	for i, row := range lex {
 		r := scores[row.ID]
-		r.second = uint64(len(seen))
+		r.second = uint64(i + 1)
 		if r.first == 0 || r.first > r.second {
 			r.first, r.second = r.second, r.first
 		}
 		scores[row.ID] = r
-		if len(seen) == window {
-			break
-		}
 	}
 	rows = make([]model.Candidate, 0, len(scores))
 	for id, score := range scores {
@@ -139,12 +83,14 @@ func (e *Engine) HybridSearch(ctx context.Context, q []float32, text string, k, 
 	}
 	slices.SortFunc(rows, compareFused)
 	rows = rows[:min(len(rows), k)]
-	s := searcher.Get()
-	defer searcher.Put(s)
-	if err := view.materialize(ctx, rows, o, s); err != nil {
-		return nil, err
+	if o.IncludeVector || o.IncludeMetadata || o.IncludePayload {
+		s := searcher.Get()
+		defer searcher.Put(s)
+		if err := view.materialize(ctx, rows, o, s); err != nil {
+			return nil, err
+		}
+		slices.SortFunc(rows, compareFused)
 	}
-	slices.SortFunc(rows, compareFused)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

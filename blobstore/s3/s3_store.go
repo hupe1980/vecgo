@@ -13,14 +13,7 @@ import (
 )
 
 // Store implements blobstore.BlobStore for S3.
-//
-// Features:
-//   - CRC32C checksum validation for data integrity
-//   - Configurable multipart upload (part size, concurrency)
-//   - Automatic abort of failed multipart uploads
-//   - Production-optimized defaults
-//
-// For S3 Express One Zone (single-digit ms latency), use ExpressStore instead.
+// Use ExpressStore for S3 Express One Zone directory buckets.
 type Store struct {
 	client   Client
 	bucket   string

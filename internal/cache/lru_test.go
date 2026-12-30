@@ -13,13 +13,13 @@ func TestLRUBlockCache(t *testing.T) {
 	c := NewLRUBlockCache(50, rc) // Cache limit 50, Global limit 100
 	ctx := context.Background()
 
-	k1 := CacheKey{SegmentID: 1, Offset: 1}
+	k1 := CacheKey{Handle: 1, Offset: 1}
 	v1 := make([]byte, 20)
 
-	k2 := CacheKey{SegmentID: 1, Offset: 2}
+	k2 := CacheKey{Handle: 1, Offset: 2}
 	v2 := make([]byte, 20)
 
-	k3 := CacheKey{SegmentID: 1, Offset: 3}
+	k3 := CacheKey{Handle: 1, Offset: 3}
 	v3 := make([]byte, 20)
 
 	// 1. Set k1 (20 bytes)
@@ -53,10 +53,10 @@ func TestLRUBlockCache_GlobalLimit(t *testing.T) {
 	c := NewLRUBlockCache(100, rc)
 	ctx := context.Background()
 
-	k1 := CacheKey{SegmentID: 1, Offset: 1}
+	k1 := CacheKey{Handle: 1, Offset: 1}
 	v1 := make([]byte, 20)
 
-	k2 := CacheKey{SegmentID: 1, Offset: 2}
+	k2 := CacheKey{Handle: 1, Offset: 2}
 	v2 := make([]byte, 20)
 
 	// 1. Set k1 (20 bytes)

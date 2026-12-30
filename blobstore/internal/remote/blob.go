@@ -5,10 +5,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
 	"sync"
+
+	"github.com/hupe1980/vecgo/internal/streamio"
 )
 
 // Prefix keeps listing and cleanup within a single directory, even when
@@ -50,17 +53,38 @@ func (b *Blob) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	n, err := io.ReadFull(r, p)
-	if errors.Is(err, io.ErrUnexpectedEOF) && int64(n) == b.Length-off {
+	size := min(int64(len(p)), max(0, b.Length-off))
+	n, err := streamio.ReadFull(ctx, r, p[:size])
+	if err = streamio.CloseRange(ctx, r, err); err == nil && n < len(p) {
 		err = io.EOF
 	}
-	if closeErr := r.Close(); closeErr != nil {
-		return n, errors.Join(err, closeErr)
-	}
-	if err == nil {
-		err = ctx.Err()
-	}
 	return n, err
+}
+
+// Identity holds the validators observed when opening an object. S3's
+// literal "null" version ID can be overwritten and cannot pin a version.
+type Identity struct {
+	ETag    string
+	Version string
+}
+
+// CheckRange guards against servers that ignore Range and send the object's
+// prefix instead. A complete object response can omit Content-Range.
+func (id Identity) CheckRange(body io.ReadCloser, actual Identity, interval string, length, start, end, size int64) (io.ReadCloser, error) {
+	if body == nil {
+		return nil, errors.New("missing object response body")
+	}
+	if (id.ETag != "" && actual.ETag != id.ETag) ||
+		(id.Version != "" && id.Version != "null" && actual.Version != id.Version) {
+		return nil, errors.Join(errors.New("object validator changed or missing during ranged read"), body.Close())
+	}
+	want := fmt.Sprintf("bytes %d-%d/%d", start, end, size)
+	full := start == 0 && end == size-1
+	matches := strings.EqualFold(interval, want) || full && interval == ""
+	if length >= 0 && length != end-start+1 || !matches {
+		return nil, errors.Join(fmt.Errorf("expected %s, received Content-Range %q and length %d", want, interval, length), body.Close())
+	}
+	return body, nil
 }
 
 type writer struct {

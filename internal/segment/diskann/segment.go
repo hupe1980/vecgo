@@ -11,11 +11,11 @@ import (
 
 	"github.com/hupe1980/vecgo/blobstore"
 	"github.com/hupe1980/vecgo/distance"
-
 	"github.com/hupe1980/vecgo/internal/hash"
 	"github.com/hupe1980/vecgo/internal/quantization"
 	"github.com/hupe1980/vecgo/internal/searcher"
 	"github.com/hupe1980/vecgo/internal/segment"
+	"github.com/hupe1980/vecgo/internal/streamio"
 	"github.com/hupe1980/vecgo/metadata"
 	"github.com/hupe1980/vecgo/model"
 )
@@ -114,6 +114,9 @@ func (s *Segment) load(ctx context.Context) error {
 	s.header, err = DecodeHeader(data)
 	if err != nil {
 		return err
+	}
+	if !s.header.PayloadMode.Matches(s.payload) {
+		return fmt.Errorf("%w: graph payload mismatch", segment.ErrCorrupt)
 	}
 	if s.verifyChecksum {
 		if err = segment.VerifyBody(ctx, s.blob, s.data, HeaderSize, s.header.Checksum); err != nil {
@@ -701,85 +704,6 @@ func (s *Segment) readMetadata(ctx context.Context, rowID uint32) (metadata.Docu
 	return md, nil
 }
 
-// Fetch resolves RowIDs to payload columns.
-func (s *Segment) Fetch(ctx context.Context, rows []uint32, cols []string) (segment.RecordBatch, error) {
-	fetchVectors, fetchMetadata, fetchPayloads := segment.SelectedColumns(cols)
-
-	batch := &segment.SimpleRecordBatch{
-		IDs: make([]model.ID, len(rows)),
-	}
-	if fetchVectors {
-		batch.Vectors = make([][]float32, len(rows))
-	}
-	if fetchMetadata {
-		batch.Metadatas = make([]metadata.Document, len(rows))
-	}
-	if fetchPayloads {
-		batch.Payloads = make([][]byte, len(rows))
-	}
-
-	// Optimization: Allocate single backing array for vectors to reduce GC pressure
-	var vectorBacking []float32
-	dim := int(s.header.Dim)
-	if fetchVectors {
-		vectorBacking = make([]float32, len(rows)*dim)
-	}
-
-	for i, rowID := range rows {
-		// Periodic context check (every 64 rows)
-		if i&63 == 0 {
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			default:
-			}
-		}
-
-		if rowID >= s.header.RowCount {
-			return nil, fmt.Errorf("rowID %d out of bounds", rowID)
-		}
-
-		// Fetch ID
-		id, err := s.readID(ctx, rowID, nil)
-		if err != nil {
-			return nil, err
-		}
-		batch.IDs[i] = id
-
-		// Fetch Vector
-		if fetchVectors {
-			vec, err := s.Get(ctx, rowID)
-			if err != nil {
-				return nil, err
-			}
-			// Copy into backing array
-			dst := vectorBacking[i*dim : (i+1)*dim]
-			copy(dst, vec)
-			batch.Vectors[i] = dst
-		}
-
-		// Fetch Metadata
-		if fetchMetadata {
-			md, err := s.readMetadata(ctx, rowID)
-			if err != nil {
-				return nil, err
-			}
-			batch.Metadatas[i] = md
-		}
-
-		// Fetch Payload
-		if fetchPayloads {
-			p, err := s.payload.Read(ctx, rowID)
-			if err != nil {
-				return nil, err
-			}
-			batch.Payloads[i] = p
-		}
-	}
-
-	return batch, nil
-}
-
 // FetchInto borrows vectors while the segment is pinned. Each payload is owned.
 func (s *Segment) FetchInto(ctx context.Context, rows []uint32, cols []string, arena *segment.FetchArena) (*segment.SimpleRecordBatch, error) {
 	dim := 0
@@ -890,42 +814,6 @@ func (s *Segment) FetchIDs(ctx context.Context, rows []uint32, dst []model.ID) e
 		dst[i] = id
 	}
 	return nil
-}
-
-// FetchVectorsInto copies vectors for the given rows into dst.
-// dst must have len >= len(rows)*dim.
-// All vectors are always valid for diskann segment (no deletions at segment level).
-func (s *Segment) FetchVectorsInto(ctx context.Context, rows []uint32, dim int, dst []float32) ([]bool, error) {
-	if dim != int(s.header.Dim) {
-		return nil, fmt.Errorf("dimension mismatch: got %d, expected %d", dim, s.header.Dim)
-	}
-	if len(dst) < len(rows)*dim {
-		return nil, fmt.Errorf("dst too small: need %d, got %d", len(rows)*dim, len(dst))
-	}
-
-	for i, rowID := range rows {
-		// Periodic context check (every 256 rows)
-		if i&255 == 0 {
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			default:
-			}
-		}
-
-		if rowID >= s.header.RowCount {
-			return nil, fmt.Errorf("rowID %d out of bounds", rowID)
-		}
-
-		target := dst[i*dim : (i+1)*dim]
-		if src := s.FetchVectorDirect(rowID); src != nil {
-			copy(target, src)
-		} else if err := s.readVector(ctx, rowID, target); err != nil {
-			return nil, err
-		}
-	}
-
-	return nil, nil // All valid
 }
 
 // FetchVectorDirect borrows a read-only vector until Close. Remote rows return nil.
@@ -1055,10 +943,7 @@ func (w *readWindow) read(ctx context.Context, b blobstore.Blob, off int64, size
 
 func readInto(ctx context.Context, b blobstore.Blob, buf []byte, off int64) error {
 	n, err := b.ReadAt(ctx, buf, off)
-	if err == nil && n != len(buf) {
-		return io.ErrUnexpectedEOF
-	}
-	return err
+	return streamio.Check(n, len(buf), err)
 }
 
 func (s *Segment) readID(ctx context.Context, row uint32, w *readWindow) (model.ID, error) {

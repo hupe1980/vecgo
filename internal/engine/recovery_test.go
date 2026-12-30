@@ -261,3 +261,154 @@ func TestPublicationUnknown(t *testing.T) {
 		require.NoError(t, reader.Close())
 	}
 }
+
+func TestCommitVersionFailure(t *testing.T) {
+	ctx := t.Context()
+	store := &lostReplyStore{BlobStore: blobstore.NewMemoryStore()}
+	db, err := OpenRemote(ctx, store, WithDimension(2), WithMetric(distance.MetricL2))
+	require.NoError(t, err)
+	failure := func(db *Engine, ctx context.Context, want error) {
+		t.Helper()
+		v, err := db.CommitVersion(ctx)
+		require.ErrorIs(t, err, want)
+		require.Zero(t, v)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	failure(db, canceled, context.Canceled)
+	_, err = db.Insert(ctx, []float32{1, 2}, nil, nil)
+	require.NoError(t, err)
+	failure(db, ctx, ErrPublicationUnknown)
+	failure(db, ctx, ErrPublicationUnknown)
+	require.NoError(t, db.Close())
+	failure(db, ctx, ErrClosed)
+	reader, err := OpenRemote(ctx, store.BlobStore, ReadOnly())
+	require.NoError(t, err)
+	defer reader.Close()
+	require.EqualValues(t, 1, reader.Stats().ManifestID)
+	failure(reader, ctx, ErrReadOnly)
+}
+
+type flushSignal struct {
+	NoopMetricsObserver
+	done chan error
+}
+
+func (s *flushSignal) OnFlush(_ time.Duration, _ int, _ uint64, err error) { s.done <- err }
+
+func TestCommitVersionHead(t *testing.T) {
+	ctx := t.Context()
+	signal := &flushSignal{done: make(chan error, 8)}
+	s := blobstore.NewMemoryStore()
+	db, err := OpenRemote(ctx, s, WithDimension(2), WithMetric(distance.MetricL2), WithFlushConfig(FlushConfig{MaxMemTableSize: 1}), WithMetricsObserver(signal), WithRetentionPolicy(RetentionPolicy{KeepVersions: 1}))
+	require.NoError(t, err)
+	defer db.Close()
+	v, err := db.CommitVersion(ctx)
+	require.NoError(t, err)
+	require.Zero(t, v)
+	require.NoError(t, <-signal.done)
+	id, err := db.Insert(ctx, []float32{1, 2}, nil, nil)
+	require.NoError(t, err)
+	select {
+	case err := <-signal.done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no automatic flush")
+	}
+	for range 2 {
+		v, err = db.CommitVersion(ctx)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, v)
+	}
+	require.NoError(t, db.Delete(ctx, id))
+	next, err := db.CommitVersion(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, next)
+	require.NoError(t, db.Vacuum(ctx))
+	_, err = OpenRemote(ctx, s, WithVersion(v))
+	require.ErrorIs(t, err, ErrNotFound)
+}
+
+type commitTrace struct {
+	blobstore.BlobStore
+	calls []string
+}
+
+func (s *commitTrace) Open(ctx context.Context, name string) (blobstore.Blob, error) {
+	s.calls = append(s.calls, "open "+name)
+	return s.BlobStore.Open(ctx, name)
+}
+func (s *commitTrace) Put(ctx context.Context, name string, b []byte) error {
+	s.calls = append(s.calls, "put "+name)
+	return s.BlobStore.Put(ctx, name, b)
+}
+func TestCommitVersionCost(t *testing.T) {
+	ctx := t.Context()
+	trace := func(returnID bool) []string {
+		store := &commitTrace{BlobStore: blobstore.NewMemoryStore()}
+		signal := &flushSignal{done: make(chan error, 4)}
+		db, err := OpenRemote(ctx, store, WithDimension(2), WithMetric(distance.MetricL2), WithMetricsObserver(signal))
+		require.NoError(t, err)
+		defer db.Close()
+		_, err = db.Insert(ctx, []float32{1, 2}, nil, nil)
+		require.NoError(t, err)
+		store.calls = nil
+		commit := func() {
+			if returnID {
+				v, err := db.CommitVersion(ctx)
+				require.NoError(t, err)
+				require.EqualValues(t, 1, v)
+			} else {
+				require.NoError(t, db.Commit(ctx))
+			}
+		}
+		commit()
+		calls := len(store.calls)
+		require.Positive(t, calls)
+		commit()
+		require.Len(t, store.calls, calls)
+		require.Len(t, signal.done, 2)
+		return store.calls
+	}
+	require.Equal(t, trace(false), trace(true))
+}
+
+type failedProbe struct {
+	*lostReplyStore
+	joined bool
+}
+type missingOnClose struct{ blobstore.Blob }
+
+func (b missingOnClose) Close() error { return errors.Join(b.Blob.Close(), blobstore.ErrNotFound) }
+func (s failedProbe) Open(ctx context.Context, key string) (blobstore.Blob, error) {
+	if key == "CURRENT" && s.failed {
+		if s.joined {
+			return nil, errors.Join(blobstore.ErrNotFound, context.Canceled)
+		}
+		b, err := s.BlobStore.Open(ctx, key)
+		return missingOnClose{b}, err
+	}
+	return s.lostReplyStore.Open(ctx, key)
+}
+func TestProbeFailure(t *testing.T) {
+	ctx := t.Context()
+	for _, joined := range []bool{false, true} {
+		raw := blobstore.NewMemoryStore()
+		store := failedProbe{&lostReplyStore{BlobStore: raw}, joined}
+		db, err := OpenRemote(ctx, store, WithDimension(1), WithMetric(distance.MetricL2))
+		require.NoError(t, err)
+		defer db.Close()
+		id, err := db.Insert(ctx, []float32{1}, nil, nil)
+		require.NoError(t, err)
+		version, err := db.CommitVersion(ctx)
+		require.Zero(t, version)
+		require.ErrorIs(t, err, ErrPublicationUnknown)
+		require.ErrorIs(t, err, blobstore.ErrNotFound)
+		require.ErrorIs(t, db.Delete(ctx, id), ErrPublicationUnknown)
+		rd, err := OpenRemote(ctx, raw, ReadOnly())
+		require.NoError(t, err)
+		_, err = rd.Get(ctx, id)
+		require.NoError(t, err)
+		require.NoError(t, rd.Close())
+	}
+}

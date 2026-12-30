@@ -88,7 +88,7 @@ func TestFlatSegment_Extra_Coverage(t *testing.T) {
 	defer s.Close()
 
 	// 1. Fetch
-	batch, err := s.Fetch(ctx, []uint32{0}, nil) // All columns
+	batch, err := s.FetchInto(ctx, []uint32{0}, nil, segment.NewFetchArena()) // All columns
 	require.NoError(t, err)
 	require.Equal(t, 1, batch.RowCount())
 	assert.Equal(t, id1, batch.ID(0))
@@ -216,7 +216,7 @@ func TestFlatSegment_ErrorCases(t *testing.T) {
 	defer s.Close()
 
 	// Fetch OOB
-	_, err := s.Fetch(ctx, []uint32{100}, nil)
+	_, err := s.FetchInto(ctx, []uint32{100}, nil, segment.NewFetchArena())
 	assert.Error(t, err)
 
 	// FetchIDs OOB

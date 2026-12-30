@@ -1,6 +1,6 @@
 # Vecgo benchmarks
 
-Use the same machine, Go version, CPU settings, dataset, predicate and projection for each comparison. Record the commit and any local changes. Keep setup and verification outside the timed loop.
+Use the same machine, Go version, CPU settings, dataset, predicate and projection for each comparison. Record the commit and any local changes. Check what each timed loop includes. For end-to-end measurements, count open and materialization costs.
 
 ## Run without fixtures
 
@@ -17,7 +17,9 @@ SearchPaths generates 2,048 float32 vectors of dimension 32 with seed 42. The sa
 
 Recall counts each correct ID once and divides by the full number of eligible reference results up to k. The test treats an empty reference as zero. Report empty-reference cases separately. A short response cannot earn full credit by returning only the best match. ID-based evaluation is sensitive to ties at the cutoff.
 
-HybridSearch compares vector recall and one-based reciprocal rank fusion. Its reference uses exhaustive vector scores and the same BM25 ranking. The lexical-only measurement reports hit count.
+HybridSearch compares vector recall and one-based reciprocal rank fusion. Its reference uses exhaustive vector scores and the same BM25 ranking. The lexical-only measurement uses the public TextSearch path and reports hit count.
+
+To isolate BM25 scoring, run `go test ./lexical/bm25 -run '^$' -bench '^BenchmarkQueries$' -benchmem -count=5`. The 4,096-document fixture compares a common keyword, 64 repetitions, four distinct terms, sparse matches and an absent term.
 
 ## Generate persistent fixtures
 
@@ -43,15 +45,42 @@ GOMAXPROCS=2 go test ./benchmark_test -run '^$' -bench '^BenchmarkFilteredHybrid
 
 All 10,000 records match one keyword. A range filter admits 1% or 50% of rows, either spread through insertion order or clustered at the end. Each case requests ten IDs and scores from 32-dimensional vectors, first in the active table and then after commit. Compare allocations as well as time. Check ranking equivalence separately with `go test ./lexical/bm25 -run TestFilteredRanking`.
 
+## Read a cached block
+
+```sh
+go test ./blobstore -run '^$' -bench '^BenchmarkCacheHit$' -benchmem -count=5
+go test -race ./blobstore -run '^TestShared'
+```
+
+The benchmark reads 128 bytes from a warm memory block. The concurrency tests pause the first fetch and count reads below the cache. Use provider measurements for network latency.
+
 ## Read a page by ID
 
 ```sh
 go test ./benchmark_test -run '^$' -bench '^Benchmark(ReadPage|GetManyRepeated)$' -benchmem -count=5
 ```
 
+Measure key lookups and partition construction separately.
+
+```sh
+GOMAXPROCS=2 go test ./internal/engine ./internal/segment/flat -p 1 -run '^$' -bench '^Benchmark(Membership|PartitionBuild)$' -benchmem -count=5 -benchtime=200ms
+```
+
+`BenchmarkMembership` times one ID, 256 IDs and a scan of 4,096 committed keys. `BenchmarkPartitionBuild` writes 16,384 collinear dot-product vectors to two partitions using a discard sink. It excludes disk and network costs.
+
 `BenchmarkReadPage` reads 32 committed records with 384 coordinates, one metadata field and a 1 KiB payload. Compare repeated Get calls with a full GetMany, then check the cost of selecting metadata alone. The fixture uses a warm local index.
 
 `BenchmarkGetManyRepeated` requests the same 128 KiB payload 257 times. Compare bytes allocated per operation with the 33,685,504 bytes of independently writable output. Throughput counts bytes returned to the caller.
+
+## Measure the first remote lookup
+
+```sh
+GOMAXPROCS=4 go test ./benchmark_test -run '^$' -bench '^BenchmarkRemoteFirstRead$' -benchtime=10x -count=5
+```
+
+Each iteration opens a fresh remote reader, calls GetMany for 1 KiB bodies, closes the reader and checks the results. Time and allocations cover the whole iteration. The read and byte counters isolate GetMany. The store runs in memory.
+
+The flat segment holds 6,144 rows at 384 dimensions. Stride 0 reads one ID. The other cases read 64 IDs. Stride 96 stays in one insertion shard and 95 crosses all 16. Consecutive IDs can occupy different blocks. The 64 KiB case changes both cache tiers inside the benchmark.
 
 ## Replay a filtered workload
 

@@ -135,3 +135,45 @@ func TestPayloadBoundaries(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, body, got)
 }
+
+type failedRange struct{ *offsetBlob }
+type finalError struct{ io.ReadCloser }
+
+func (r finalError) Read(p []byte) (int, error) {
+	n, _ := r.ReadCloser.Read(p)
+	return n, io.ErrClosedPipe
+}
+
+func (b failedRange) ReadRange(ctx context.Context, off, n int64) (io.ReadCloser, error) {
+	r, err := b.offsetBlob.ReadRange(ctx, off, n)
+	return finalError{r}, err
+}
+
+func (b failedRange) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
+	n, _ := b.offsetBlob.ReadAt(ctx, p, off)
+	return n, errors.Join(io.EOF, io.ErrClosedPipe)
+}
+
+func TestTransferFailure(t *testing.T) {
+	var buf bytes.Buffer
+	require.NoError(t, WritePayloads(&buf, [][]byte{[]byte("test")}))
+	b := failedRange{&offsetBlob{data: buf.Bytes(), size: int64(buf.Len())}}
+	dir := b.data[:PayloadEntrySize]
+	p, err := OpenPayload(t.Context(), b, 1, hash.CRC32C(dir), false)
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.Nil(t, p)
+	require.Equal(t, 1, b.closed)
+	require.Equal(t, 1, b.ends)
+	p = &Payload{blob: b, directory: dir}
+	data, err := p.Read(t.Context(), 0)
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.Nil(t, data)
+
+	// A correct body checksum must not hide either transfer failure.
+	closeErr := errors.New("close failed")
+	body := failedRange{&offsetBlob{data: b.data, size: b.size, closeErr: closeErr}}
+	err = VerifyBody(t.Context(), body, nil, 0, hash.CRC32C(body.data))
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.ErrorIs(t, err, closeErr)
+	require.Equal(t, 1, body.ends)
+}

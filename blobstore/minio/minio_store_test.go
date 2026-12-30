@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -103,4 +105,101 @@ func TestMinioStore_Integration(t *testing.T) {
 
 	// Cleanup
 	_ = store.Delete(ctx, "stream.txt")
+}
+
+func TestMinioRange(t *testing.T) {
+	for _, interval := range []string{"bytes 1-2/4", "", "bytes 2-3/4"} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Last-Modified", "Wed, 01 Jan 2025 12:00:00 GMT")
+			if r.Method == http.MethodHead {
+				w.Header().Set("Content-Length", "4")
+				return
+			}
+			if r.Header.Get("Range") != "bytes=1-2" {
+				t.Errorf("unexpected range %q", r.Header.Get("Range"))
+			}
+			if interval == "" {
+				_, _ = io.WriteString(w, "abcd")
+				return
+			}
+			w.Header().Set("Content-Range", interval)
+			w.Header().Set("Content-Length", "2")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = io.WriteString(w, "bc")
+		}))
+		defer server.Close()
+		c, err := minio.New(server.Listener.Addr().String(), &minio.Options{Region: "us-east-1", Creds: credentials.NewStaticV4("", "", "")})
+		require.NoError(t, err)
+		b, err := NewStore(c, "read-test", "").Open(t.Context(), "x")
+		require.NoError(t, err)
+		buf := make([]byte, 2)
+		n, err := b.ReadAt(t.Context(), buf, 1)
+		if interval == "bytes 1-2/4" {
+			require.NoError(t, err)
+			require.Equal(t, "bc", string(buf))
+		} else {
+			require.Error(t, err)
+			require.Zero(t, n)
+		}
+		require.NoError(t, b.Close())
+	}
+}
+
+func TestMinioIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		tag, version string
+		ok           bool
+	}{
+		{`"one"`, "v1", true}, {`"two"`, "v1", false}, {"", "v1", false}, {`"one"`, "v2", false}, {`"one"`, "", false},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Last-Modified", "Wed, 01 Jan 2025 12:00:00 GMT")
+			if r.Method == http.MethodHead {
+				w.Header().Set("Content-Length", "4")
+				w.Header().Set("ETag", `"one"`)
+				w.Header().Set("X-Amz-Version-Id", "v1")
+				return
+			}
+			assert.Equal(t, `"one"`, r.Header.Get("If-Match"))
+			assert.Equal(t, "bytes=0-0", r.Header.Get("Range"))
+			w.Header().Set("Content-Length", "1")
+			w.Header().Set("Content-Range", "bytes 0-0/4")
+			w.Header().Set("ETag", tc.tag)
+			w.Header().Set("X-Amz-Version-Id", tc.version)
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = io.WriteString(w, "a")
+		}))
+		c, err := minio.New(server.Listener.Addr().String(), &minio.Options{Region: "us-east-1", Creds: credentials.NewStaticV4("", "", "")})
+		require.NoError(t, err)
+		b, err := NewStore(c, "read-test", "").Open(t.Context(), "x")
+		require.NoError(t, err)
+		buf := []byte{'?'}
+		n, err := b.ReadAt(t.Context(), buf, 0)
+		server.Close()
+		if tc.ok {
+			require.NoError(t, err)
+			require.Equal(t, 1, n)
+			require.Equal(t, "a", string(buf))
+		} else {
+			require.ErrorContains(t, err, "validator")
+			require.Zero(t, n)
+			require.Equal(t, "?", string(buf))
+		}
+		require.NoError(t, b.Close())
+	}
+}
+
+func TestMinioListing(t *testing.T) {
+	for _, key := range []string{"", "wrong", "MANIFEST-000001.bin"} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = fmt.Fprintf(w, "<ListBucketResult><IsTruncated>false</IsTruncated><KeyCount>2</KeyCount><Contents><Key>MANIFEST-000001.bin</Key></Contents><Contents><Key>%s</Key></Contents></ListBucketResult>", key)
+		}))
+		c, err := minio.New(server.Listener.Addr().String(), &minio.Options{Region: "us-east-1", Creds: credentials.NewStaticV4("", "", "")})
+		require.NoError(t, err)
+		keys, err := NewStore(c, "read-test", "").List(t.Context(), "MANIFEST-")
+		server.Close()
+		require.ErrorContains(t, err, "incomplete listing")
+		require.Nil(t, keys)
+	}
 }

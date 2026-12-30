@@ -1,6 +1,6 @@
 # Prometheus demo
 
-This example uses its own module and Go 1.26.0 or newer. From this directory run the following command.
+Run this separate Go module from this directory with Go 1.26 or newer.
 
 ```sh
 go run . -duration=30s -qps=100

@@ -11,6 +11,7 @@ import (
 	"github.com/hupe1980/vecgo/distance"
 	"github.com/hupe1980/vecgo/internal/quantization"
 	"github.com/hupe1980/vecgo/internal/searcher"
+	"github.com/hupe1980/vecgo/internal/segment"
 	"github.com/hupe1980/vecgo/metadata"
 	"github.com/hupe1980/vecgo/model"
 	"github.com/stretchr/testify/assert"
@@ -247,7 +248,7 @@ func TestExtras_Integration(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, model.ID(1), ids[0])
 
-	batch, err := s.Fetch(context.Background(), []uint32{0}, nil)
+	batch, err := s.FetchInto(context.Background(), []uint32{0}, nil, segment.NewFetchArena())
 	require.NoError(t, err)
 	assert.NotNil(t, batch)
 }
@@ -348,11 +349,10 @@ func TestRemoteExactWindows(t *testing.T) {
 	require.NoError(t, err)
 	defer local.Close()
 	require.Nil(t, remote.FetchVectorDirect(0))
-	dst := make([]float32, 8)
-	_, err = remote.FetchVectorsInto(ctx, []uint32{0, 510}, 4, dst)
+	batch, err := remote.FetchInto(ctx, []uint32{0, 510}, []string{segment.ColVector}, segment.NewFetchArena())
 	require.NoError(t, err)
-	require.Equal(t, local.FetchVectorDirect(0), dst[:4])
-	require.Equal(t, local.FetchVectorDirect(510), dst[4:])
+	require.Equal(t, local.FetchVectorDirect(0), batch.Vector(0))
+	require.Equal(t, local.FetchVectorDirect(510), batch.Vector(1))
 	opts := model.SearchOptions{Filter: metadata.NewFilterSet(metadata.Filter{Key: "tag", Operator: metadata.OpEqual, Value: metadata.Int(0)})}
 	a, b := searcher.Get(), searcher.Get()
 	defer searcher.Put(a)

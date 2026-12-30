@@ -21,13 +21,19 @@ group = "Start here"
 
 Use the same embedding model and dimension for indexed records and queries. Keep an application identifier in metadata if you must preserve identity across a rebuild. Callers own the data returned by Get, GetMany, Scan and Search.
 
+## How do I check which IDs exist?
+
+`db.GetMany(ctx, ids, vecgo.IDField)` returns one slot per input. A nil slot means the ID is absent in that view. With only `IDField`, Get, GetMany and unfiltered Scan use the in-memory key index. To check the underlying files, [open with verification](@/deployment.md).
+
+## How do I encode metadata?
+
 Use `metadata.FromMap` to convert a `map[string]any` or `metadata.FromAny` for one value. Integers must fit in an `int64`. Keep large numeric IDs as integers to avoid rounding them through a float. A JSON number decoded into a `float64` remains a float, even for `42.0`. Use a typed Go field when your schema requires an integer.
 
-Use the metadata constructors. A zero-value `metadata.Value` is invalid. Use `metadata.Null()` for an explicit null. Metadata floats must be finite and arrays can nest up to 64 levels.
+A zero-value `metadata.Value` is invalid. For an explicit null, use `metadata.Null()`. Metadata floats must be finite and arrays can nest up to 64 levels.
 
 `RecordBuilder.Build` and `WriteBatch.AddInsert` copy their inputs. Reuse buffers after those calls return. A missing or zero-length payload reads back as nil.
 
-## Which direction is better?
+## Is a higher vector score better?
 
 | Metric | Value returned | Better match |
 | --- | --- | --- |
@@ -35,14 +41,14 @@ Use the metadata constructors. A zero-value `metadata.Value` is invalid. Use `me
 | `MetricDot` | Inner product | Larger |
 | `MetricCosine` | Dot product after unit normalization | Larger |
 
-All coordinates must be finite. For L2 and dot product, the squared vector norm must be at most `math.MaxFloat32 / 8` to leave room for score arithmetic. Cosine input must be nonzero. Retrieved cosine vectors are normalized. Ordinary search can be approximate. Use `WithExact()` for an exhaustive reference.
+All coordinates must be finite. For L2 and dot product, the squared vector norm must be at most `math.MaxFloat32 / 8` to leave room for score arithmetic. Cosine input must be nonzero. Retrieved cosine vectors are normalized. Active dot-product rows use a full scan because unequal vector lengths can distort graph navigation. Compacted partitions can still return approximate results. Use `WithExact()` for an exhaustive reference.
 
 For example, the squared L2 distance from `[1, 2]` to `[4, 6]` is `3² + 4² = 25`. A Euclidean radius of five therefore corresponds to a threshold of 25.
 
 ## What can a reader see?
 
 1. Insert and Delete change the writer’s live view. A size-triggered flush may publish pending changes.
-2. Commit publishes changes, including a deletion with no new rows. An empty commit leaves the version unchanged.
+2. Commit publishes changes, including a deletion with no new rows. An empty commit leaves the version unchanged. Use [CommitVersion](@/deployment.md#read-an-earlier-version) to save the ID.
 3. A separate reader opens a published version and keeps that view. Compaction may publish a new version while retaining old ones.
 4. A lookup or search keeps its selected rows even if a concurrent write deletes them. A scan keeps its view until iteration ends.
 5. Close stops new requests. In-flight reads can finish after Close returns. Commit first to preserve pending changes.

@@ -1,11 +1,13 @@
 package vectorstore
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
 
 	"github.com/hupe1980/vecgo/internal/hash"
+	"github.com/hupe1980/vecgo/internal/streamio"
 )
 
 const (
@@ -128,7 +130,7 @@ func (h *FileHeader) WriteTo(w io.Writer) (int64, error) {
 // ReadFrom reads the header from r.
 func (h *FileHeader) ReadFrom(r io.Reader) (int64, error) {
 	buf := make([]byte, HeaderSize)
-	n, err := io.ReadFull(r, buf)
+	n, err := streamio.ReadFull(context.Background(), r, buf)
 	if err != nil {
 		return int64(n), err
 	}

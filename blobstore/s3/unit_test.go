@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/hupe1980/vecgo/blobstore"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 )
 
 func TestStore_Open(t *testing.T) {
@@ -61,6 +64,7 @@ func TestStore_List(t *testing.T) {
 	mockClient.On("ListObjectsV2", mock.Anything, mock.MatchedBy(func(input *s3.ListObjectsV2Input) bool {
 		return *input.Bucket == "test-bucket" && *input.Prefix == "prefix/"
 	})).Return(&s3.ListObjectsV2Output{
+		IsTruncated: aws.Bool(false),
 		Contents: []types.Object{
 			{Key: aws.String("prefix/file1")},
 			{Key: aws.String("prefix/dir/file2")},
@@ -109,7 +113,7 @@ func TestBlob_ReadAt(t *testing.T) {
 	mockClient.On("GetObject", mock.Anything, mock.MatchedBy(func(input *s3.GetObjectInput) bool {
 		return *input.Bucket == "b" && *input.Key == "k" && *input.Range == "bytes=0-4"
 	})).Return(&s3.GetObjectOutput{
-		Body: io.NopCloser(strings.NewReader("hello")),
+		ContentRange: aws.String("bytes 0-4/10"), Body: io.NopCloser(strings.NewReader("hello")),
 	}, nil).Once()
 
 	ctx := context.Background()
@@ -131,7 +135,7 @@ func TestBlob_ReadRange(t *testing.T) {
 	mockClient.On("GetObject", mock.Anything, mock.MatchedBy(func(input *s3.GetObjectInput) bool {
 		return *input.Bucket == "b" && *input.Key == "k" && *input.Range == "bytes=2-6"
 	})).Return(&s3.GetObjectOutput{
-		Body: io.NopCloser(strings.NewReader("llo W")),
+		ContentRange: aws.String("bytes 2-6/10"), Body: io.NopCloser(strings.NewReader("llo W")),
 	}, nil).Once()
 
 	ctx := context.Background()
@@ -271,9 +275,12 @@ type mockAPIError struct {
 	code string
 }
 
-func (m *mockAPIError) Error() string                 { return m.code }
-func (m *mockAPIError) ErrorCode() string             { return m.code }
-func (m *mockAPIError) ErrorMessage() string          { return m.code }
+func (m *mockAPIError) Error() string { return m.code }
+
+func (m *mockAPIError) ErrorCode() string { return m.code }
+
+func (m *mockAPIError) ErrorMessage() string { return m.code }
+
 func (m *mockAPIError) ErrorFault() smithy.ErrorFault { return smithy.FaultClient }
 
 func TestExpressStore_Delete(t *testing.T) {
@@ -295,6 +302,7 @@ func TestExpressStore_List(t *testing.T) {
 	mockClient.On("ListObjectsV2", mock.Anything, mock.MatchedBy(func(input *s3.ListObjectsV2Input) bool {
 		return *input.Bucket == "express-bucket--usw2-az1--x-s3" && *input.Prefix == "data/"
 	})).Return(&s3.ListObjectsV2Output{
+		IsTruncated: aws.Bool(false),
 		Contents: []types.Object{
 			{Key: aws.String("data/segments/seg1.bin")},
 			{Key: aws.String("data/segments/seg2.bin")},
@@ -329,10 +337,10 @@ func TestExpressStore_Create(t *testing.T) {
 }
 
 func TestListIncomplete(t *testing.T) {
+
 	for _, page := range []*s3.ListObjectsV2Output{
 		{IsTruncated: aws.Bool(true)},
 		{IsTruncated: aws.Bool(true), NextContinuationToken: aws.String("stuck")},
-		{Contents: []types.Object{{}}},
 	} {
 		client := new(MockS3Client)
 		client.On("ListObjectsV2", mock.Anything, mock.Anything).Return(page, nil).Twice()
@@ -340,4 +348,103 @@ func TestListIncomplete(t *testing.T) {
 		assert.ErrorContains(t, err, "incomplete listing")
 		assert.Nil(t, keys)
 	}
+}
+
+func TestS3Listing(t *testing.T) {
+	key := types.Object{Key: aws.String("prefix/file")}
+	for _, page := range []*s3.ListObjectsV2Output{
+		{Contents: []types.Object{key}},
+		{IsTruncated: aws.Bool(false), Contents: []types.Object{{}}},
+		{IsTruncated: aws.Bool(false), Contents: []types.Object{{Key: aws.String("")}}},
+		{IsTruncated: aws.Bool(false), Contents: []types.Object{{Key: aws.String("sibling/file")}}},
+		{IsTruncated: aws.Bool(false), Contents: []types.Object{key, key}},
+		{IsTruncated: aws.Bool(false), KeyCount: aws.Int32(2), Contents: []types.Object{key}},
+		{IsTruncated: aws.Bool(false), NextContinuationToken: aws.String("more")},
+		{IsTruncated: aws.Bool(false), CommonPrefixes: []types.CommonPrefix{{Prefix: aws.String("prefix/")}}},
+	} {
+		client := new(MockS3Client)
+		client.On("ListObjectsV2", mock.Anything, mock.Anything).Return(page, nil).Twice()
+		keys, err := NewStore(client, "test", "prefix").List(t.Context(), "")
+		assert.ErrorContains(t, err, "incomplete listing")
+		assert.Nil(t, keys)
+	}
+}
+
+func TestS3Range(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "3")
+		if r.Method == http.MethodHead {
+			return
+		}
+		if r.Header.Get("Range") == "bytes=0-2" {
+			w.Header().Set("Content-Range", "bytes 0-2/3")
+			w.Header().Set("X-Amz-Checksum-Crc32c", "AAAAAA==")
+			w.WriteHeader(http.StatusPartialContent)
+		}
+		_, _ = io.WriteString(w, "abc")
+	}))
+	defer server.Close()
+	client := s3.New(s3.Options{ResponseChecksumValidation: aws.ResponseChecksumValidationWhenSupported, Region: "us-east-1", BaseEndpoint: aws.String(server.URL), UsePathStyle: true, Credentials: aws.AnonymousCredentials{}})
+	b, err := NewStore(client, "read-test", "").Open(t.Context(), "x")
+	require.NoError(t, err)
+	defer b.Close()
+	// A response without the requested offset cannot supply partial data.
+	n, err := b.ReadAt(t.Context(), make([]byte, 1), 1)
+	require.Error(t, err)
+	require.Zero(t, n)
+	// A full-length read can still fail the SDK's checksum validation.
+	_, err = b.ReadAt(t.Context(), make([]byte, 3), 0)
+	require.ErrorContains(t, err, "checksum")
+}
+
+type observedBody struct {
+	io.Reader
+	closed bool
+}
+
+func (b *observedBody) Close() error { b.closed = true; return nil }
+
+func TestS3Identity(t *testing.T) {
+	ctx := t.Context()
+	client := new(MockS3Client)
+	store := NewStore(client, "test", "")
+	client.On("HeadObject", mock.Anything, mock.Anything).Return(&s3.HeadObjectOutput{
+		ETag: aws.String(`"one"`), VersionId: aws.String("v1"), ContentLength: aws.Int64(4),
+	}, nil).Once()
+	b, err := store.Open(ctx, "key")
+	require.NoError(t, err)
+	defer b.Close()
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = b.ReadAt(canceled, make([]byte, 1), 0)
+	require.ErrorIs(t, err, context.Canceled)
+	for _, tc := range []struct {
+		tag, version string
+		ok           bool
+	}{
+		{`"one"`, "v1", true}, {`"two"`, "v1", false}, {"", "v1", false}, {`"one"`, "v2", false}, {`"one"`, "", false},
+	} {
+		body := &observedBody{Reader: strings.NewReader("a")}
+		client.On("GetObject", mock.Anything, mock.MatchedBy(func(in *s3.GetObjectInput) bool {
+			return aws.ToString(in.IfMatch) == `"one"` && aws.ToString(in.Range) == "bytes=0-0" && in.VersionId == nil
+		})).Return(&s3.GetObjectOutput{Body: body, ETag: aws.String(tc.tag), VersionId: aws.String(tc.version), ContentLength: aws.Int64(1), ContentRange: aws.String("bytes 0-0/4")}, nil).Once()
+		buf := []byte{'?'}
+		n, err := b.ReadAt(ctx, buf, 0)
+		require.True(t, body.closed)
+		if tc.ok {
+			require.NoError(t, err)
+			require.Equal(t, 1, n)
+			require.Equal(t, "a", string(buf))
+		} else {
+			require.ErrorContains(t, err, "validator")
+			require.Zero(t, n)
+			require.Equal(t, "?", string(buf))
+		}
+	}
+	failure := errors.New("response lost")
+	client.On("HeadObject", mock.Anything, mock.Anything).Return(nil, errors.Join(&types.NotFound{}, failure)).Once()
+	_, err = store.Open(ctx, "CURRENT")
+	require.ErrorIs(t, err, failure)
+	require.NotErrorIs(t, err, blobstore.ErrNotFound)
+	client.AssertExpectations(t)
 }

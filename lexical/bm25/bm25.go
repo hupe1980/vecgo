@@ -6,8 +6,8 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"strings"
 	"sync"
-	"unicode"
 
 	"github.com/hupe1980/vecgo/lexical"
 	"github.com/hupe1980/vecgo/model"
@@ -23,173 +23,78 @@ type posting struct {
 	count uint32
 }
 
-// Pointer wrapper types for sync.Pool to avoid allocation on Put (SA6002).
-type tokenBuf struct{ buf []byte }
-type termIterators struct{ iters []termIterator }
-type tfMap struct{ m map[string]int }
+// Keep ordinary scratch reusable without retaining a large one-off query.
+const maxScratch = 1024
 
-// MemoryIndex is a simple in-memory BM25 index using DAAT (Document-At-A-Time) scoring.
+type termIterator struct {
+	term     string
+	postings []posting
+	weight   float64
+}
+
+type termIterators struct {
+	iters     []termIterator
+	positions map[string]int
+}
+
+// MemoryIndex scores BM25 one document at a time under a shared read lock.
 type MemoryIndex struct {
-	mu sync.RWMutex
-
-	// Mappings
-	pkToDocID map[model.ID]uint32
-	docIDToPK []model.ID
-	freeIDs   []uint32 // Reusable IDs from deleted docs
-
-	// Dense Data
-	docLengths []uint32 // Indexed by docID
-
-	// Inverted Index
-	inverted map[string][]posting
-
-	// Reverse index: docID -> terms (for efficient delete)
-	docTerms [][]string
-
-	totalLength int64
-	docCount    int
-
+	mu           sync.RWMutex
+	pkToDocID    map[model.ID]uint32
+	docIDToPK    []model.ID
+	freeIDs      []uint32
+	docLengths   []uint32
+	inverted     map[string][]posting
+	docTerms     [][]string
+	totalLength  uint64
+	docCount     int
+	frequencies  map[string]uint32
 	iteratorPool sync.Pool
 	heapPool     sync.Pool
-	tokenBufPool sync.Pool
-	tfPool       sync.Pool // Pool for term-frequency maps
 }
 
-// New creates a new MemoryIndex.
+// New creates an empty BM25 index.
 func New() *MemoryIndex {
 	return &MemoryIndex{
-		pkToDocID:  make(map[model.ID]uint32),
-		docIDToPK:  make([]model.ID, 0),
-		docLengths: make([]uint32, 0),
-		docTerms:   make([][]string, 0),
-		inverted:   make(map[string][]posting),
-		iteratorPool: sync.Pool{
-			New: func() any {
-				return &termIterators{iters: make([]termIterator, 0, 8)}
-			},
-		},
-		heapPool: sync.Pool{
-			New: func() any {
-				h := make(candidateHeap, 0, 64)
-				return &h
-			},
-		},
-		tokenBufPool: sync.Pool{
-			New: func() any {
-				return &tokenBuf{buf: make([]byte, 0, 64)}
-			},
-		},
-		tfPool: sync.Pool{
-			New: func() any {
-				return &tfMap{m: make(map[string]int, 32)}
-			},
-		},
+		pkToDocID:   make(map[model.ID]uint32),
+		inverted:    make(map[string][]posting),
+		frequencies: make(map[string]uint32),
+		iteratorPool: sync.Pool{New: func() any {
+			return &termIterators{iters: make([]termIterator, 0, 8), positions: make(map[string]int)}
+		}},
+		heapPool: sync.Pool{New: func() any {
+			h := make(candidateHeap, 0, 64)
+			return &h
+		}},
 	}
 }
 
-// Ensure MemoryIndex implements lexical.Index
-var _ lexical.Index = (*MemoryIndex)(nil)
+var _ lexical.FilteredIndex = (*MemoryIndex)(nil)
 
-// forEachToken iterates over whitespace-separated tokens in text.
-// Uses in-place lowercasing to avoid allocation.
-func (idx *MemoryIndex) forEachToken(text string, fn func(token string)) {
-	wrap := idx.tokenBufPool.Get().(*tokenBuf)
-	buf := wrap.buf[:0]
-	defer func() { wrap.buf = buf; idx.tokenBufPool.Put(wrap) }()
-
-	start := -1
-	for i := 0; i < len(text); i++ {
-		c := text[i]
-		if c <= ' ' { // Fast ASCII whitespace check
-			if start >= 0 {
-				// Emit token
-				buf = buf[:0]
-				for j := start; j < i; j++ {
-					ch := text[j]
-					if ch >= 'A' && ch <= 'Z' {
-						ch += 32 // ASCII lowercase
-					}
-					buf = append(buf, ch)
-				}
-				fn(string(buf))
-				start = -1
-			}
-		} else if start < 0 {
-			start = i
-		}
-	}
-	if start >= 0 {
-		buf = buf[:0]
-		for j := start; j < len(text); j++ {
-			ch := text[j]
-			if ch >= 'A' && ch <= 'Z' {
-				ch += 32
-			}
-			buf = append(buf, ch)
-		}
-		fn(string(buf))
-	}
-}
-
-// forEachTokenUnicode handles non-ASCII text properly.
-func (idx *MemoryIndex) forEachTokenUnicode(text string, fn func(token string)) {
-	wrap := idx.tokenBufPool.Get().(*tokenBuf)
-	buf := wrap.buf[:0]
-	defer func() { wrap.buf = buf; idx.tokenBufPool.Put(wrap) }()
-
-	start := -1
-	for i, r := range text {
-		if unicode.IsSpace(r) {
-			if start >= 0 {
-				buf = buf[:0]
-				for _, c := range text[start:i] {
-					buf = append(buf, string(unicode.ToLower(c))...)
-				}
-				fn(string(buf))
-				start = -1
-			}
-		} else if start < 0 {
-			start = i
-		}
-	}
-	if start >= 0 {
-		buf = buf[:0]
-		for _, c := range text[start:] {
-			buf = append(buf, string(unicode.ToLower(c))...)
-		}
-		fn(string(buf))
-	}
-}
-
-// isASCII returns true if text contains only ASCII characters.
-func isASCII(text string) bool {
-	for i := 0; i < len(text); i++ {
-		if text[i] >= 128 {
-			return false
-		}
-	}
-	return true
-}
-
-// tokenize calls fn for each token, choosing fast ASCII or Unicode path.
-func (idx *MemoryIndex) tokenize(text string, fn func(token string)) {
-	if isASCII(text) {
-		idx.forEachToken(text, fn)
-	} else {
-		idx.forEachTokenUnicode(text, fn)
-	}
-}
-
+// Add replaces the text for id. A tokenless document leaves the corpus.
 func (idx *MemoryIndex) Add(id model.ID, text string) error {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-
-	// If exists, delete first
-	if _, ok := idx.pkToDocID[id]; ok {
-		idx.deleteLocked(id)
+	tf := idx.frequencies
+	defer func() {
+		if len(tf) > maxScratch {
+			idx.frequencies = make(map[string]uint32)
+		} else {
+			clear(tf)
+		}
+	}()
+	var length uint32
+	for token := range strings.FieldsSeq(text) {
+		if length == math.MaxUint32 {
+			return errors.New("bm25: document too long")
+		}
+		length++
+		tf[strings.ToLower(token)]++
 	}
-
-	// Allocate DocID
+	idx.deleteLocked(id)
+	if length == 0 {
+		return nil
+	}
 	var docID uint32
 	if len(idx.freeIDs) > 0 {
 		docID = idx.freeIDs[len(idx.freeIDs)-1]
@@ -197,6 +102,9 @@ func (idx *MemoryIndex) Add(id model.ID, text string) error {
 		idx.pkToDocID[id] = docID
 		idx.docIDToPK[docID] = id
 	} else {
+		if uint64(len(idx.docIDToPK)) >= math.MaxUint32 {
+			return errors.New("bm25: document limit reached")
+		}
 		docID = uint32(len(idx.docIDToPK))
 		idx.pkToDocID[id] = docID
 		idx.docIDToPK = append(idx.docIDToPK, id)
@@ -204,32 +112,21 @@ func (idx *MemoryIndex) Add(id model.ID, text string) error {
 		idx.docTerms = append(idx.docTerms, nil)
 	}
 
-	// Use pooled tf map to avoid allocation per Add call
-	tfWrap := idx.tfPool.Get().(*tfMap)
-	tf := tfWrap.m
-	clear(tf) // Reset for reuse
-	defer func() { idx.tfPool.Put(tfWrap) }()
-
-	length := 0
-	idx.tokenize(text, func(t string) {
-		length++
-		tf[t]++
-	})
-
-	idx.docLengths[docID] = uint32(length)
-	idx.totalLength += int64(length)
+	idx.docLengths[docID] = length
+	idx.totalLength += uint64(length)
 	idx.docCount++
-
 	// Store terms for efficient delete
 	terms := make([]string, 0, len(tf))
-	for t, count := range tf {
+	for token, count := range tf {
+		// FieldsSeq returns substrings. A posting must not pin the original text.
+		t := strings.Clone(token)
 		terms = append(terms, t)
 		list := idx.inverted[t]
 		pos := len(list)
 		if pos > 0 && list[pos-1].docID > docID {
 			pos, _ = slices.BinarySearchFunc(list, docID, compareDoc)
 		}
-		idx.inverted[t] = slices.Insert(list, pos, posting{docID: docID, count: uint32(count)})
+		idx.inverted[t] = slices.Insert(list, pos, posting{docID: docID, count: count})
 	}
 	idx.docTerms[docID] = terms
 
@@ -264,7 +161,7 @@ func (idx *MemoryIndex) deleteLocked(id model.ID) {
 	}
 
 	// Update stats
-	idx.totalLength -= int64(length)
+	idx.totalLength -= uint64(length)
 	idx.docCount--
 
 	// Clear dense data
@@ -279,8 +176,7 @@ func (idx *MemoryIndex) deleteLocked(id model.ID) {
 	idx.freeIDs = append(idx.freeIDs, docID)
 }
 
-// Search performs a keyword search using DAAT scoring.
-// Implements lexical.Index interface.
+// Search returns up to k hits by descending BM25 score, then ascending ID.
 func (idx *MemoryIndex) Search(ctx context.Context, text string, k int) ([]model.Candidate, error) {
 	return idx.SearchFiltered(ctx, text, k, nil)
 }
@@ -306,97 +202,105 @@ func (idx *MemoryIndex) SearchFiltered(ctx context.Context, text string, k int, 
 		return nil, nil
 	}
 
-	// Collect one posting cursor for each matching term.
+	// Repeated terms increase weight without revisiting the same posting list.
 	wrap := idx.iteratorPool.Get().(*termIterators)
-	iterators := wrap.iters[:0]
-	defer func() { clear(iterators); wrap.iters = iterators[:0]; idx.iteratorPool.Put(wrap) }()
-
-	idx.tokenize(text, func(t string) {
-		postings, ok := idx.inverted[t]
-		if !ok || len(postings) == 0 {
-			return
+	iters := wrap.iters[:0]
+	defer func() {
+		if cap(iters) <= maxScratch {
+			clear(iters)
+			clear(wrap.positions)
+			wrap.iters = iters[:0]
+			idx.iteratorPool.Put(wrap)
 		}
-		df := len(postings)
-		idf := idx.computeIDF(df)
-		iterators = append(iterators, termIterator{postings: postings, idx: 0, idf: idf})
-	})
-
-	if len(iterators) == 0 {
-		return nil, nil
+	}()
+	tokens := 0
+	for raw := range strings.FieldsSeq(text) {
+		tokens++
+		if tokens&255 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		term := strings.ToLower(raw)
+		if i, ok := wrap.positions[term]; ok {
+			iters[i].weight++
+			continue
+		}
+		if list := idx.inverted[term]; len(list) > 0 {
+			wrap.positions[term] = len(iters)
+			iters = append(iters, termIterator{term: term, postings: list, weight: 1})
+		}
 	}
-
-	avgDL := float64(idx.totalLength) / float64(idx.docCount)
-	k1_plus_1 := k1 + 1
-	k1_1b := k1 * (1 - b)
-	k1_b_avgDL := k1 * b / avgDL
-
+	if err := ctx.Err(); err != nil || len(iters) == 0 {
+		return nil, err
+	}
+	// Fix accumulation order even when the caller permutes the terms.
+	slices.SortFunc(iters, func(a, b termIterator) int { return cmp.Compare(a.term, b.term) })
+	for i := range iters {
+		iters[i].weight *= idx.computeIDF(len(iters[i].postings))
+	}
+	norm := k1 * b * float64(idx.docCount) / float64(idx.totalLength)
 	h := idx.heapPool.Get().(*candidateHeap)
 	*h = (*h)[:0]
-	defer idx.heapPool.Put(h)
+	defer func() {
+		if cap(*h) <= maxScratch {
+			idx.heapPool.Put(h)
+		}
+	}()
 
-	// Advance all cursors at the smallest document ID together.
-	iterations := 0
-	for {
-		// Periodic context check
-		iterations++
-		if iterations&0xFF == 0 { // Every 256 iterations
-			if err := ctx.Err(); err != nil {
-				return nil, err
+	for step := 0; ; step++ {
+		if step&255 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		minDoc := uint32(math.MaxUint32)
+		for i := range iters {
+			if list := iters[i].postings; len(list) > 0 {
+				minDoc = min(minDoc, list[0].docID)
 			}
 		}
-
-		// Find min docID
-		minDoc := ^uint32(0)
-		for i := range iterators {
-			doc := iterators[i].doc()
-			if doc < minDoc {
-				minDoc = doc
-			}
-		}
-
-		if minDoc == ^uint32(0) {
+		if minDoc == math.MaxUint32 {
 			break
 		}
-
-		// Score document
-		var score float64
-		docLen := float64(idx.docLengths[minDoc])
-
-		for i := range iterators {
-			it := &iterators[i]
-			if it.doc() == minDoc {
-				tf := float64(it.count())
-				num := tf * k1_plus_1
-				denom := tf + k1_1b + k1_b_avgDL*docLen
-				score += it.idf * (num / denom)
-				it.next()
-			}
-		}
-
-		// Update Top-K Heap
-		if score > 0 {
-			pk := idx.docIDToPK[minDoc]
-			candidate := textHit{ID: pk, Score: score}
-			// Only eligible hits enter the heap. Once full, its worst hit is a
-			// bound even when a later match has the same score and a smaller ID.
-			if len(*h) == k && !worse((*h)[0], candidate) {
+		base := k1*(1-b) + norm*float64(idx.docLengths[minDoc])
+		var score, correction float64
+		for i := range iters {
+			it := &iters[i]
+			if len(it.postings) == 0 || it.postings[0].docID != minDoc {
 				continue
 			}
-			if accept != nil {
-				ok, err := accept(pk)
-				if err != nil {
-					return nil, err
-				}
-				if !ok {
-					continue
-				}
-			}
-			if len(*h) < k {
-				h.push(candidate)
+			tf := float64(it.postings[0].count)
+			it.postings = it.postings[1:]
+			term := it.weight * (tf * (k1 + 1) / (tf + base))
+			// Compensate rounding when equally weighted terms exchange frequencies.
+			sum := score + term
+			if score >= term {
+				correction += (score - sum) + term
 			} else {
-				(*h)[0] = candidate
-				h.down(0, len(*h))
+				correction += (term - sum) + score
 			}
+			score = sum
+		}
+		score += correction
+
+		pk := idx.docIDToPK[minDoc]
+		candidate := textHit{ID: pk, Score: score}
+		// Only eligible hits enter the heap. Once full, its worst hit is a
+		// bound even when a later match has the same score and a smaller ID.
+		if len(*h) == k && !worse((*h)[0], candidate) {
+			continue
+		}
+		if accept != nil {
+			ok, err := accept(pk)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
+		}
+		if len(*h) < k {
+			h.push(candidate)
+		} else {
+			(*h)[0] = candidate
+			h.down(0, len(*h))
 		}
 	}
 

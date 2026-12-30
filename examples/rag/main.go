@@ -50,12 +50,22 @@ func run(ctx context.Context) error {
 	}
 
 	history := metadata.NewFilterSet(metadata.Filter{Key: "collection", Operator: metadata.OpEqual, Value: metadata.String("history")})
+	// Match a keyword without embedding the query.
+	keywords, err := db.TextSearch(ctx, "Moon", 1, vecgo.WithFilter(history))
+	if err != nil {
+		return err
+	}
+	for _, hit := range keywords {
+		fmt.Printf("Keyword [%d] %s\n", hit.ID, hit.Metadata["text"].StringValue())
+	}
+
+	// Combine topic similarity with the same keyword ranking.
 	hits, err := db.HybridSearch(ctx, []float32{1, 0}, "Moon", 2, 60, vecgo.WithFilter(history))
 	if err != nil {
 		return err
 	}
 	for _, hit := range hits {
-		fmt.Printf("[%d] %s\n", hit.ID, hit.Metadata["text"].StringValue())
+		fmt.Printf("Hybrid [%d] %s\n", hit.ID, hit.Metadata["text"].StringValue())
 	}
 
 	return nil

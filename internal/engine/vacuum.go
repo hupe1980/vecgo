@@ -2,14 +2,12 @@ package engine
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/hupe1980/vecgo/blobstore"
 	"github.com/hupe1980/vecgo/internal/manifest"
 	"github.com/hupe1980/vecgo/model"
 )
@@ -55,12 +53,6 @@ func (e *Engine) PreviewVacuum(ctx context.Context, p RetentionPolicy) (VacuumPr
 		return VacuumPreview{}, err
 	}
 	defer e.endMaintenance()
-	if e.closed.Load() {
-		return VacuumPreview{}, ErrClosed
-	}
-	if e.publicationUnknown.Load() {
-		return VacuumPreview{}, ErrPublicationUnknown
-	}
 	return e.planVacuum(ctx, p, time.Now())
 }
 
@@ -100,7 +92,7 @@ func (e *Engine) Vacuum(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := e.store.Delete(ctx, f.Name); err != nil && !errors.Is(err, blobstore.ErrNotFound) {
+		if err := e.store.Delete(ctx, f.Name); err != nil {
 			return err
 		}
 	}
@@ -110,25 +102,59 @@ func (e *Engine) Vacuum(ctx context.Context) error {
 func (e *Engine) planVacuum(ctx context.Context, p RetentionPolicy, now time.Time) (VacuumPreview, error) {
 	var empty VacuumPreview
 	plan := VacuumPreview{GeneratedAt: now}
-	store := manifest.NewStore(e.store)
-	versions, err := store.ListVersions(ctx)
-	if errors.Is(err, manifest.ErrNotFound) {
-		if e.manifest.ID == 0 {
-			return plan, nil
+	cutoff := now.Add(-p.KeepDuration)
+	keepAll := p == (RetentionPolicy{})
+	var files map[string]int
+	err := e.visitHistory(ctx, func(m *manifest.Manifest, info VersionInfo) (bool, error) {
+		if plan.Head == 0 {
+			plan.Head = m.ID
+			var err error
+			files, err = e.vacuumFiles(ctx, &plan, m.NextSegmentID, keepAll)
+			if err != nil {
+				return false, err
+			}
 		}
-		return empty, fmt.Errorf("%w: CURRENT disappeared", ErrCorrupt)
+		i := len(plan.Versions)
+		v := VersionRetention{
+			ID: info.ID, CreatedAt: info.CreatedAt, Current: i == 0, KeepAll: keepAll,
+			ByCount: i < p.KeepVersions, ByAge: p.KeepDuration > 0 && !info.CreatedAt.Before(cutoff),
+		}
+		plan.Versions = append(plan.Versions, v)
+		for _, seg := range m.Segments {
+			if err := plan.reference(files, seg.Path, !v.Reclaimable()); err != nil {
+				return false, err
+			}
+			if seg.HasPayload {
+				if err := plan.reference(files, fmt.Sprintf("segment_%d.payload", seg.ID), !v.Reclaimable()); err != nil {
+					return false, err
+				}
+			}
+		}
+		return true, nil
+	})
+	if err != nil {
+		return empty, err
 	}
+	if plan.Head == 0 {
+		return plan, nil
+	}
+	id, err := manifest.NewStore(e.store).Head(ctx)
 	if err != nil {
 		return empty, manifestError(err)
 	}
-	head := versions[0]
-	if !e.readOnly && head.ID != e.manifest.ID {
-		return empty, fmt.Errorf("%w: publication changed", ErrCorrupt)
+	if id != plan.Head {
+		return empty, fmt.Errorf("%w: CURRENT changed during listing", ErrCorrupt)
 	}
-	plan.Head = head.ID
+	if err := ctx.Err(); err != nil {
+		return empty, err
+	}
+	return plan, nil
+}
+
+func (e *Engine) vacuumFiles(ctx context.Context, plan *VacuumPreview, watermark model.SegmentID, keepAll bool) (map[string]int, error) {
 	names, err := e.store.List(ctx, "segment_")
 	if err != nil {
-		return empty, err
+		return nil, err
 	}
 	slices.Sort(names)
 	pins := make(map[model.SegmentID]int)
@@ -139,56 +165,21 @@ func (e *Engine) planVacuum(ctx context.Context, p RetentionPolicy, now time.Tim
 		}
 	}
 	e.pinsMu.Unlock()
-	keepAll := p == (RetentionPolicy{})
+
 	files := make(map[string]int, len(names))
 	for _, name := range names {
 		id, ok := segmentFileID(name)
-		if !ok || id >= head.NextSegmentID {
+		if !ok || id >= watermark {
 			continue
 		}
 		if _, exists := files[name]; exists {
-			return empty, fmt.Errorf("%w: duplicate object %s", ErrCorrupt, name)
+			return nil, fmt.Errorf("%w: duplicate object %s", ErrCorrupt, name)
 		}
 		files[name] = len(plan.Files)
 		plan.Files = append(plan.Files, FileRetention{Name: name, Pins: pins[id], KeepAll: keepAll})
 	}
-	cutoff := now.Add(-p.KeepDuration)
-	for i, m := range versions {
-		if err := ctx.Err(); err != nil {
-			return empty, err
-		}
-		if m.Dim != e.dim || m.Metric != e.metric.String() || m.NextSegmentID == 0 || m.NextSegmentID > head.NextSegmentID {
-			return empty, ErrCorrupt
-		}
-		v := VersionRetention{ID: m.ID, CreatedAt: m.CreatedAt, Current: i == 0, ByCount: i < p.KeepVersions, ByAge: p.KeepDuration > 0 && !m.CreatedAt.Before(cutoff), KeepAll: keepAll}
-		plan.Versions = append(plan.Versions, v)
-		seen := make(map[model.SegmentID]bool, len(m.Segments))
-		for _, seg := range m.Segments {
-			if seen[seg.ID] || seg.ID == 0 || seg.ID >= m.NextSegmentID || seg.Path != fmt.Sprintf("segment_%d.bin", seg.ID) {
-				return empty, ErrCorrupt
-			}
-			seen[seg.ID] = true
-			if err := plan.reference(files, seg.Path, !v.Reclaimable()); err != nil {
-				return empty, err
-			}
-			if seg.HasPayload {
-				if err := plan.reference(files, fmt.Sprintf("segment_%d.payload", seg.ID), !v.Reclaimable()); err != nil {
-					return empty, err
-				}
-			}
-		}
-	}
-	id, err := store.Head(ctx)
-	if err != nil {
-		return empty, manifestError(err)
-	}
-	if id != head.ID {
-		return empty, fmt.Errorf("%w: CURRENT changed during listing", ErrCorrupt)
-	}
-	if err := ctx.Err(); err != nil {
-		return empty, err
-	}
-	return plan, nil
+
+	return files, nil
 }
 
 func (p *VacuumPreview) reference(files map[string]int, name string, retained bool) error {

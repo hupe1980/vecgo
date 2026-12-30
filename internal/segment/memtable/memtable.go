@@ -25,28 +25,11 @@ const (
 	rowIdMask  = (1 << (32 - shardBits)) - 1 // 28 bits
 )
 
-// fetchReq represents a fetch request with the original index and shard-local row ID.
-type fetchReq struct {
-	origIdx int
-	rowID   uint32
-}
-
-// fetchReqSlices is used for sync.Pool to avoid SA6002 allocation issue.
-type fetchReqSlices [][]fetchReq
-
 // Pool for rerank shard dispatch slices to reduce allocations in hot path
 var rerankByShardPool = sync.Pool{
 	New: func() any {
 		// Pre-allocate slice of slices
 		s := make([][]model.Candidate, shardCount)
-		return &s
-	},
-}
-
-// Pool for fetch shard request dispatch slices
-var fetchShardReqPool = sync.Pool{
-	New: func() any {
-		s := make(fetchReqSlices, shardCount)
 		return &s
 	},
 }
@@ -206,7 +189,7 @@ func (m *MemTable) InsertBatch(ctx context.Context, ids []model.ID, vectors [][]
 				}
 				var row model.RowID
 				var err error
-				if deferred {
+				if deferred || s.metric == distance.MetricDot {
 					row, err = s.idx.InsertDeferred(vectors[i])
 				} else {
 					row, err = s.idx.Insert(vectors[i])
@@ -291,7 +274,8 @@ func (m *MemTable) Search(ctx context.Context, q []float32, k int, filter segmen
 		defer searcher.Put(searcherCtx)
 		searcherCtx.Heap.Reset(m.Metric() != distance.MetricL2)
 	}
-	opts.Exact = opts.Exact || m.HasDeferred() || filter != nil || opts.Filter != nil
+	fallbacks := searcherCtx.FilterGateStats.GraphFallbacks
+	opts.Exact = opts.Exact || m.Metric() == distance.MetricDot || m.HasDeferred() || filter != nil || opts.Filter != nil
 	if opts.Exact {
 		searcherCtx.FilterGateStats.BruteForceSegments++
 	} else {
@@ -312,6 +296,9 @@ func (m *MemTable) Search(ctx context.Context, q []float32, k int, filter segmen
 		if err := s.search(ctx, q, k, filter, opts, keys, searcherCtx); err != nil {
 			return err
 		}
+	}
+	if searcherCtx.FilterGateStats.GraphFallbacks > fallbacks {
+		searcherCtx.FilterGateStats.BruteForceSegments++
 	}
 	return nil
 }
@@ -356,70 +343,6 @@ func (m *MemTable) Rerank(ctx context.Context, q []float32, cands []model.Candid
 
 	rerankByShardPool.Put(byShardPtr)
 	return dst, nil
-}
-
-func (m *MemTable) Fetch(ctx context.Context, rows []uint32, cols []string) (segment.RecordBatch, error) {
-	total := len(rows)
-
-	// Detect columns
-	fetchVectors, fetchMetadata, fetchPayload := segment.SelectedColumns(cols)
-
-	// Allocate the result batch once - shards write directly into it
-	resBatch := &segment.SimpleRecordBatch{
-		IDs: make([]model.ID, total),
-	}
-	if fetchVectors {
-		resBatch.Vectors = make([][]float32, total)
-	}
-	if fetchMetadata {
-		resBatch.Metadatas = make([]metadata.Document, total)
-	}
-	if fetchPayload {
-		resBatch.Payloads = make([][]byte, total)
-	}
-
-	// Get pooled shard request slices
-	shardReqsPtr := fetchShardReqPool.Get().(*fetchReqSlices)
-	shardReqs := *shardReqsPtr
-
-	// Dispatch rows to shards
-	for i, r := range rows {
-		sIdx := r >> 28
-		if int(sIdx) >= shardCount {
-			// Reset and return to pool before returning error
-			for j := range shardReqs {
-				shardReqs[j] = shardReqs[j][:0]
-			}
-			fetchShardReqPool.Put(shardReqsPtr)
-			return nil, fmt.Errorf("invalid rowID %d", r)
-		}
-		shardReqs[sIdx] = append(shardReqs[sIdx], fetchReq{i, r & uint32(rowIdMask)})
-	}
-
-	// Process each shard's requests
-	for sIdx, reqs := range shardReqs {
-		if len(reqs) == 0 {
-			continue
-		}
-
-		// Use FetchInto to write directly into resBatch, avoiding intermediate allocation
-		if err := m.shards[sIdx].FetchIntoReqs(ctx, reqs, resBatch); err != nil {
-			// Reset and return to pool before returning error
-			for j := range shardReqs {
-				shardReqs[j] = shardReqs[j][:0]
-			}
-			fetchShardReqPool.Put(shardReqsPtr)
-			return nil, err
-		}
-	}
-
-	// Reset slices and return to pool
-	for j := range shardReqs {
-		shardReqs[j] = shardReqs[j][:0]
-	}
-	fetchShardReqPool.Put(shardReqsPtr)
-
-	return resBatch, nil
 }
 
 // FetchInto borrows vectors while the segment is pinned. Each payload is owned.
@@ -504,69 +427,6 @@ func (m *MemTable) FetchIDs(ctx context.Context, rows []uint32, dst []model.ID) 
 		}
 	}
 	return nil
-}
-
-// FetchVectorsInto copies vectors for the given rows into dst.
-// dst must have len >= len(rows)*dim.
-// Returns validMask indicating which rows have valid vectors (nil if all valid).
-func (m *MemTable) FetchVectorsInto(_ context.Context, rows []uint32, dim int, dst []float32) ([]bool, error) {
-	if len(dst) < len(rows)*dim {
-		return nil, fmt.Errorf("dst too small: need %d, got %d", len(rows)*dim, len(dst))
-	}
-
-	var hasInvalid bool
-	var validMask []bool
-
-	for i, r := range rows {
-		sIdx := r >> 28
-		if int(sIdx) >= shardCount {
-			return nil, fmt.Errorf("invalid rowID")
-		}
-		localRowID := r & uint32(rowIdMask)
-
-		// Directly get vector from shard
-		m.shards[sIdx].mu.RLock()
-		if m.shards[sIdx].idx == nil {
-			m.shards[sIdx].mu.RUnlock()
-			if !hasInvalid {
-				hasInvalid = true
-				validMask = make([]bool, len(rows))
-				for j := 0; j < i; j++ {
-					validMask[j] = true
-				}
-			}
-			continue
-		}
-		vec, ok := m.shards[sIdx].vectors.GetVector(model.RowID(localRowID))
-		if !ok || vec == nil {
-			m.shards[sIdx].mu.RUnlock()
-			if !hasInvalid {
-				hasInvalid = true
-				validMask = make([]bool, len(rows))
-				for j := 0; j < i; j++ {
-					validMask[j] = true
-				}
-			}
-			continue
-		}
-
-		// Copy into caller's buffer
-		dstSlice := dst[i*dim : (i+1)*dim]
-		copy(dstSlice, vec)
-		m.shards[sIdx].mu.RUnlock()
-
-		if hasInvalid {
-			validMask[i] = true
-		}
-	}
-
-	return validMask, nil
-}
-
-// FetchVectorDirect is not supported for MemTable due to locking requirements.
-// Returns nil. Use FetchVectorsInto instead.
-func (m *MemTable) FetchVectorDirect(rowID uint32) []float32 {
-	return nil // Not supported for MemTable
 }
 
 func (m *MemTable) Iterate(ctx context.Context, fn func(rowID uint32, id model.ID, vec []float32, md metadata.Document, payload []byte) error) error {

@@ -89,3 +89,49 @@ func TestRemoteReadClose(t *testing.T) {
 		}
 	}
 }
+
+type terminalReader struct {
+	data []byte
+	err  error
+	late bool
+}
+
+func (r *terminalReader) Read(p []byte) (int, error) {
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	if len(r.data) > 0 || n > 0 && r.late {
+		return n, nil
+	}
+	return n, r.err
+}
+
+func TestRangeCompletion(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		r := &failedClose{Reader: &terminalReader{[]byte("abc"), context.DeadlineExceeded, late}}
+		b := Blob{Length: 3, Fetch: func(context.Context, int64, int64) (io.ReadCloser, error) { return r, nil }}
+		n, err := b.ReadAt(t.Context(), make([]byte, 3), 0)
+		require.Equal(t, 3, n)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+		require.Equal(t, 1, r.closed)
+	}
+}
+
+func TestResponseBounds(t *testing.T) {
+	for _, tc := range []struct {
+		header string
+		length int64
+	}{{"", 10}, {"bytes 2-6/11", 5}, {"bytes 0-4/10", 5}, {"bytes 2-6/10", 4}} {
+		r := &failedClose{Reader: strings.NewReader("wrong")}
+		body, err := (Identity{}).CheckRange(r, Identity{}, tc.header, tc.length, 2, 6, 10)
+		require.Nil(t, body)
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+		require.Equal(t, 1, r.closed)
+	}
+	for _, header := range []string{"", "bytes 0-9/10"} {
+		r := io.NopCloser(strings.NewReader("0123456789"))
+		body, err := (Identity{}).CheckRange(r, Identity{}, header, 10, 0, 9, 10)
+		require.NoError(t, err)
+		require.NoError(t, body.Close())
+	}
+}

@@ -129,10 +129,14 @@ func (w *atomicFileWriter) Close() error {
 		_ = os.Remove(w.f.Name())
 		return err
 	}
+	return syncParent(w.path)
+}
+
+func syncParent(path string) error {
 	if runtime.GOOS == "windows" {
 		return nil
 	}
-	dir, err := os.Open(filepath.Dir(w.path))
+	dir, err := os.Open(filepath.Dir(path))
 	if err != nil {
 		return err
 	}
@@ -149,17 +153,28 @@ func (s *LocalStore) Delete(ctx context.Context, name string) error {
 		return os.ErrInvalid
 	}
 	path := filepath.Join(s.root, name)
-	return os.Remove(path)
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	// Reclamation removes expired manifests before their data files. Make
+	// each unlink durable before reporting that the next one is safe.
+	return syncParent(path)
 }
 
 // List returns all blobs matching the prefix.
 func (s *LocalStore) List(ctx context.Context, prefix string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	entries, err := os.ReadDir(s.root)
 	if err != nil {
 		return nil, err
 	}
 	var matches []string
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !entry.IsDir() && strings.HasPrefix(entry.Name(), prefix) {
 			matches = append(matches, entry.Name())
 		}

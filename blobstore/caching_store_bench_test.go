@@ -49,17 +49,34 @@ func TestCachingStore_Coalescing(t *testing.T) {
 	cachingStore := NewCachingStore(inner, cache.NewLRUBlockCache(1024*1024, nil), 1024)
 
 	ctx := context.Background()
-	blob, _ := cachingStore.Open(ctx, "test")
-
-	// Read 10KB (10 blocks)
+	blob, err := cachingStore.Open(ctx, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blob.Close()
 	buf := make([]byte, 10*1024)
-	blob.ReadAt(ctx, buf, 0)
+	if n, err := blob.ReadAt(ctx, buf, 0); err != nil || n != len(buf) || inner.readCount != 1 {
+		t.Fatalf("ten adjacent blocks: %d bytes in %d reads, err %v", n, inner.readCount, err)
+	}
+}
 
-	// In current implementation, this should be 10 reads (serial).
-	// We want it to be 1 read.
-	if inner.readCount > 1 {
-		t.Logf("ReadCount: %d (Expected optimized: 1, Current: %d)", inner.readCount, inner.readCount)
-	} else {
-		t.Logf("ReadCount: %d", inner.readCount)
+func BenchmarkCacheHit(b *testing.B) {
+	ctx := b.Context()
+	c := cache.NewShardedLRUBlockCache(32<<20, 4<<20, nil)
+	defer c.Close()
+	blob, err := NewCachingStore(&mockCountingStore{}, c, 4<<20).Open(ctx, "segment_1.bin")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer blob.Close()
+	buf := make([]byte, 128)
+	if _, err = blob.ReadAt(ctx, buf, 0); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := blob.ReadAt(ctx, buf, 0); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

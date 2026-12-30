@@ -67,12 +67,18 @@ func (m *MemoryStore) Delete(_ context.Context, name string) error {
 }
 
 // List returns all blobs matching the prefix.
-func (m *MemoryStore) List(_ context.Context, prefix string) ([]string, error) {
+func (m *MemoryStore) List(ctx context.Context, prefix string) ([]string, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var names []string
 	for name := range m.blobs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if prefix == "" || len(name) >= len(prefix) && name[:len(prefix)] == prefix {
 			names = append(names, name)
 		}

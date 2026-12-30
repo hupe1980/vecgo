@@ -21,8 +21,7 @@ type DB struct {
 	engine *engine.Engine
 }
 
-// Backend represents a storage backend for the vector database.
-// Use Local() for filesystem storage or Remote() for cloud storage.
+// Backend selects [Local] files or a [Remote] blob store.
 type Backend interface {
 	open(ctx context.Context, opts ...Option) (*engine.Engine, error)
 }
@@ -43,7 +42,7 @@ func (b remoteBackend) open(ctx context.Context, opts ...Option) (*engine.Engine
 	return engine.OpenRemote(ctx, b.store, opts...)
 }
 
-// Local opens storage under path. Use a separate directory for each index.
+// Local selects a directory dedicated to one index.
 func Local(path string) Backend {
 	return localBackend(path)
 }
@@ -67,12 +66,12 @@ func Open(ctx context.Context, backend Backend, opts ...Option) (*DB, error) {
 	return &DB{engine: e}, nil
 }
 
-// InsertRecord inserts a record and returns its assigned ID.
+// InsertRecord ignores rec.ID and returns the newly assigned ID.
 func (db *DB) InsertRecord(ctx context.Context, rec Record) (ID, error) {
 	return db.Insert(ctx, rec.Vector, rec.Metadata, rec.Payload)
 }
 
-// BatchInsertRecords inserts records in input order.
+// BatchInsertRecords ignores input IDs and returns new IDs in input order.
 func (db *DB) BatchInsertRecords(ctx context.Context, records []Record) ([]ID, error) {
 	vectors := make([][]float32, len(records))
 	mds := make([]metadata.Document, len(records))
@@ -123,10 +122,10 @@ type Option = engine.Option
 // ID is the unique identifier for a vector.
 type ID = model.ID
 
-// Candidate represents a search result.
+// Candidate holds a match ID, score and any requested record fields.
 type Candidate = model.Candidate
 
-// Record represents a single item to be inserted.
+// Record holds an ID, vector, metadata and payload. Projected reads omit unrequested fields.
 type Record = model.Record
 
 // ScanOption configures a record scan.
@@ -145,6 +144,9 @@ type QuantizationType = quantization.Type
 var (
 	// ErrPublicationUnknown requires reopening and checking the selected version before retrying.
 	ErrPublicationUnknown = engine.ErrPublicationUnknown
+	// ErrLexicalUnavailable means a text mutation could not be confirmed.
+	// Reopen with a fresh index to restore keyword and hybrid searches.
+	ErrLexicalUnavailable = engine.ErrLexicalUnavailable
 	ErrNotFound           = engine.ErrNotFound
 	ErrIDExhausted        = engine.ErrIDExhausted
 	ErrClosed             = engine.ErrClosed
@@ -212,7 +214,7 @@ func WithSchema(schema metadata.Schema) Option {
 // SearchOption configures a search query.
 type SearchOption = func(*model.SearchOptions)
 
-// WithRefineFactor multiplies the candidate count before reranking.
+// WithRefineFactor widens each segment’s candidate pool before reranking.
 // Use a finite value of at least one. Larger values increase search work.
 func WithRefineFactor(factor float32) SearchOption {
 	return engine.WithRefineFactor(factor)
@@ -228,8 +230,8 @@ func WithExact() SearchOption {
 	return func(o *model.SearchOptions) { o.Exact = true }
 }
 
-// WithoutData omits metadata and payload. Add WithMetadata or WithPayload
-// after it to include only the selected column.
+// WithoutData requests IDs and scores. Add WithVector, WithMetadata or
+// WithPayload after it to select individual fields.
 func WithoutData() SearchOption {
 	return func(o *model.SearchOptions) {
 		o.IncludeMetadata = false
@@ -271,7 +273,7 @@ func WithPayload() SearchOption {
 	return engine.WithPayload()
 }
 
-// MetricsObserver interfaces for observing engine metrics.
+// MetricsObserver receives operation timings and resource measurements.
 type MetricsObserver = engine.MetricsObserver
 
 // CompactionConfig configures compaction.
@@ -283,8 +285,7 @@ type FlushConfig = engine.FlushConfig
 // CompactionPolicy determines when to compact segments.
 type CompactionPolicy = engine.CompactionPolicy
 
-// RetentionPolicy defines rules for retaining old versions.
-// Used with Vacuum() to control time-travel storage overhead.
+// RetentionPolicy selects versions to keep by count, age or both.
 type RetentionPolicy = engine.RetentionPolicy
 
 // VacuumPreview describes version and file retention at one instant.
@@ -319,8 +320,8 @@ func WithCompactionConfig(cfg CompactionConfig) Option {
 	return engine.WithCompactionConfig(cfg)
 }
 
-// WithLexicalIndex indexes a string field for HybridSearch. Supply a fresh
-// index per handle. Open rebuilds it from live records.
+// WithLexicalIndex indexes a string field for [DB.TextSearch] and [DB.HybridSearch].
+// Supply a fresh index per handle. Open rebuilds it from live records.
 func WithLexicalIndex(idx lexical.Index, field string) Option {
 	return engine.WithLexicalIndex(idx, field)
 }
@@ -335,7 +336,8 @@ func WithMetricsObserver(observer MetricsObserver) Option {
 	return engine.WithMetricsObserver(observer)
 }
 
-// WithBlockCacheSize sets the size of the block cache in bytes.
+// WithBlockCacheSize sets the remote in-memory block cache size in bytes.
+// Zero selects the default of 256 MiB.
 func WithBlockCacheSize(size int64) Option {
 	return engine.WithBlockCacheSize(size)
 }
@@ -346,7 +348,8 @@ func WithMemoryLimit(bytes int64) Option {
 	return engine.WithMemoryLimit(bytes)
 }
 
-// WithNProbes sets the search budget for graph or partition searches.
+// WithNProbes sets graph breadth or the initial number of flat partitions.
+// A flat search can visit more partitions to fill its candidate pool.
 // Zero uses the engine default. Exact scans ignore this option.
 func WithNProbes(n int) SearchOption {
 	return engine.WithNProbes(n)
@@ -362,14 +365,15 @@ func WithMetric(m Metric) Option {
 	return engine.WithMetric(m)
 }
 
-// WithTimestamp opens the latest retained version at or before t for reading.
-// Open fails if there is no such version.
+// WithTimestamp opens the highest retained version ID with CreatedAt <= t.
+// Creation precedes the storage acknowledgement. Use WithVersion for replay.
+// A zero time is invalid. No matching publication returns ErrNotFound.
 func WithTimestamp(t time.Time) Option {
 	return engine.WithTimestamp(t)
 }
 
-// WithVersion opens a retained manifest for reading. Use Stats().ManifestID
-// to identify the published version of an open handle.
+// WithVersion opens a retained publication for reading. Use a positive ID
+// from CommitVersion, ListVersions or Stats on the same database.
 func WithVersion(v uint64) Option {
 	return engine.WithVersion(v)
 }

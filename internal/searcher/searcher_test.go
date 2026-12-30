@@ -20,25 +20,13 @@ func TestSearcher_Lifecycle(t *testing.T) {
 
 	s.OpsPerformed = 50
 
-	// Add something to ScratchResults manually to test clearing
-	s.ScratchResults = append(s.ScratchResults, PriorityQueueItem{Distance: 1.0, Node: 1})
-
 	if s.Visited.Visited(1) == false {
 		t.Fatal("Visited set should work")
 	}
 
-	// 3. Put back (which shouldn't necessarily reset, but Get should)
 	Put(s)
-
-	// 4. Get again -> Should be clean
-	s2 := Get()
-
-	// It MIGHT be the same specific instance or a new one, but if we assume single thread test, it's likely the same if the pool logic is simple.
-	// However, sync.Pool doesn't guarantee which one you get.
-	// But `Get()` calls `s.Reset()`.
-
-	// Test Reset explicit call to ensure coverage
-	s.Reset()
+	s = Get()
+	defer Put(s)
 
 	if s.Visited.Visited(1) {
 		t.Error("Visited not cleared")
@@ -55,12 +43,7 @@ func TestSearcher_Lifecycle(t *testing.T) {
 	if s.OpsPerformed != 0 {
 		t.Error("OpsPerformed not cleared")
 	}
-	if len(s.ScratchResults) != 0 {
-		t.Error("ScratchResults not cleared")
-	}
 
-	// Cleanup
-	Put(s2)
 }
 
 func TestNewSearcher(t *testing.T) {
@@ -70,9 +53,6 @@ func TestNewSearcher(t *testing.T) {
 	}
 	if s.Visited == nil || s.Candidates == nil {
 		t.Error("Components not initialized")
-	}
-	if cap(s.ScratchResults) != 20 {
-		t.Errorf("ScratchResults cap mismatch: got %d, want 20", cap(s.ScratchResults))
 	}
 }
 
@@ -85,7 +65,6 @@ func TestSearcher_Reset_AllFields(t *testing.T) {
 	s.Candidates.PushItem(PriorityQueueItem{Distance: 1.0, Node: 1})
 	s.ScratchCandidates.PushItem(PriorityQueueItem{Distance: 2.0, Node: 2})
 	s.Heap.Push(InternalCandidate{Score: 0.5, RowID: 5})
-	s.ScratchResults = append(s.ScratchResults, PriorityQueueItem{Distance: 1.0, Node: 1})
 	s.Results = append(s.Results, model.Candidate{Score: 1.0})
 	s.ModelScratch = append(s.ModelScratch, model.Candidate{Score: 3.0})
 	s.ScratchIDs = append(s.ScratchIDs, 100)
@@ -107,9 +86,6 @@ func TestSearcher_Reset_AllFields(t *testing.T) {
 	if s.Heap.Len() != 0 {
 		t.Error("Heap not cleared")
 	}
-	if len(s.ScratchResults) != 0 {
-		t.Error("ScratchResults not cleared")
-	}
 	if len(s.Results) != 0 {
 		t.Error("Results not cleared")
 	}
@@ -124,9 +100,6 @@ func TestSearcher_Reset_AllFields(t *testing.T) {
 	}
 
 	// Verify capacities are preserved (no reallocation)
-	if cap(s.ScratchResults) < 50 {
-		t.Error("ScratchResults capacity shrunk")
-	}
 	if cap(s.Results) < 50 {
 		t.Error("Results capacity shrunk")
 	}

@@ -1,6 +1,6 @@
 +++
-title = "Filter vector searches"
-description = "Pass a FilterSet to Search to rank only matching records. Combine conditions with AND, request the fields you need, or use a score threshold."
+title = "Vector search with metadata filters"
+description = "Use WithFilter to rank only records that match every condition. Combine numeric ranges, exact values and a vector score threshold in Go."
 path = "guides"
 weight = 30
 
@@ -11,7 +11,7 @@ group = "Search"
 
 ## Filter a catalog
 
-A FilterSet combines all conditions with AND. Missing fields fail a condition, including inequality. Range bounds require integers or floats. Flat segments combine bounds on the same key before choosing the smallest indexed range, regardless of filter order.
+This query ranks products priced from 20 up to, but excluding, 50. It returns up to ten IDs and scores.
 
 ```go
 price := metadata.NewFilterSet(
@@ -20,8 +20,6 @@ price := metadata.NewFilterSet(
 )
 hits, err := db.Search(ctx, query, 10, vecgo.WithFilter(price), vecgo.WithoutData())
 ```
-
-This returns IDs and scores. To include only payloads with them, add `vecgo.WithPayload()` after `WithoutData()`. Use `WithVector()` to retrieve embeddings. Handle errors before using the result and expect fewer than ten matches if the filter is selective.
 
 ## How do predicates work?
 
@@ -33,7 +31,9 @@ This returns IDs and scores. To include only payloads with them, add `vecgo.With
 | `OpIn` | Check membership in the supplied array |
 | `OpContains` | Search for a substring in a string |
 
-A missing key fails every predicate. Use `metadata.Null()` for an explicit null. The filter above includes 20 and excludes 50. Both conditions apply even though they share a key. Repeated `WithFilter` options also combine with AND. Pass the same filter set to `db.Scan(ctx, vecgo.WithScanFilter(filter))` to inspect matching records. A scan copies its predicates when iteration begins. To list only the matching IDs, add [`vecgo.WithScanFields(vecgo.IDField)`](@/reference.md#how-do-i-fetch-just-the-fields-i-need).
+A missing key fails every predicate, including inequality. Use `metadata.Null()` for an explicit null. Numeric bounds accept integers and floats. Multiple conditions and repeated `WithFilter` options combine with AND.
+
+To inspect the matching records without ranking them, use `db.Scan(ctx, vecgo.WithScanFilter(price))`. Add [`vecgo.WithScanFields(vecgo.IDField)`](@/reference.md#how-do-i-fetch-just-the-fields-i-need) for keys alone.
 
 ## Apply a score threshold
 
@@ -45,6 +45,6 @@ hits, err := db.SearchThreshold(ctx, query, 25, 10, vecgo.WithFilter(price))
 
 For cosine or dot product, the threshold is a minimum similarity. Equality passes in both directions. Use `vecgo.WithExact()` when you need an exhaustive reference.
 
-## Choose a projection
+## Which fields does Search return?
 
-The default includes metadata and payload. `WithVector()` opts into the embedding. For a list of IDs, add `WithoutData()`. To fetch a single column, place its option after `WithoutData()`. This avoids reading unnecessary payloads from remote storage.
+Search returns the ID, score, metadata and payload by default. Add `WithVector()` for the embedding. For IDs and scores alone, use `WithoutData()`. Add `WithPayload()` or `WithMetadata()` after it to request just that column.

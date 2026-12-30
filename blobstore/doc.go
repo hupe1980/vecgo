@@ -6,5 +6,8 @@
 //
 // Implementations must replace objects atomically, make new writes visible
 // immediately, and provide complete prefix listings for safe reclamation.
-// Missing objects must satisfy errors.Is(err, ErrNotFound).
+// Keep published objects immutable while readers use them. A cached blob
+// shares blocks only within the same open, including concurrent partial reads.
+// Signal a missing object with ErrNotFound at Open. Propagate read and
+// close failures even if all expected bytes arrived.
 package blobstore

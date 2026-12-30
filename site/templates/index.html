@@ -3,8 +3,8 @@
 <div class="wrap hero">
   <div class="pitch">
     <p class="eyebrow"><i></i> Embedded vector database</p>
-    <h1>Vector search,<br>built into <em>Go.</em></h1>
-    <p class="lede">Vecgo is an embedded vector database for Go. Search embeddings and text together, filter by metadata and reopen any retained version on disk or S3.</p>
+    <h1>Vector search<br>for <em>Go apps.</em></h1>
+    <p class="lede">Vecgo runs in your Go process. Search embeddings, match keywords with BM25 or combine both. Filter by metadata and reopen saved versions on disk, S3 or MinIO.</p>
     <div class="actions">
       <a class="button" href="{{ quickstart | safe }}">Get started <span aria-hidden="true">→</span></a>
       <a class="outline" href="{{ get_url(path='@/reference.md') }}">Explore the API</a>
@@ -36,18 +36,18 @@
 <section class="wrap topics" aria-label="Explore Vecgo">
   <a href="{{ get_url(path='@/hybrid.md') }}">
     <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 7h8l10 18h8M3 25h8L21 7h8m-5-5 5 5-5 5m0 8 5 5-5 5"/></svg>
-    <h2>Hybrid retrieval <span>↗</span></h2>
-    <p>Combine semantic similarity and BM25. Apply one filter to both rankings before fusion.</p>
+    <h2>Text and hybrid search <span>↗</span></h2>
+    <p>Find names and product codes with BM25. Add a query vector to include semantic matches.</p>
   </a>
   <a href="{{ get_url(path='@/tuning.md') }}">
     <svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="12"/><circle cx="16" cy="16" r="6"/><path d="M16 16 28 4m-5 0h5v5"/></svg>
     <h2>Exact search <span>↗</span></h2>
-    <p>Use exact search as a reference. Inspect which segments ran a scan or used a graph.</p>
+    <p>Compare approximate results with an exhaustive search. See which queries used a graph or a scan.</p>
   </a>
   <a href="{{ get_url(path='@/deployment.md') }}">
     <svg viewBox="0 0 32 32" aria-hidden="true"><path d="m2 10 14-7 14 7-14 7zM2 16l14 7 14-7M2 22l14 7 14-7"/></svg>
     <h2>Versioned storage <span>↗</span></h2>
-    <p>Reopen a version by ID or timestamp. Check a backup before serving it.</p>
+    <p>List saved versions, reopen one by ID or timestamp and verify a backup before serving it.</p>
   </a>
 </section>
 <section class="walk">
@@ -55,7 +55,7 @@
     <div>
       <p class="eyebrow">From the quickstart</p>
       <h2>Find the closest red shoe.</h2>
-      <p>Use a vector for similarity and a metadata filter for the color. Run the full example with two coordinates and a temporary directory.</p>
+      <p>The filter limits the search to red items. Squared distance ranks them by similarity to the query vector.</p>
       <a href="{{ quickstart | safe }}">Run the Go example →</a>
     </div>
     <pre><code>filter := metadata.NewFilterSet(metadata.Filter{
@@ -73,9 +73,9 @@ hits, err := db.Search(ctx, []float32{1, 0}, 1,
   <h2>Before you build</h2>
   <div>
     <h3>Do I need a database server?</h3>
-    <p>No. Vecgo runs in your Go process. Use Go 1.26 or newer, supply your own embeddings and coordinate one writer per index.</p>
+    <p>No. Import Vecgo with Go 1.26 or newer, supply your own embeddings and use one writer per index.</p>
     <h3>What survives a restart?</h3>
-    <p>Call <code>Commit</code> and check the result before acknowledging writes. A new reader opens the published version. Closing a handle discards pending changes.</p>
+    <p>Committed records and deletions survive a restart. Check the error from <code>Commit</code> before acknowledging writes. Closing discards pending changes.</p>
     <a href="{{ get_url(path='@/faq.md') }}">Read the FAQ →</a>
   </div>
 </section>

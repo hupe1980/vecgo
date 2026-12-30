@@ -10,6 +10,7 @@ import (
 
 	"github.com/hupe1980/vecgo/blobstore"
 	"github.com/hupe1980/vecgo/internal/hash"
+	"github.com/hupe1980/vecgo/internal/streamio"
 )
 
 // ErrCorrupt marks inconsistent bytes from an immutable object.
@@ -22,6 +23,33 @@ const PayloadEntrySize = 12
 type Payload struct {
 	blob      blobstore.Blob
 	directory []byte
+}
+
+// PayloadMode records sidecar presence independently of the manifest.
+// Older headers left this byte zero.
+type PayloadMode byte
+
+const (
+	payloadUnknown PayloadMode = iota
+	payloadAbsent
+	payloadPresent
+)
+
+// PayloadModeFor describes what WritePayloads will emit.
+func PayloadModeFor(w io.Writer, bodies [][]byte) PayloadMode {
+	if w != nil {
+		for _, body := range bodies {
+			if len(body) > 0 {
+				return payloadPresent
+			}
+		}
+	}
+	return payloadAbsent
+}
+
+// Matches rejects a missing or unexpected sidecar on a published segment.
+func (m PayloadMode) Matches(p *Payload) bool {
+	return m == payloadUnknown || (m == payloadAbsent && p == nil) || (m == payloadPresent && p != nil)
 }
 
 // WritePayloads omits the entire object if every body is empty.
@@ -92,7 +120,7 @@ func OpenPayload(ctx context.Context, b blobstore.Blob, rows uint32, want uint32
 	if err != nil {
 		return nil, err
 	}
-	defer func() { err = errors.Join(err, r.Close()) }()
+	defer func() { err = streamio.CloseRange(ctx, r, err) }()
 	p := &Payload{blob: b, directory: make([]byte, n)}
 	if err = ReadFull(ctx, r, p.directory); err != nil {
 		return nil, err
@@ -155,14 +183,11 @@ func (p *Payload) Read(ctx context.Context, row uint32) ([]byte, error) {
 	}
 	data := make([]byte, n)
 	got, err := p.blob.ReadAt(ctx, data, int64(len(p.directory))+int64(start))
-	if errors.Is(err, io.ErrUnexpectedEOF) {
-		return nil, errors.Join(ErrCorrupt, err)
-	}
-	if err != nil && !errors.Is(err, io.EOF) {
+	if err = streamio.Check(got, n, err); err != nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			err = errors.Join(ErrCorrupt, err)
+		}
 		return nil, err
-	}
-	if got != n {
-		return nil, errors.Join(ErrCorrupt, io.ErrUnexpectedEOF)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err

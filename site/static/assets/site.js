@@ -52,7 +52,8 @@ const trigger = document.querySelector('[data-search]')
 let index
 function showResults() {
   if (!index) return
-  const terms = field.value.toLowerCase().trim().split(/\s+/).filter(Boolean)
+  const query = field.value.toLowerCase().replace(/\b(?:vecgo|db)\./g, '')
+  const terms = query.match(/[\p{L}\p{N}_]+/gu) || []
   const matches = index
     .map((page) => {
       const title = page.title.toLowerCase()
@@ -60,7 +61,10 @@ function showResults() {
       let score = 0
       for (const word of terms) {
         if (!body.includes(word)) return null
-        score += title.includes(word) ? 5 : 1
+        // Prefer guides dedicated to a term over passing mentions.
+        score += Math.min(5, body.split(word, 6).length - 1)
+        if (title.includes(word)) score += 6
+        if (page.description.toLowerCase().includes(word)) score += 2
       }
       return { page, score }
     })
@@ -75,6 +79,13 @@ function showResults() {
   for (const { page } of matches) {
     const link = document.createElement('a')
     link.href = page.url
+    if (link.href === location.href) {
+      link.addEventListener('click', (event) => {
+        event.preventDefault()
+        dialog.close()
+        document.getElementById('content').scrollIntoView()
+      })
+    }
     link.textContent = page.title
     const excerpt = document.createElement('small')
     excerpt.textContent = page.description

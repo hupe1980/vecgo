@@ -54,37 +54,54 @@ func (e *Engine) publish(ctx context.Context, next *manifest.Manifest) error {
 	return err
 }
 
+// Keep the installed manifest identical to the published one. On reopen,
+// the new active table reserves the next unused segment ID until flush.
+func (e *Engine) nextManifest() manifest.Manifest {
+	next := *e.manifest
+	if next.NextSegmentID == e.current.Load().active.ID() {
+		next.NextSegmentID++
+	}
+	return next
+}
+
 // Commit keeps the active table intact until all writes, including CURRENT,
 // succeed. Retry failures before publication on this handle. If the result
 // is ErrPublicationUnknown, reopen and inspect the published state first.
-func (e *Engine) Commit(ctx context.Context) (err error) {
+func (e *Engine) Commit(ctx context.Context) error {
+	_, err := e.CommitVersion(ctx)
+	return err
+}
+
+// CommitVersion captures the head while publication is serialized. A
+// concurrent writer can advance it before the flush callback returns.
+func (e *Engine) CommitVersion(ctx context.Context) (version uint64, err error) {
 	start := time.Now()
 	var count int
 	var size uint64
 	defer func() { e.metrics.OnFlush(time.Since(start), count, size, err) }()
 	if err := e.beginMaintenance(ctx); err != nil {
-		return err
+		return 0, err
 	}
 	defer e.endMaintenance()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if err = e.writable(ctx); err != nil {
-		return err
+		return 0, err
 	}
 	snap := e.current.Load()
 	active := snap.active
 	count = int(active.RowCount())
 	if count == 0 && !e.dirtyDeletes {
-		return nil
+		return e.manifest.ID, nil
 	}
 	if e.logger != nil {
 		e.logger.Info("Flush started", "segmentID", active.ID(), "rowCount", count)
 	}
 
-	if e.lsn.Load() == math.MaxUint64 || count > 0 && e.manifest.NextSegmentID == math.MaxUint64 {
-		return ErrIDExhausted
+	next := e.nextManifest()
+	if e.lsn.Load() == math.MaxUint64 || count > 0 && next.NextSegmentID == math.MaxUint64 {
+		return 0, ErrIDExhausted
 	}
-	next := *e.manifest
 	next.Segments = slices.Clone(next.Segments)
 	next.MaxID = e.lastID
 	next.MaxLSN = e.lsn.Load() + 1
@@ -99,12 +116,12 @@ func (e *Engine) Commit(ctx context.Context) (err error) {
 		// Admit the replacement before creating any staging objects.
 		fresh, err = memtable.New(ctx, next.NextSegmentID, e.dim, e.metric, e.resourceController)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		out, err = e.buildSegment(ctx, active.ID(), 0, []segment.Segment{active}, nil)
 		if err != nil {
 			fresh.DecRef()
-			return err
+			return 0, err
 		}
 		if out != nil {
 			defer out.release()
@@ -117,7 +134,7 @@ func (e *Engine) Commit(ctx context.Context) (err error) {
 		if fresh != nil {
 			fresh.DecRef()
 		}
-		return err
+		return 0, err
 	}
 	e.dirtyDeletes = false
 	e.install(&next, out, fresh, nil)
@@ -130,7 +147,7 @@ func (e *Engine) Commit(ctx context.Context) (err error) {
 		default:
 		}
 	}
-	return nil
+	return next.ID, nil
 }
 
 // install runs under mu after durable publication. All fallible I/O has finished.

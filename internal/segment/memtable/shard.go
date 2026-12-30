@@ -82,6 +82,7 @@ func (s *shard) ensureGraph() error {
 		return fmt.Errorf("memtable is closed")
 	}
 	h, err := idxhnsw.New(func(o *idxhnsw.Options) {
+		o.Exclusive = true
 		o.M = 32
 		o.EF = 300
 		o.Dimension = s.dim
@@ -130,6 +131,9 @@ func (s *shard) InsertDeferred(ctx context.Context, id model.ID, vec []float32, 
 // InsertWithPayload adds a vector and metadata to the memtable.
 // NOTE: Context is checked at shard boundary only. HNSW operations are context-free.
 func (s *shard) InsertWithPayload(ctx context.Context, id model.ID, vec []float32, md metadata.Document, payload []byte) (model.RowID, error) {
+	if s.metric == distance.MetricDot {
+		return s.InsertDeferred(ctx, id, vec, md, payload)
+	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -167,13 +171,9 @@ func (s *shard) commitInsert(rowID model.RowID, id model.ID, md metadata.Documen
 		// HNSW advanced ahead of us (likely due to failed inserts burning IDs).
 		// We catch up by filling the gap with placeholders.
 		gap := uint64(idx) - expected
-		for i := range gap {
-			// Mark the skipped ID as deleted in HNSW to ensure it's treated as a tombstone.
-			// Context-free - cleanup must complete.
-			_ = s.idx.Delete(model.RowID(expected + i))
-
+		for range gap {
 			s.ids.Append(0) // Placeholder ID
-			s.metadata.Append(metadata.InternedDocument{})
+			s.metadata.Append(nil)
 			s.payloads.Append(nil)
 		}
 	} else if uint64(idx) < expected {
@@ -246,47 +246,8 @@ func (s *shard) search(ctx context.Context, q []float32, k int, filter segment.F
 
 	// The HNSW filter receives shard-local row numbers. Exact scans apply
 	// eligibility to the packed segment row before bounding the result set.
-	if opts.Exact || opts.Filter != nil || filter != nil {
-		score, err := distance.Provider(s.metric)
-		if err != nil {
-			return err
-		}
-	rows:
-		for row := range uint32(s.ids.Count()) {
-			if row&255 == 0 && ctx.Err() != nil {
-				return ctx.Err()
-			}
-			global := uint32(s.shardIdx)<<28 | row
-			id, ok := s.ids.Get(row)
-			if !ok || id == 0 || !s.idx.ContainsID(uint64(row)) {
-				continue
-			}
-			srStats := &searcherCtx.FilterGateStats
-			srStats.NodesVisited++
-			if filter != nil && !filter.Matches(global) {
-				continue
-			}
-			if len(keys) > 0 {
-				doc, _ := s.metadata.Get(row)
-				for i, key := range keys {
-					if value, ok := doc[key]; !ok || !opts.Filter.Filters[i].MatchesValue(value) {
-						continue rows
-					}
-				}
-			}
-			vec, ok := s.vectors.GetVector(model.RowID(row))
-			if !ok {
-				return fmt.Errorf("missing active vector at row %d", global)
-			}
-			srStats.NodesPassedFilter++
-			srStats.CandidatesEvaluated++
-			srStats.DistanceComputations++
-			d := score(q, vec)
-			if searcherCtx.Heap.Competitive(d, k) {
-				searcherCtx.Heap.TryPushBounded(searcher.InternalCandidate{ID: id, SegmentID: s.id, RowID: global, Score: d}, k)
-			}
-		}
-		return nil
+	if opts.Exact {
+		return s.scanLocked(ctx, q, k, filter, opts, keys, searcherCtx)
 	}
 
 	hnswOpts := &idxhnsw.SearchOptions{
@@ -296,18 +257,17 @@ func (s *shard) search(ctx context.Context, q []float32, k int, filter segment.F
 		hnswOpts.EFSearch = defaultSearchBreadth(k)
 	}
 
-	var sr *searcher.Searcher
-	if searcherCtx != nil {
-		sr = searcherCtx
-	} else {
-		sr = searcher.Get()
-		defer searcher.Put(sr)
-		// If we created a local searcher, we need to init the heap
-		sr.Heap.Reset(s.metric != distance.MetricL2)
-	}
-
+	sr := searcherCtx
 	if err := s.idx.KNNSearchWithContext(ctx, sr, q, k, hnswOpts); err != nil {
 		return err
+	}
+
+	// A disconnected neighborhood can exhaust the frontier early. Discard
+	// the partial set before scanning so no key competes twice.
+	if sr.Candidates.Len() < min(k, s.idx.VectorCount()) {
+		sr.Candidates.Reset()
+		sr.FilterGateStats.GraphFallbacks++
+		return s.scanLocked(ctx, q, k, filter, opts, keys, sr)
 	}
 
 	// Merge local candidates into the global heap using packed row IDs.
@@ -338,6 +298,49 @@ func (s *shard) search(ctx context.Context, q []float32, k int, filter segment.F
 		}, k)
 	}
 
+	return nil
+}
+
+func (s *shard) scanLocked(ctx context.Context, q []float32, k int, filter segment.Filter, opts model.SearchOptions, keys []unique.Handle[string], searcherCtx *searcher.Searcher) error {
+	score, err := distance.Provider(s.metric)
+	if err != nil {
+		return err
+	}
+rows:
+	for row := range uint32(s.ids.Count()) {
+		if row&255 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		global := uint32(s.shardIdx)<<28 | row
+		id, ok := s.ids.Get(row)
+		if !ok || id == 0 || !s.idx.ContainsID(uint64(row)) {
+			continue
+		}
+		srStats := &searcherCtx.FilterGateStats
+		srStats.NodesVisited++
+		if filter != nil && !filter.Matches(global) {
+			continue
+		}
+		if len(keys) > 0 {
+			doc, _ := s.metadata.Get(row)
+			for i, key := range keys {
+				if value, ok := doc[key]; !ok || !opts.Filter.Filters[i].MatchesValue(value) {
+					continue rows
+				}
+			}
+		}
+		vec, ok := s.vectors.GetVector(model.RowID(row))
+		if !ok {
+			return fmt.Errorf("missing active vector at row %d", global)
+		}
+		srStats.NodesPassedFilter++
+		srStats.CandidatesEvaluated++
+		srStats.DistanceComputations++
+		d := score(q, vec)
+		if searcherCtx.Heap.Competitive(d, k) {
+			searcherCtx.Heap.TryPushBounded(searcher.InternalCandidate{ID: id, SegmentID: s.id, RowID: global, Score: d}, k)
+		}
+	}
 	return nil
 }
 
@@ -373,189 +376,6 @@ func (s *shard) Rerank(ctx context.Context, q []float32, cands []model.Candidate
 	}
 
 	return dst, nil
-}
-
-func (s *shard) Fetch(ctx context.Context, rows []uint32, cols []string) (segment.RecordBatch, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	if s.idx == nil {
-		return nil, fmt.Errorf("memtable is closed")
-	}
-
-	fetchVectors, fetchMetadata, fetchPayload := segment.SelectedColumns(cols)
-
-	batch := &segment.SimpleRecordBatch{
-		IDs: make([]model.ID, len(rows)),
-	}
-	if fetchVectors {
-		batch.Vectors = make([][]float32, len(rows))
-	}
-	if fetchMetadata {
-		batch.Metadatas = make([]metadata.Document, len(rows))
-	}
-	if fetchPayload {
-		batch.Payloads = make([][]byte, len(rows))
-	}
-
-	for i, rowID := range rows {
-		if id, ok := s.ids.Get(rowID); ok {
-			batch.IDs[i] = id
-		} else {
-			return nil, fmt.Errorf("rowID %d out of bounds (count=%d, shard=%d)", rowID, uint32(s.ids.Count()), s.shardIdx)
-		}
-
-		if fetchVectors {
-			vec, ok := s.vectors.GetVector(model.RowID(rowID))
-			if !ok {
-				return nil, fmt.Errorf("vector not found for rowID %d", rowID)
-			}
-
-			// Vectors are immutable in LSM (Update = Delete + Insert), so we can return
-			// the slice directly without copying. The underlying storage (ColumnarStore)
-			// uses copy-on-write for growth, so old slices remain valid.
-			batch.Vectors[i] = vec
-		}
-
-		if fetchMetadata {
-			if interned, ok := s.metadata.Get(rowID); ok && interned != nil {
-				batch.Metadatas[i] = metadata.Unintern(interned)
-			}
-		}
-
-		if fetchPayload {
-			if pl, ok := s.payloads.Get(rowID); ok {
-				batch.Payloads[i] = pl
-			}
-		}
-	}
-
-	return batch, nil
-}
-
-// FetchInto borrows vectors while the segment is pinned. Each payload is owned.
-func (s *shard) FetchInto(ctx context.Context, rows []uint32, cols []string, arena *segment.FetchArena) (*segment.SimpleRecordBatch, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	if s.idx == nil {
-		return nil, fmt.Errorf("memtable is closed")
-	}
-
-	fetchVectors, fetchMetadata, fetchPayload := arena.PrepareColumns(len(rows), 0, cols)
-
-	for i, rowID := range rows {
-		if id, ok := s.ids.Get(rowID); ok {
-			arena.IDs[i] = id
-		} else {
-			return nil, fmt.Errorf("rowID %d out of bounds (count=%d, shard=%d)", rowID, uint32(s.ids.Count()), s.shardIdx)
-		}
-
-		if fetchVectors {
-			vec, ok := s.vectors.GetVector(model.RowID(rowID))
-			if !ok {
-				return nil, fmt.Errorf("vector not found for rowID %d", rowID)
-			}
-			// Memtable vectors are already zero-copy, no need to use arena backing
-			arena.Vectors[i] = vec
-		}
-
-		if fetchMetadata {
-			if interned, ok := s.metadata.Get(rowID); ok && interned != nil {
-				// Use arena's pooled metadata map
-				md := arena.AcquireMetadata(i)
-				for k, v := range interned {
-					(*md)[k.Value()] = v
-				}
-				arena.Metadatas[i] = *md
-			}
-		}
-
-		if fetchPayload {
-			if pl, ok := s.payloads.Get(rowID); ok {
-				if len(pl) > 0 {
-					arena.Payloads[i] = slices.Clone(pl)
-				}
-			}
-		}
-	}
-
-	return arena.BuildRecordBatch(fetchVectors, fetchMetadata, fetchPayload), nil
-}
-
-// FetchIntoReqs fetches data for the given fetch requests and writes directly into the provided batch.
-// This is an optimized path that avoids allocating intermediate batches and separate rowIDs/indices slices.
-func (s *shard) FetchIntoReqs(ctx context.Context, reqs []fetchReq, batch *segment.SimpleRecordBatch) error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	if s.idx == nil {
-		return fmt.Errorf("memtable is closed")
-	}
-
-	fetchVectors := batch.Vectors != nil
-	fetchMetadata := batch.Metadatas != nil
-	fetchPayload := batch.Payloads != nil
-
-	for _, r := range reqs {
-		rowID := r.rowID
-		dstIdx := r.origIdx
-
-		if id, ok := s.ids.Get(rowID); ok {
-			batch.IDs[dstIdx] = id
-		} else {
-			return fmt.Errorf("rowID %d out of bounds (count=%d, shard=%d)", rowID, uint32(s.ids.Count()), s.shardIdx)
-		}
-
-		if fetchVectors {
-			vec, ok := s.vectors.GetVector(model.RowID(rowID))
-			if !ok {
-				return fmt.Errorf("vector not found for rowID %d", rowID)
-			}
-			batch.Vectors[dstIdx] = vec
-		}
-
-		if fetchMetadata {
-			if interned, ok := s.metadata.Get(rowID); ok && interned != nil {
-				batch.Metadatas[dstIdx] = metadata.Unintern(interned)
-			}
-		}
-
-		if fetchPayload {
-			if pl, ok := s.payloads.Get(rowID); ok {
-				batch.Payloads[dstIdx] = pl
-			}
-		}
-	}
-
-	return nil
-}
-
-func (s *shard) FetchIDs(ctx context.Context, rows []uint32, dst []model.ID) error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	if s.idx == nil {
-		return fmt.Errorf("memtable is closed")
-	}
-
-	if len(dst) != len(rows) {
-		return fmt.Errorf("dst length mismatch")
-	}
-
-	for i, rowID := range rows {
-		// If rowID is out of bounds (race between HNSW index and s.ids update/fill),
-		// we treat it as an invalid/deleted ID (0).
-		if id, ok := s.ids.Get(rowID); ok {
-			dst[i] = id
-		} else {
-			// This happens if HNSW allocated an ID but the transaction failed (timeout)
-			// and we haven't "filled the gap" yet in s.ids.
-			// Return 0 (invalid ID) instead of failing the whole batch.
-			dst[i] = 0
-		}
-	}
-	return nil
 }
 
 // Iterate iterates over all valid (non-deleted) vectors in the memtable.
@@ -646,8 +466,9 @@ func (s *shard) Advise(pattern segment.AccessPattern) error {
 
 func defaultSearchBreadth(k int) int { return max(k+100, 200) }
 
-// PreferScan avoids graph traversal when the default search budget covers
-// at least the average number of rows per shard.
+// PreferScan favors sequential scoring when the default frontier alone
+// covers a quarter of an average shard. Graph traversal also scores the
+// neighbors of expanded rows and pays for queue maintenance.
 func PreferScan(rows uint32, k int) bool {
-	return uint64(rows) <= shardCount*uint64(defaultSearchBreadth(k))
+	return uint64(rows) <= 4*shardCount*uint64(defaultSearchBreadth(k))
 }

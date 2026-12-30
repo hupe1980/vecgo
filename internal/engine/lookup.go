@@ -27,7 +27,7 @@ func recordColumns(fields []Field) ([]string, error) {
 	if len(fields) == 0 {
 		return nil, nil
 	}
-	cols := make([]string, 0, 3)
+	cols := []string{}
 	for _, f := range fields {
 		var col string
 		switch f {
@@ -41,6 +41,9 @@ func recordColumns(fields []Field) ([]string, error) {
 			continue
 		default:
 			return nil, fmt.Errorf("%w: unknown field %d", ErrInvalidArgument, f)
+		}
+		if len(cols) == 0 {
+			cols = make([]string, 0, 3)
 		}
 		if !slices.Contains(cols, col) {
 			cols = append(cols, col)
@@ -66,6 +69,9 @@ func (e *Engine) Get(ctx context.Context, id model.ID, fields ...Field) (rec *mo
 	if !ok {
 		return nil, fmt.Errorf("%w: id %d", ErrNotFound, id)
 	}
+	if cols != nil && len(cols) == 0 {
+		return &model.Record{ID: id}, nil
+	}
 	view.detach()
 	arena := segment.GetFetchArena()
 	defer segment.PutFetchArena(arena)
@@ -87,6 +93,23 @@ func (e *Engine) GetMany(ctx context.Context, ids []model.ID, fields ...Field) (
 		return nil, err
 	}
 	defer view.release()
+	if cols != nil && len(cols) == 0 {
+		// The live index already answers membership. Preserve caller order
+		// directly, without sorting locations or consulting immutable rows.
+		out := make([]*model.Record, len(ids))
+		for i, id := range ids {
+			if i%256 == 0 && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if _, ok := e.pkIndex.Get(id); ok {
+				out[i] = &model.Record{ID: id}
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
 	type lookup struct {
 		slot int
 		loc  model.Location

@@ -98,23 +98,14 @@ func (w *Writer) Flush(ctx context.Context) error {
 
 	// Partitioning logic
 	if w.k > 1 && rowCount >= uint32(w.k) {
-		// Train on the full segment.
 		var err error
-		centroids, err = kmeans.TrainKMeans(ctx, w.vectors, w.dim, w.k, w.metric, 10)
+		var assignments []int
+		centroids, assignments, err = kmeans.Train(ctx, w.vectors, w.dim, w.k, w.metric, 10)
 		if err != nil {
 			return err
 		}
-
-		// Assign vectors to partitions.
-		assignments := make([]int, rowCount)
 		partitionCounts := make([]int, w.k)
-		for i := 0; i < int(rowCount); i++ {
-			vec := w.vectors[i*w.dim : (i+1)*w.dim]
-			p, err := kmeans.AssignPartition(vec, centroids, w.dim, w.metric)
-			if err != nil {
-				return err
-			}
-			assignments[i] = p
+		for _, p := range assignments {
 			partitionCounts[p]++
 		}
 
@@ -124,19 +115,16 @@ func (w *Writer) Flush(ctx context.Context) error {
 		newPayloads := make([][]byte, len(w.payloads))
 		newMetadata := make([][]byte, len(w.metadata))
 
-		// Calculate start offsets for each partition
-		partitionStarts := make([]int, w.k)
-		current := 0
-		for i := 0; i < w.k; i++ {
-			partitionStarts[i] = current
-			current += partitionCounts[i]
-		}
-
-		// Fill new arrays
+		partitionOffsets = make([]uint32, w.k+1)
 		currentOffsets := make([]int, w.k)
-		copy(currentOffsets, partitionStarts)
-
+		for i, count := range partitionCounts {
+			currentOffsets[i] = int(partitionOffsets[i])
+			partitionOffsets[i+1] = partitionOffsets[i] + uint32(count)
+		}
 		for i := 0; i < int(rowCount); i++ {
+			if i%256 == 0 && ctx.Err() != nil {
+				return ctx.Err()
+			}
 			p := assignments[i]
 			idx := currentOffsets[p]
 
@@ -152,13 +140,6 @@ func (w *Writer) Flush(ctx context.Context) error {
 		w.ids = newIDs
 		w.metadata = newMetadata
 		w.payloads = newPayloads
-
-		// Include one sentinel after the last partition.
-		partitionOffsets = make([]uint32, w.k+1)
-		for i := 0; i < w.k; i++ {
-			partitionOffsets[i] = uint32(partitionStarts[i])
-		}
-		partitionOffsets[w.k] = rowCount
 	} else {
 		w.k = 0
 	}
@@ -213,6 +194,7 @@ func (w *Writer) Flush(ctx context.Context) error {
 	pkSize := uint64(rowCount) * 8
 	metadataOffset := pkOffset + pkSize
 	header := &FileHeader{
+		PayloadMode:           segment.PayloadModeFor(w.payloadW, w.payloads),
 		Magic:                 MagicNumber,
 		Version:               Version,
 		SegmentID:             uint64(w.segmentID),

@@ -5,7 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	"math"
+
 	"unsafe"
 
 	"github.com/hupe1980/vecgo/distance"
@@ -321,34 +321,4 @@ func (s *MmapStore) Iterate(fn func(id model.RowID, vec []float32) bool) {
 // The returned slice aliases mmap'd memory; do not modify.
 func (s *MmapStore) RawData() []float32 {
 	return s.data
-}
-
-// OptimizedDistanceComputer returns a function that computes distance without interface overhead.
-func (s *MmapStore) OptimizedDistanceComputer(metric distance.Metric) (func(model.RowID, []float32) float32, bool) {
-	dim := int(s.dim)
-	data := s.data
-	count := uint64(len(data) / dim)
-
-	// fast path for L2
-	if metric == distance.MetricL2 {
-		return func(id model.RowID, q []float32) float32 {
-			if uint64(id) >= count {
-				return math.MaxFloat32
-			}
-			idx := int(id) * dim
-			return distance.SquaredL2(data[idx:idx+dim], q)
-		}, true
-	}
-
-	if metric == distance.MetricDot || metric == distance.MetricCosine {
-		return func(id model.RowID, q []float32) float32 {
-			if uint64(id) >= count {
-				return math.MaxFloat32
-			}
-			idx := int(id) * dim
-			return distance.Dot(data[idx:idx+dim], q)
-		}, true
-	}
-
-	return nil, false
 }

@@ -12,7 +12,7 @@ func TestLRU_EdgeCases(t *testing.T) {
 	rc := resource.NewController(resource.Config{MemoryLimitBytes: 100})
 	c := NewLRUBlockCache(50, rc) // Cache cap 50
 	ctx := context.Background()
-	k := CacheKey{SegmentID: 1, Offset: 1}
+	k := CacheKey{Handle: 1, Offset: 1}
 
 	// 1. Item larger than capacity
 	big := make([]byte, 60)
@@ -57,10 +57,10 @@ func TestLRU_EdgeCases(t *testing.T) {
 func TestLRU_Stats_Coverage(t *testing.T) {
 	c := NewLRUBlockCache(100, nil)
 	ctx := context.Background()
-	k := CacheKey{SegmentID: 1, Offset: 1}
+	k := CacheKey{Handle: 1, Offset: 1}
 	c.Set(ctx, k, []byte{1})
-	c.Get(ctx, k)                                 // Hit
-	c.Get(ctx, CacheKey{SegmentID: 2, Offset: 2}) // Miss
+	c.Get(ctx, k)                              // Hit
+	c.Get(ctx, CacheKey{Handle: 2, Offset: 2}) // Miss
 
 	hits, misses := c.Stats()
 	assert.Equal(t, int64(1), hits)
@@ -70,17 +70,17 @@ func TestLRU_Stats_Coverage(t *testing.T) {
 func TestLRU_Invalidate(t *testing.T) {
 	c := NewLRUBlockCache(100, nil)
 	ctx := context.Background()
-	c.Set(ctx, CacheKey{SegmentID: 1, Offset: 1}, []byte("a"))
-	c.Set(ctx, CacheKey{SegmentID: 1, Offset: 2}, []byte("b"))
-	c.Set(ctx, CacheKey{SegmentID: 2, Offset: 1}, []byte("c"))
+	c.Set(ctx, CacheKey{Handle: 1, Offset: 1}, []byte("a"))
+	c.Set(ctx, CacheKey{Handle: 1, Offset: 2}, []byte("b"))
+	c.Set(ctx, CacheKey{Handle: 2, Offset: 1}, []byte("c"))
 
 	// Invalidate segment 1
 	c.Invalidate(func(k CacheKey) bool {
-		return k.SegmentID == 1
+		return k.Handle == 1
 	})
 
-	_, ok := c.Get(ctx, CacheKey{SegmentID: 1, Offset: 1})
+	_, ok := c.Get(ctx, CacheKey{Handle: 1, Offset: 1})
 	assert.False(t, ok)
-	_, ok = c.Get(ctx, CacheKey{SegmentID: 2, Offset: 1})
+	_, ok = c.Get(ctx, CacheKey{Handle: 2, Offset: 1})
 	assert.True(t, ok)
 }

@@ -3,11 +3,13 @@ package bm25
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
 	"github.com/hupe1980/vecgo/model"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestMemoryIndex_Basic(t *testing.T) {
@@ -245,4 +247,72 @@ func TestTextPrecision(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	_, err = idx.SearchFiltered(ctx, "moon", 2, func(model.ID) (bool, error) { cancel(); return true, nil })
 	assert.ErrorIs(t, err, context.Canceled)
+}
+
+func TestTokenWeights(t *testing.T) {
+	ctx := t.Context()
+	idx := New()
+	require.NoError(t, idx.Add(1, "X\x00Y"))
+	require.NoError(t, idx.Add(2, "x\x00y\u00a0É"))
+	h, err := idx.Search(ctx, "x\x00y", 10)
+	require.NoError(t, err)
+	require.Len(t, h, 2)
+	h, err = idx.Search(ctx, "x", 10)
+	require.NoError(t, err)
+	require.Empty(t, h)
+	require.NoError(t, idx.Add(3, " \t\u00a0"))
+	before, err := idx.Search(ctx, "é", 1)
+	require.NoError(t, err)
+	require.Len(t, before, 1)
+	require.NoError(t, idx.Add(3, ""))
+	after, err := idx.Search(ctx, "é", 1)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	require.NoError(t, idx.Add(2, "\u00a0\n"))
+	h, err = idx.Search(ctx, "É", 10)
+	require.NoError(t, err)
+	require.Empty(t, h)
+
+	idx = New()
+	require.NoError(t, idx.Add(1, strings.Repeat("a ", 21)+"b b b c c c c"))
+	require.NoError(t, idx.Add(2, "a a a a b b b "+strings.Repeat("c ", 21)))
+	for _, q := range []string{"a b c", "b c a", "c b a", "c a b"} {
+		h, err = idx.Search(ctx, q, 2)
+		require.NoError(t, err)
+		require.Len(t, h, 2)
+		require.EqualValues(t, 1, h[0].ID, q)
+	}
+	// Each word occurs in both equally long documents. Compute directly
+	// from the BM25 formula, including a repeated term's weight.
+	h, err = idx.Search(ctx, "a c c", 1)
+	require.NoError(t, err)
+	require.Len(t, h, 1)
+	require.EqualValues(t, 2, h[0].ID)
+	want := math.Log(1.2) * (4*2.2/5.2 + 2*21*2.2/22.2)
+	require.Equal(t, float32(want), h[0].Score)
+}
+
+type cancelDuringTokens struct {
+	context.Context
+	calls int
+}
+
+func (c *cancelDuringTokens) Err() error {
+	c.calls++
+	if c.calls >= 3 {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestQueryCancellation(t *testing.T) {
+	idx := New()
+	require.NoError(t, idx.Add(1, "hit"))
+	ctx := &cancelDuringTokens{Context: t.Context()}
+	rows, err := idx.Search(ctx, strings.Repeat("missing ", 2048), 10)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, rows)
+	rows, err = idx.Search(t.Context(), "hit", 1)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/hupe1980/vecgo/blobstore"
 	"github.com/hupe1980/vecgo/blobstore/internal/remote"
+	"github.com/hupe1980/vecgo/internal/streamio"
 )
 
 func (s *Store) list(ctx context.Context, fullPrefix, prefix string) ([]string, error) {
@@ -26,7 +27,12 @@ func (s *Store) list(ctx context.Context, fullPrefix, prefix string) ([]string, 
 		if err != nil {
 			return nil, err
 		}
-		if aws.ToBool(page.IsTruncated) {
+		if page.IsTruncated == nil || len(page.CommonPrefixes) != 0 ||
+			(page.KeyCount != nil && int(*page.KeyCount) != len(page.Contents)) ||
+			(!*page.IsTruncated && aws.ToString(page.NextContinuationToken) != "") {
+			return nil, errors.New("s3: incomplete listing, inconsistent page metadata")
+		}
+		if *page.IsTruncated {
 			token := aws.ToString(page.NextContinuationToken)
 			if token == "" || seen[token] {
 				return nil, errors.New("s3: incomplete listing, missing or repeated continuation token")
@@ -34,8 +40,8 @@ func (s *Store) list(ctx context.Context, fullPrefix, prefix string) ([]string, 
 			seen[token] = true
 		}
 		for _, obj := range page.Contents {
-			if obj.Key == nil {
-				return nil, errors.New("s3: incomplete listing, missing object key")
+			if aws.ToString(obj.Key) == "" || !strings.HasPrefix(*obj.Key, fullPrefix) {
+				return nil, errors.New("s3: incomplete listing, missing or unexpected object key")
 			}
 			name, ok := strings.CutPrefix(aws.ToString(obj.Key), s.prefix)
 			if ok && name != "" && strings.HasPrefix(name, prefix) {
@@ -44,22 +50,30 @@ func (s *Store) list(ctx context.Context, fullPrefix, prefix string) ([]string, 
 		}
 	}
 	sort.Strings(keys)
+	for i := 1; i < len(keys); i++ {
+		if keys[i] == keys[i-1] {
+			return nil, errors.New("s3: incomplete listing, duplicate object key")
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return keys, nil
 }
 
-// openBlob is a shared helper for opening S3 blobs.
+func missingObject(err error) bool {
+	var nf *types.NotFound
+	var nsk *types.NoSuchKey
+	return errors.As(err, &nf) || errors.As(err, &nsk)
+}
+
 func openBlob(ctx context.Context, client Client, bucket, key string) (blobstore.Blob, error) {
 	head, err := client.HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String(bucket),
 		Key:    aws.String(key),
 	})
 	if err != nil {
-		var nf *types.NotFound
-		if errors.As(err, &nf) {
-			return nil, blobstore.ErrNotFound
-		}
-		var nsk *types.NoSuchKey
-		if errors.As(err, &nsk) {
+		if streamio.Only(err, missingObject) {
 			return nil, blobstore.ErrNotFound
 		}
 		return nil, err
@@ -68,13 +82,23 @@ func openBlob(ctx context.Context, client Client, bucket, key string) (blobstore
 	if head.ContentLength == nil || *head.ContentLength < 0 {
 		return nil, fmt.Errorf("missing or invalid size for %q", key)
 	}
+	id := remote.Identity{ETag: aws.ToString(head.ETag), Version: aws.ToString(head.VersionId)}
 	return &remote.Blob{Length: *head.ContentLength, Fetch: func(ctx context.Context, start, end int64) (io.ReadCloser, error) {
-		resp, err := client.GetObject(ctx, &s3.GetObjectInput{
+		req := &s3.GetObjectInput{
 			Bucket: aws.String(bucket), Key: aws.String(key), Range: aws.String(fmt.Sprintf("bytes=%d-%d", start, end)),
-		})
+		}
+		if id.ETag != "" {
+			req.IfMatch = aws.String(id.ETag)
+		}
+		resp, err := client.GetObject(ctx, req)
 		if err != nil {
 			return nil, err
 		}
-		return resp.Body, nil
+		length := int64(-1)
+		if resp.ContentLength != nil {
+			length = *resp.ContentLength
+		}
+		actual := remote.Identity{ETag: aws.ToString(resp.ETag), Version: aws.ToString(resp.VersionId)}
+		return id.CheckRange(resp.Body, actual, aws.ToString(resp.ContentRange), length, start, end, *head.ContentLength)
 	}}, nil
 }

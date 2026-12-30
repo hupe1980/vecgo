@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/hupe1980/vecgo/distance"
+	"github.com/hupe1980/vecgo/internal/quantization"
 	"github.com/hupe1980/vecgo/lexical/bm25"
 	"github.com/hupe1980/vecgo/metadata"
 	"github.com/hupe1980/vecgo/model"
@@ -258,7 +259,7 @@ func TestStatsAndBatchOrder(t *testing.T) {
 	_, err = db.Search(ctx, queries[0], 1, collect)
 	require.NoError(t, err)
 	require.Equal(t, "exact", st.Strategy)
-	require.Contains(t, st.Explain(), "graph budget covers average shard")
+	require.Contains(t, st.Explain(), "graph budget covers at least a quarter of an average shard")
 	_, err = db.Search(ctx, queries[0], 1, WithNProbes(16), collect)
 	require.NoError(t, err)
 	require.Equal(t, "hnsw", st.Strategy)
@@ -300,5 +301,140 @@ func TestCompoundFilter(t *testing.T) {
 		require.EqualValues(t, 2, stats.NodesVisited)
 		require.EqualValues(t, 2, stats.DistanceComputations)
 		require.Equal(t, "metadata filter", stats.SegmentStats[0].Reason)
+	}
+}
+
+func TestPartitionFill(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := OpenLocal(ctx, dir, WithDimension(2), WithMetric(distance.MetricDot), WithCompactionThreshold(100))
+	require.NoError(t, err)
+	defer db.Close()
+	vectors := make([][]float32, 16384)
+	for i := range vectors {
+		vectors[i] = []float32{float32(i + 1), 0}
+	}
+	_, err = db.BatchInsertDeferred(ctx, vectors, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, db.Commit(ctx))
+	check := func(e *Engine) {
+		for _, sign := range []float32{-1, 1} {
+			q := []float32{sign, 0}
+			got, err := e.Search(ctx, q, 10, WithNProbes(1))
+			require.NoError(t, err)
+			require.Len(t, got, 10)
+			for i, hit := range got {
+				want := i + 1
+				if sign > 0 {
+					want = len(vectors) - i
+				}
+				require.EqualValues(t, want, hit.ID)
+			}
+		}
+	}
+	check(db)
+	require.NoError(t, db.Compact([]model.SegmentID{1}, 1))
+	check(db)
+	require.NoError(t, db.Close())
+	rd, err := OpenLocal(ctx, dir, ReadOnly())
+	require.NoError(t, err)
+	defer rd.Close()
+	check(rd)
+}
+
+func TestMixedScores(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	e, err := OpenLocal(ctx, dir, WithDimension(2), WithMetric(distance.MetricL2), WithQuantization(quantization.TypeSQ8), WithCompactionThreshold(100))
+	require.NoError(t, err)
+	defer e.Close()
+	_, err = e.BatchInsertDeferred(ctx, [][]float32{{1, 1}, {0, 1000}, {1000, 0}}, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, e.Commit(ctx))
+	require.NoError(t, e.Compact([]model.SegmentID{1}, 1))
+	id, err := e.Insert(ctx, []float32{0.25, 0}, nil, nil)
+	require.NoError(t, err)
+	for stage := range 3 {
+		if stage == 1 {
+			require.NoError(t, e.Commit(ctx))
+		}
+		if stage == 2 {
+			require.NoError(t, e.Close())
+			e, err = OpenLocal(ctx, dir, ReadOnly())
+			require.NoError(t, err)
+			defer e.Close()
+		}
+		var stats model.QueryStats
+		q := []float32{0, 0}
+		hits, err := e.Search(ctx, q, 1, func(o *model.SearchOptions) { o.Stats = &stats })
+		require.NoError(t, err)
+		require.Len(t, hits, 1)
+		require.Equal(t, id, hits[0].ID)
+		require.Equal(t, float32(0.0625), hits[0].Score)
+		require.False(t, hits[0].Approx)
+		bounded, err := e.SearchThreshold(ctx, q, 0.0625, 1)
+		require.NoError(t, err)
+		require.Equal(t, hits, bounded)
+		var work int64
+		for _, seg := range stats.SegmentStats {
+			work += seg.DistanceComputations
+		}
+		require.Equal(t, work, stats.DistanceComputations)
+	}
+}
+
+func TestGraphCoverage(t *testing.T) {
+	ctx := t.Context()
+	e, err := OpenLocal(ctx, t.TempDir(), WithDimension(2), WithMetric(distance.MetricL2), WithFlushConfig(FlushConfig{MaxMemTableSize: 1 << 30}))
+	require.NoError(t, err)
+	defer e.Close()
+	// Pack 256 equal vectors into one shard. Empty shards cannot hide
+	// an underfilled traversal in the only populated one.
+	for i := range 256 {
+		e.lastID = uint64(i * 16)
+		_, err = e.Insert(ctx, []float32{1, 1}, nil, nil)
+		require.NoError(t, err)
+	}
+	var st model.QueryStats
+	opts := []func(*model.SearchOptions){WithNProbes(1), func(o *model.SearchOptions) { o.Stats = &st }}
+	hits, err := e.Search(ctx, []float32{0, 0}, 200, opts...)
+	require.NoError(t, err)
+	require.Len(t, hits, 200)
+	seen := map[model.ID]bool{}
+	for _, hit := range hits {
+		require.False(t, seen[hit.ID])
+		seen[hit.ID] = true
+	}
+	require.NotEmpty(t, st.SegmentStats[0].Reason)
+	require.Positive(t, st.BruteForceSegments)
+	require.Less(t, e.Stats().MemoryUsageBytes, int64(4<<20))
+}
+
+func TestDotDirection(t *testing.T) {
+	ctx := t.Context()
+	e, err := OpenLocal(ctx, t.TempDir(), WithDimension(2), WithMetric(distance.MetricDot), WithFlushConfig(FlushConfig{MaxMemTableSize: 1 << 30}))
+	require.NoError(t, err)
+	defer e.Close()
+	xs := make([][]float32, 4096)
+	for i := range xs {
+		xs[i] = []float32{float32(i + 1), 1}
+	}
+	_, err = e.BatchInsert(ctx, xs, nil, nil)
+	require.NoError(t, err)
+	var stats model.QueryStats
+	collect := func(o *model.SearchOptions) { o.Stats = &stats }
+	for _, sign := range []float32{-1, 1} {
+		hits, err := e.Search(ctx, []float32{sign, 1}, 10, collect, WithNProbes(1))
+		require.NoError(t, err)
+		require.Equal(t, "exact", stats.Strategy)
+		require.EqualValues(t, len(xs), stats.DistanceComputations)
+		require.Len(t, hits, 10)
+		for i, hit := range hits {
+			want := i + 1
+			if sign > 0 {
+				want = len(xs) - i
+			}
+			require.EqualValues(t, want, hit.ID)
+		}
 	}
 }

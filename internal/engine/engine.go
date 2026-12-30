@@ -97,6 +97,7 @@ type Engine struct {
 	publicationUnknown atomic.Bool
 
 	lexicalIndex lexical.Index
+	lexicalErr   error // guarded by mu after open
 	lexicalField string
 
 	isCloud   bool
@@ -112,8 +113,8 @@ type Engine struct {
 
 // FlushConfig holds configuration for automatic flushing.
 type FlushConfig struct {
-	// MaxMemTableSize is the maximum size of the MemTable in bytes before a flush is triggered.
-	// If 0, defaults to 64MB.
+	// MaxMemTableSize triggers a flush at the estimated size in bytes.
+	// Zero selects 64 MiB.
 	MaxMemTableSize int64
 }
 
@@ -267,8 +268,7 @@ func WithFileSystem(fs fs.FileSystem) Option {
 	}
 }
 
-// WithBlockCacheSize sets the size of the block cache in bytes.
-// If 0, defaults to 256MB.
+// WithBlockCacheSize sets the cache size in bytes. Zero selects 256 MiB.
 func WithBlockCacheSize(size int64) Option {
 	return func(e *Engine) {
 		e.blockCacheSize = size
@@ -276,17 +276,15 @@ func WithBlockCacheSize(size int64) Option {
 }
 
 // WithBlockCacheBlockSize sets the size of blocks in the block cache.
-// Defaults to 4KB (4096 bytes). For S3/Cloud stores, use 1MB+.
+// Zero selects 4 MiB for remote storage or 4 KiB locally.
 func WithBlockCacheBlockSize(size int64) Option {
 	return func(e *Engine) {
 		e.blockCacheBlockSize = size
 	}
 }
 
-// WithDiskCache enables a secondary disk-based cache.
-// dir: directory to store cache files.
-// size: maximum size in bytes.
-// blockSize: size of blocks on disk (e.g. 1MB or 4MB).
+// WithDiskCache sets the cache capacity and block size in bytes.
+// Remote handles use their own temporary directory.
 func WithDiskCache(dir string, size, blockSize int64) Option {
 	return func(e *Engine) {
 		e.diskCacheDir = dir
@@ -308,8 +306,7 @@ func WithCacheDir(dir string) Option {
 // WithVerification checks all referenced bodies and graph data at open.
 func WithVerification() Option { return func(e *Engine) { e.verify = true } }
 
-// WithVersion opens the database at a specific version ID (Time Travel).
-// The engine will be in Read-Only mode.
+// WithVersion opens a retained publication read-only.
 func WithVersion(v uint64) Option {
 	return func(e *Engine) {
 		e.invalidSelector = e.invalidSelector || v == 0
@@ -326,7 +323,7 @@ func WithQuantization(t quantization.Type) Option {
 	}
 }
 
-// WithTimestamp selects the latest retained version at or before t for reading.
+// WithTimestamp selects the highest retained ID with a creation time at or before t.
 func WithTimestamp(t time.Time) Option {
 	return func(e *Engine) {
 		e.invalidSelector = e.invalidSelector || t.IsZero()
@@ -335,7 +332,7 @@ func WithTimestamp(t time.Time) Option {
 	}
 }
 
-// WithRetentionPolicy sets the retention policy for vacuuming/compaction.
+// WithRetentionPolicy sets which publications Vacuum keeps.
 func WithRetentionPolicy(p RetentionPolicy) Option {
 	return func(e *Engine) {
 		e.retentionPolicy = p
@@ -377,31 +374,7 @@ func OpenLocal(ctx context.Context, dir string, opts ...Option) (*Engine, error)
 	if dir == "" {
 		return nil, fmt.Errorf("%w: missing storage", ErrInvalidArgument)
 	}
-	e := &Engine{
-		dir:          dir,
-		policy:       &BoundedSizeTieredPolicy{Threshold: 4},
-		compactionCh: make(chan struct{}, 1),
-		flushCh:      make(chan struct{}, 1),
-		closeCh:      make(chan struct{}),
-		metrics:      &NoopMetricsObserver{},
-	}
-
-	for _, opt := range opts {
-		if opt == nil {
-			return nil, fmt.Errorf("%w: nil option", ErrInvalidArgument)
-		}
-		opt(e)
-		if e.optionError != nil {
-			return nil, e.optionError
-		}
-	}
-
-	// Local mode: use local store if not overridden
-	if e.store == nil {
-		e.store = blobstore.NewLocalStore(e.dir)
-	}
-
-	return e.init(ctx)
+	return openEngine(ctx, dir, nil, opts)
 }
 
 // OpenRemote opens a handle backed by a blob store. Each handle gets
@@ -413,13 +386,18 @@ func OpenRemote(ctx context.Context, store blobstore.BlobStore, opts ...Option) 
 	if nilInterface(store) {
 		return nil, fmt.Errorf("%w: missing storage", ErrInvalidArgument)
 	}
+	return openEngine(ctx, "", store, opts)
+}
+
+func openEngine(ctx context.Context, dir string, store blobstore.BlobStore, opts []Option) (db *Engine, err error) {
 	e := &Engine{
 		policy:       &BoundedSizeTieredPolicy{Threshold: 4},
 		compactionCh: make(chan struct{}, 1),
 		flushCh:      make(chan struct{}, 1),
 		closeCh:      make(chan struct{}),
 		metrics:      &NoopMetricsObserver{},
-		isCloud:      true,
+		dir:          dir,
+		isCloud:      store != nil,
 		store:        store,
 	}
 
@@ -433,23 +411,33 @@ func OpenRemote(ctx context.Context, store blobstore.BlobStore, opts ...Option) 
 		}
 	}
 
+	defer func() {
+		if err != nil {
+			e.closeCache()
+			if e.lexicalIndex != nil {
+				err = errors.Join(err, e.lexicalIndex.Close())
+			}
+		}
+	}()
+	if !e.isCloud {
+		if e.store == nil {
+			e.store = blobstore.NewLocalStore(e.dir)
+		}
+		return e.init(ctx)
+	}
 	// Cache keys are local to a single open. Two stores can use identical blob names.
 	if e.dir != "" {
 		if err := os.MkdirAll(e.dir, 0700); err != nil {
 			return nil, err
 		}
 	}
-	dir, err := os.MkdirTemp(e.dir, "vecgo-cache-*")
+	dir, err = os.MkdirTemp(e.dir, "vecgo-cache-*")
 	if err != nil {
 		return nil, err
 	}
 	e.dir = dir
 	e.cacheRoot = dir
-	db, err := e.init(ctx)
-	if err != nil {
-		e.closeCache()
-	}
-	return db, err
+	return e.init(ctx)
 }
 
 func manifestError(err error) error {
@@ -470,12 +458,12 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 	if e.isCloud {
 		// Cloud Mode Defaults
 		if e.blockCacheBlockSize == 0 {
-			e.blockCacheBlockSize = 4 * 1024 * 1024 // 4MB for Cloud
+			e.blockCacheBlockSize = 4 * 1024 * 1024
 		}
 
 		// Auto-configure Disk Cache at 'dir' if not explicitly set
 		if e.diskCacheSize == 0 {
-			e.diskCacheSize = 10 * 1024 * 1024 * 1024 // 10GB default
+			e.diskCacheSize = 10 * 1024 * 1024 * 1024
 		}
 		e.diskCacheDir = e.dir
 		if e.diskCacheBlockSize == 0 {
@@ -484,17 +472,17 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 	} else {
 		// Local Mode Defaults
 		if e.blockCacheBlockSize == 0 {
-			e.blockCacheBlockSize = 4 * 1024 // 4KB for Local
+			e.blockCacheBlockSize = 4 * 1024
 		}
 	}
 
 	if e.resourceController == nil {
 		e.resourceController = resource.NewController(resource.Config{
-			MemoryLimitBytes: 1 << 30, // 1GB default
+			MemoryLimitBytes: 1 << 30,
 		})
 	}
 	if e.blockCacheSize == 0 {
-		e.blockCacheSize = 256 << 20 // 256MB default
+		e.blockCacheSize = 256 << 20
 	}
 
 	if e.diskCacheDir != "" && e.diskCacheSize > 0 {
@@ -518,7 +506,7 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 	}
 
 	if e.flushConfig.MaxMemTableSize == 0 {
-		e.flushConfig.MaxMemTableSize = 64 * 1024 * 1024 // 64MB
+		e.flushConfig.MaxMemTableSize = 64 * 1024 * 1024
 	}
 
 	if e.fs == nil {
@@ -546,29 +534,9 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 			return nil, fmt.Errorf("failed to load version %d: %w", e.targetVersion, manifestError(err))
 		}
 	} else if !e.targetTimestamp.IsZero() {
-		// Time Travel by Timestamp
-		versions, lErr := mStore.ListVersions(ctx)
-		if lErr != nil {
-			return nil, fmt.Errorf("failed to list versions for timestamp lookup: %w", manifestError(lErr))
-		}
-		if e.logger != nil {
-			e.logger.Info("TimeTravel resolving version", "target", e.targetTimestamp.Format(time.RFC3339Nano), "candidates", len(versions))
-		}
-
-		var best *manifest.Manifest
-		for _, v := range versions {
-			// Find the first (newest) version that is created at or before target timestamp
-			if !v.CreatedAt.After(e.targetTimestamp) {
-				best = v
-				break
-			}
-		}
-		if best == nil {
-			return nil, fmt.Errorf("%w: no version found at or before %v", ErrNotFound, e.targetTimestamp)
-		}
-		m = best
-		if e.logger != nil {
-			e.logger.Info("TimeTravel selected version", "id", m.ID, "created", m.CreatedAt.Format(time.RFC3339Nano), "segments", len(m.Segments))
+		m, err = mStore.At(ctx, e.targetTimestamp)
+		if err != nil {
+			return nil, fmt.Errorf("open at %s: %w", e.targetTimestamp.Format(time.RFC3339Nano), manifestError(err))
 		}
 	} else {
 		m, err = mStore.Load(ctx)
@@ -643,16 +611,13 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 	segments := make(map[model.SegmentID]*RefCountedSegment, len(m.Segments))
 	defer func() {
 		if e.current.Load() == nil {
-			if e.lexicalIndex != nil {
-				_ = e.lexicalIndex.Close()
-			}
 			for _, seg := range segments {
 				seg.DecRef()
 			}
 		}
 	}()
 	for _, info := range m.Segments {
-		if info.ID == 0 || info.ID >= m.NextSegmentID || segments[info.ID] != nil || info.Path != fmt.Sprintf("segment_%d.bin", info.ID) {
+		if !validDescriptor(m, info) || segments[info.ID] != nil {
 			return nil, ErrCorrupt
 		}
 		seg, err := e.openStored(ctx, info, e.verify)
@@ -692,9 +657,6 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 		return nil, err
 	}
 	e.tombstones[mt.ID()] = NewVersionedTombstones(0)
-	if !e.readOnly {
-		m.NextSegmentID++
-	}
 
 	e.manifest = m
 	e.lsn.Store(m.MaxLSN)
@@ -800,7 +762,7 @@ func (e *Engine) rebuildText(ctx context.Context, seg segment.Segment, deleted *
 			if !ok || loc.SegmentID != seg.ID() || uint32(loc.RowID) != row {
 				return ErrCorrupt
 			}
-			if err := e.indexText(id, batch.Metadata(i)); err != nil {
+			if err := e.indexText(id, batch.Metadata(i)[e.lexicalField].StringValue()); err != nil {
 				return err
 			}
 		}

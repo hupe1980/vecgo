@@ -499,6 +499,7 @@ func (w *Writer) Flush() error {
 
 	// Placeholder header
 	h := FileHeader{
+		PayloadMode:      segment.PayloadModeFor(w.payloadW, w.payloads),
 		Magic:            MagicNumber,
 		Version:          Version,
 		SegmentID:        w.segmentID,

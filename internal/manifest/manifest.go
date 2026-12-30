@@ -2,12 +2,11 @@ package manifest
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"os"
+	"iter"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/hupe1980/vecgo/blobstore"
 	"github.com/hupe1980/vecgo/internal/hash"
+	"github.com/hupe1980/vecgo/internal/streamio"
 	"github.com/hupe1980/vecgo/model"
 )
 
@@ -65,7 +65,7 @@ type SegmentInfo struct {
 	Path     string          `json:"path"` // Relative to data dir
 	Size     int64           `json:"size"` // Size in bytes
 	// MinID and MaxID track the range of primary keys in this segment.
-	// Used for calculating overlaps in leveled compaction.
+	// Reopen checks both bounds against stored keys.
 	MinID model.ID `json:"min_id"`
 	MaxID model.ID `json:"max_id"`
 }
@@ -96,9 +96,13 @@ func encodeHead(id uint64) []byte {
 	return buf
 }
 
+// A failed read or close after Open cannot establish absence.
 func (s *Store) readControl(ctx context.Context, name string, limit int64) (data []byte, err error) {
 	b, err := s.store.Open(ctx, name)
 	if err != nil {
+		if streamio.Only(err, func(cause error) bool { return errors.Is(cause, blobstore.ErrNotFound) }) {
+			return nil, ErrNotFound
+		}
 		return nil, err
 	}
 	defer func() {
@@ -112,11 +116,11 @@ func (s *Store) readControl(ctx context.Context, name string, limit int64) (data
 	}
 	data = make([]byte, b.Size())
 	n, err := b.ReadAt(ctx, data, 0)
-	if err != nil {
+	if err = streamio.Check(n, len(data), err); err != nil {
+		if n != len(data) {
+			err = errors.Join(ErrInvalidManifest, err)
+		}
 		return nil, err
-	}
-	if n != len(data) {
-		return nil, ErrInvalidManifest
 	}
 	return data, ctx.Err()
 }
@@ -124,9 +128,6 @@ func (s *Store) readControl(ctx context.Context, name string, limit int64) (data
 // A failed pointer update can leave a complete higher-numbered staging file.
 func (s *Store) current(ctx context.Context) (uint64, error) {
 	raw, err := s.readControl(ctx, CurrentFileName, 64)
-	if errors.Is(err, os.ErrNotExist) {
-		return 0, ErrNotFound
-	}
 	if err != nil {
 		return 0, err
 	}
@@ -198,7 +199,7 @@ func (s *Store) LoadVersion(ctx context.Context, id uint64) (*Manifest, error) {
 		return nil, ErrNotFound
 	}
 	m, err := s.read(ctx, id)
-	if errors.Is(err, blobstore.ErrNotFound) {
+	if errors.Is(err, ErrNotFound) {
 		if id == head {
 			return nil, fmt.Errorf("%w: CURRENT references missing version %d", ErrInvalidManifest, id)
 		}
@@ -207,47 +208,111 @@ func (s *Store) LoadVersion(ctx context.Context, id uint64) (*Manifest, error) {
 	return m, err
 }
 
-// ListVersions fails closed. Vacuum cannot infer reachability from a partial inventory.
-func (s *Store) ListVersions(ctx context.Context) ([]*Manifest, error) {
-	head, err := s.Head(ctx)
-	if err != nil {
-		return nil, err
+// Versions visits committed manifests newest first. A caller stopping at
+// the head avoids a listing. Never infer retained IDs by subtracting one.
+func (s *Store) Versions(ctx context.Context) iter.Seq2[*Manifest, error] {
+	return func(yield func(*Manifest, error) bool) {
+		latest, err := s.Load(ctx)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		head := latest.ID
+		if !yield(latest, nil) {
+			return
+		}
+		ids, err := s.olderIDs(ctx, head)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		for _, id := range ids {
+			if err := ctx.Err(); err != nil {
+				yield(nil, err)
+				return
+			}
+			m, err := s.read(ctx, id)
+			if errors.Is(err, ErrNotFound) {
+				err = fmt.Errorf("%w: listed manifest %d is missing", ErrInvalidManifest, id)
+			}
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			if !yield(m, nil) {
+				return
+			}
+		}
 	}
+}
+
+func (s *Store) olderIDs(ctx context.Context, head uint64) ([]uint64, error) {
 	files, err := s.store.List(ctx, ManifestFileName+"-")
 	if err != nil {
 		return nil, err
 	}
-	out := make([]*Manifest, 0, len(files))
-	seen := make(map[uint64]bool, len(files))
+	ids := make([]uint64, 0, len(files))
 	for _, name := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		id, err := versionID(name)
-		if err != nil || seen[id] {
-			return nil, fmt.Errorf("%w: unexpected or duplicate manifest %q", ErrInvalidManifest, name)
+		if err != nil {
+			return nil, fmt.Errorf("%w: unexpected manifest %q", ErrInvalidManifest, name)
 		}
-		seen[id] = true
-		if id > head {
-			continue
+		if id <= head {
+			ids = append(ids, id)
 		}
-		m, err := s.read(ctx, id)
+	}
+	slices.Sort(ids)
+	slices.Reverse(ids)
+	if len(ids) == 0 || ids[0] != head {
+		return nil, fmt.Errorf("%w: head missing from listing", ErrInvalidManifest)
+	}
+	for i, id := range ids[1:] {
+		if id == ids[i] {
+			return nil, fmt.Errorf("%w: duplicate manifest %d", ErrInvalidManifest, id)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return ids[1:], nil
+}
+
+// At selects by publication ID. Clock adjustments can make timestamps nonmonotone.
+func (s *Store) At(ctx context.Context, when time.Time) (*Manifest, error) {
+	for m, err := range s.Versions(ctx) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, m)
+		if !m.CreatedAt.After(when) {
+			return m, nil
+		}
 	}
-	if !seen[head] {
-		return nil, ErrInvalidManifest
-	}
-	slices.SortFunc(out, func(a, b *Manifest) int { return cmp.Compare(b.ID, a.ID) })
-	return out, nil
+	return nil, ErrNotFound
 }
 
-// WriteUncertain reports errors that can leave a remote write in flight.
+// WriteUncertain checks every cause. A non-timeout in a joined error
+// cannot establish that the other requests have finished.
 func WriteUncertain(err error) bool {
-	if err == nil {
-		return false
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
 	}
-	var timeout interface{ Timeout() bool }
-	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout())
+	return hasTimeout(err)
+}
+
+func hasTimeout(err error) bool {
+	for err != nil {
+		if timeout, ok := err.(interface{ Timeout() bool }); ok && timeout.Timeout() {
+			return true
+		}
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			return slices.ContainsFunc(joined.Unwrap(), hasTimeout)
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
 }
 
 // Save atomically saves a new manifest.

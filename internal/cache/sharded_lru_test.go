@@ -4,15 +4,13 @@ import (
 	"context"
 	"sync"
 	"testing"
-
-	"github.com/hupe1980/vecgo/model"
 )
 
 func TestShardedLRUBlockCache_BasicOperations(t *testing.T) {
 	cache := NewShardedLRUBlockCache(1024*1024, 4096, nil) // 1MB
 
 	ctx := context.Background()
-	key := CacheKey{SegmentID: 1, Offset: 0}
+	key := CacheKey{Handle: 1, Offset: 0}
 	data := []byte("test data")
 
 	// Test Set and Get
@@ -26,7 +24,7 @@ func TestShardedLRUBlockCache_BasicOperations(t *testing.T) {
 	}
 
 	// Test miss
-	missKey := CacheKey{SegmentID: 999, Offset: 0}
+	missKey := CacheKey{Handle: 999, Offset: 0}
 	_, ok = cache.Get(ctx, missKey)
 	if ok {
 		t.Fatal("expected cache miss")
@@ -41,7 +39,7 @@ func TestShardedLRUBlockCache_ShardDistribution(t *testing.T) {
 
 	// Insert 1000 items
 	for i := range 1000 {
-		key := CacheKey{SegmentID: model.SegmentID(i % 100), Offset: uint64(i * 4096)}
+		key := CacheKey{Handle: uint64(i % 100), Offset: uint64(i * 4096)}
 		cache.Set(ctx, key, data)
 	}
 
@@ -77,8 +75,8 @@ func TestShardedLRUBlockCache_Concurrent(t *testing.T) {
 			defer wg.Done()
 			for i := range numOpsPerGoroutine {
 				key := CacheKey{
-					SegmentID: model.SegmentID(goroutineID),
-					Offset:    uint64(i * 4096),
+					Handle: uint64(goroutineID),
+					Offset: uint64(i * 4096),
 				}
 				cache.Set(ctx, key, data)
 				cache.Get(ctx, key)
@@ -103,23 +101,23 @@ func TestShardedLRUBlockCache_Invalidate(t *testing.T) {
 
 	// Insert items for segment 1 and 2
 	for i := range 100 {
-		cache.Set(ctx, CacheKey{SegmentID: 1, Offset: uint64(i * 4096)}, data)
-		cache.Set(ctx, CacheKey{SegmentID: 2, Offset: uint64(i * 4096)}, data)
+		cache.Set(ctx, CacheKey{Handle: 1, Offset: uint64(i * 4096)}, data)
+		cache.Set(ctx, CacheKey{Handle: 2, Offset: uint64(i * 4096)}, data)
 	}
 
 	// Invalidate segment 1
 	cache.Invalidate(func(key CacheKey) bool {
-		return key.SegmentID == 1
+		return key.Handle == 1
 	})
 
 	// Check segment 1 is gone
-	_, ok := cache.Get(ctx, CacheKey{SegmentID: 1, Offset: 0})
+	_, ok := cache.Get(ctx, CacheKey{Handle: 1, Offset: 0})
 	if ok {
 		t.Error("expected segment 1 to be invalidated")
 	}
 
 	// Check segment 2 is still there
-	_, ok = cache.Get(ctx, CacheKey{SegmentID: 2, Offset: 0})
+	_, ok = cache.Get(ctx, CacheKey{Handle: 2, Offset: 0})
 	if !ok {
 		t.Error("expected segment 2 to still be cached")
 	}
@@ -128,7 +126,7 @@ func TestShardedLRUBlockCache_Invalidate(t *testing.T) {
 func BenchmarkLRUBlockCache_Get(b *testing.B) {
 	cache := NewLRUBlockCache(64*1024*1024, nil)
 	ctx := context.Background()
-	key := CacheKey{SegmentID: 1, Offset: 0}
+	key := CacheKey{Handle: 1, Offset: 0}
 	cache.Set(ctx, key, make([]byte, 4096))
 
 	b.ResetTimer()
@@ -142,7 +140,7 @@ func BenchmarkLRUBlockCache_Get(b *testing.B) {
 func BenchmarkShardedLRUBlockCache_Get(b *testing.B) {
 	cache := NewShardedLRUBlockCache(64*1024*1024, 4096, nil)
 	ctx := context.Background()
-	key := CacheKey{SegmentID: 1, Offset: 0}
+	key := CacheKey{Handle: 1, Offset: 0}
 	cache.Set(ctx, key, make([]byte, 4096))
 
 	b.ResetTimer()
@@ -160,14 +158,14 @@ func BenchmarkLRUBlockCache_GetMixed(b *testing.B) {
 
 	// Pre-populate
 	for i := range 1000 {
-		cache.Set(ctx, CacheKey{SegmentID: model.SegmentID(i % 10), Offset: uint64(i * 4096)}, data)
+		cache.Set(ctx, CacheKey{Handle: uint64(i % 10), Offset: uint64(i * 4096)}, data)
 	}
 
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		i := 0
 		for pb.Next() {
-			key := CacheKey{SegmentID: model.SegmentID(i % 10), Offset: uint64(i * 4096)}
+			key := CacheKey{Handle: uint64(i % 10), Offset: uint64(i * 4096)}
 			cache.Get(ctx, key)
 			i++
 		}
@@ -181,14 +179,14 @@ func BenchmarkShardedLRUBlockCache_GetMixed(b *testing.B) {
 
 	// Pre-populate
 	for i := range 1000 {
-		cache.Set(ctx, CacheKey{SegmentID: model.SegmentID(i % 10), Offset: uint64(i * 4096)}, data)
+		cache.Set(ctx, CacheKey{Handle: uint64(i % 10), Offset: uint64(i * 4096)}, data)
 	}
 
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		i := 0
 		for pb.Next() {
-			key := CacheKey{SegmentID: model.SegmentID(i % 10), Offset: uint64(i * 4096)}
+			key := CacheKey{Handle: uint64(i % 10), Offset: uint64(i * 4096)}
 			cache.Get(ctx, key)
 			i++
 		}
@@ -198,7 +196,7 @@ func BenchmarkShardedLRUBlockCache_GetMixed(b *testing.B) {
 func TestCacheBlockBudget(t *testing.T) {
 	const block = 4 << 10
 	c := NewShardedLRUBlockCache(2*block, 4096, nil)
-	keys := []CacheKey{{Path: "segment_1.bin", Kind: CacheKindBlob}, {Path: "segment_1.payload", Kind: CacheKindBlob}}
+	keys := []CacheKey{{Path: "segment_1.bin"}, {Path: "segment_1.payload"}}
 	for _, k := range keys {
 		c.Set(t.Context(), k, make([]byte, block))
 	}

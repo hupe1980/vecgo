@@ -5,89 +5,57 @@ import (
 	"testing"
 
 	"github.com/hupe1980/vecgo/distance"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestTrainKMeans(t *testing.T) {
-	ctx := context.Background()
-	// 2 clusters: (0,0) and (10,10)
-	vecs := []float32{
-		0, 0, 0, 1, 1, 0, // near 0,0
-		10, 10, 10, 11, 11, 10, // near 10,10
+func TestTraining(t *testing.T) {
+	ctx := t.Context()
+	xs := []float32{0, 0, 0, 1, 1, 0, 10, 10, 10, 11, 11, 10}
+	centers, rows, err := Train(ctx, xs, 2, 2, distance.MetricL2, 20)
+	require.NoError(t, err)
+	require.Len(t, centers, 4)
+	require.NotEqual(t, rows[0], rows[3])
+	for i, p := range rows {
+		require.Equal(t, rows[3*(i/3)], p)
 	}
-	k := 2
-	dim := 2
-
-	centroids, err := TrainKMeans(ctx, vecs, dim, k, distance.MetricL2, 100)
+	again, repeat, err := Train(ctx, xs, 2, 2, distance.MetricL2, 20)
 	require.NoError(t, err)
-	assert.Len(t, centroids, k*dim)
-
-	// Verify assignments
-	p1, err := AssignPartition([]float32{0.5, 0.5}, centroids, dim, distance.MetricL2)
+	require.Equal(t, centers, again)
+	require.Equal(t, rows, repeat)
+	// Even if all assignments start at zero, update the center once.
+	one, _, err := Train(ctx, []float32{1, 5}, 1, 1, distance.MetricL2, 1)
 	require.NoError(t, err)
-
-	p2, err := AssignPartition([]float32{10.5, 10.5}, centroids, dim, distance.MetricL2)
-	require.NoError(t, err)
-
-	assert.NotEqual(t, p1, p2)
-}
-
-func TestTrainKMeans_NotEnoughVectors(t *testing.T) {
-	ctx := context.Background()
-	vecs := []float32{0, 0}
-	centroids, err := TrainKMeans(ctx, vecs, 2, 2, distance.MetricL2, 10)
-	require.NoError(t, err)
-	assert.Nil(t, centroids)
-}
-
-func TestTrainKMeans_Error(t *testing.T) {
-	ctx := context.Background()
-	_, err := TrainKMeans(ctx, []float32{0, 0}, 2, 1, distance.Metric(999), 10)
-	assert.Error(t, err)
-}
-
-func TestTrainKMeans_Cancellation(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // Cancel immediately
-
-	// Large enough to require iteration
-	vecs := make([]float32, 1000*2)
-	for i := range vecs {
-		vecs[i] = float32(i)
+	require.Equal(t, []float32{3}, one)
+	for _, metric := range []distance.Metric{distance.MetricDot, distance.MetricCosine} {
+		centers, _, err := Train(ctx, []float32{3, 4, 6, 8}, 2, 1, metric, 2)
+		require.NoError(t, err)
+		require.InDeltaSlice(t, []float32{0.6, 0.8}, centers, 1e-6)
 	}
-
-	_, err := TrainKMeans(ctx, vecs, 2, 10, distance.MetricL2, 1000)
-	assert.ErrorIs(t, err, context.Canceled)
 }
-
-func TestFindClosestCentroids(t *testing.T) {
-	centroids := []float32{
-		0, 0, // 0
-		10, 10, // 1
-		20, 20, // 2
+func TestTrainingErrors(t *testing.T) {
+	for _, tc := range []struct {
+		dim, k int
+		metric distance.Metric
+	}{{0, 1, 0}, {2, 2, 0}, {3, 1, 0}, {1, 0, 0}, {2, 1, 999}} {
+		_, _, err := Train(t.Context(), []float32{1, 2}, tc.dim, tc.k, tc.metric, 1)
+		require.Error(t, err)
 	}
-	dim := 2
-
-	// Query close to 0,0
-	res, err := FindClosestCentroids([]float32{1, 1}, centroids, dim, 2, distance.MetricL2)
-	require.NoError(t, err)
-	assert.Len(t, res, 2)
-	assert.Equal(t, 0, res[0])
-	assert.Equal(t, 1, res[1])
-
-	// Query close to 20,20
-	res, err = FindClosestCentroids([]float32{19, 19}, centroids, dim, 1, distance.MetricL2)
-	require.NoError(t, err)
-	assert.Len(t, res, 1)
-	assert.Equal(t, 2, res[0])
-
-	// Error case (invalid metric)
-	_, err = FindClosestCentroids([]float32{0, 0}, centroids, dim, 1, distance.Metric(999))
-	assert.Error(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _, err := Train(ctx, []float32{1, 2}, 1, 1, 0, 1)
+	require.ErrorIs(t, err, context.Canceled)
 }
-
-func TestAssignPartition_Error(t *testing.T) {
-	_, err := AssignPartition([]float32{0, 0}, []float32{0, 0}, 2, distance.Metric(999))
-	assert.Error(t, err)
+func TestPartitionCoverage(t *testing.T) {
+	centers := []float32{0, 10, 20, 30}
+	offsets := []uint32{0, 0, 2, 9, 10}
+	for _, tc := range []struct {
+		probes, pool int
+		want         []int
+	}{
+		{1, 1, []int{0, 1}}, {1, 3, []int{0, 1, 2}}, {4, 1, []int{0, 1, 2, 3}}, {1, 20, []int{0, 1, 2, 3}},
+	} {
+		require.Equal(t, tc.want, Select([]float32{0}, centers, offsets, distance.MetricL2, tc.probes, tc.pool))
+	}
+	require.Equal(t, []int{3, 2}, Select([]float32{1}, centers, offsets, distance.MetricDot, 1, 2))
+	require.Equal(t, []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, Select([]float32{0}, make([]float32, 10), make([]uint32, 11), distance.MetricL2, 1, 5))
 }

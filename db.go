@@ -4,6 +4,7 @@ import (
 	"context"
 	"iter"
 
+	"github.com/hupe1980/vecgo/internal/engine"
 	"github.com/hupe1980/vecgo/metadata"
 )
 
@@ -15,9 +16,23 @@ func (db *DB) Scan(ctx context.Context, opts ...ScanOption) iter.Seq2[*Record, e
 }
 
 // Get returns an owned record or ErrNotFound for an absent ID. With no
-// fields it returns every column. ID is included with any selection.
+// fields it returns every column. IDField alone checks membership in the
+// current view without reading a segment.
 func (db *DB) Get(ctx context.Context, id ID, fields ...Field) (rec *Record, err error) {
 	return db.engine.Get(ctx, id, fields...)
+}
+
+// VersionInfo describes a retained publication. CreatedAt is assigned
+// while staging the manifest, before storage acknowledges the commit.
+type VersionInfo = engine.VersionInfo
+
+// ListVersions returns retained publications newest first. Zero lists all.
+// Negative limits return ErrInvalidArgument. Errors return no partial results.
+// Even on a historical handle it starts at the current storage head.
+// A limit of one skips listing older manifests. No data files are read.
+// Coordinate vacuum before reopening a result with WithVersion.
+func (db *DB) ListVersions(ctx context.Context, limit int) ([]VersionInfo, error) {
+	return db.engine.ListVersions(ctx, limit)
 }
 
 // Stats reports the current state of this handle.
@@ -66,17 +81,28 @@ func (db *DB) SearchIter(ctx context.Context, q []float32, k int, opts ...Search
 	return db.engine.SearchIter(ctx, q, k, opts...)
 }
 
-// BatchSearch returns one result slice per query in input order.
+// BatchSearch returns one result slice per query in input order. WithStats
+// reports the final input on success and is cleared on failure or empty input.
 func (db *DB) BatchSearch(ctx context.Context, queries [][]float32, k int, opts ...SearchOption) ([][]Candidate, error) {
 	return db.engine.BatchSearch(ctx, queries, k, opts...)
 }
 
-// SearchThreshold returns up to maxResults matches at or above the cutoff for dot and cosine, or at or below it for squared L2.
+// SearchThreshold returns up to maxResults matches. The inclusive cutoff
+// is a minimum similarity for dot and cosine or a maximum squared L2 distance.
 func (db *DB) SearchThreshold(ctx context.Context, q []float32, threshold float32, maxResults int, opts ...SearchOption) ([]Candidate, error) {
 	return db.engine.SearchThreshold(ctx, q, threshold, maxResults, opts...)
 }
 
-// HybridSearch combines eligible lexical and vector matches using reciprocal rank fusion.
+// TextSearch returns up to k keyword matches in index order with the index's
+// scores. Configure WithLexicalIndex at open. Filters and projections work
+// as in Search. No query vector is required.
+func (db *DB) TextSearch(ctx context.Context, text string, k int, opts ...SearchOption) ([]Candidate, error) {
+	return db.engine.TextSearch(ctx, text, k, opts...)
+}
+
+// HybridSearch combines keyword and vector rankings by reciprocal rank fusion.
+// Higher scores rank first. Use a nonnegative rrfK, typically 60.
+// Configure [WithLexicalIndex] at open.
 func (db *DB) HybridSearch(ctx context.Context, q []float32, text string, k, rrfK int, opts ...SearchOption) (rows []Candidate, err error) {
 	return db.engine.HybridSearch(ctx, q, text, k, rrfK, opts...)
 }
@@ -92,9 +118,18 @@ func (db *DB) ApplyBatch(ctx context.Context, batch *WriteBatch) ([]ID, error) {
 	return db.engine.ApplyBatch(ctx, batch.ops)
 }
 
-// Commit publishes pending writes as a durable version. After ErrPublicationUnknown, wait for outstanding writes to settle before reopening.
-func (db *DB) Commit(ctx context.Context) (err error) {
+// Commit publishes pending writes. After [ErrPublicationUnknown], wait for
+// outstanding writes to settle, reopen and check which changes were published.
+func (db *DB) Commit(ctx context.Context) error {
 	return db.engine.Commit(ctx)
+}
+
+// CommitVersion commits pending changes and returns the published version.
+// With no pending changes it returns the current version, or zero if nothing
+// has been published. Any error returns zero. The ID does not pin history.
+// Coordinate retention before reopening with WithVersion.
+func (db *DB) CommitVersion(ctx context.Context) (uint64, error) {
+	return db.engine.CommitVersion(ctx)
 }
 
 // Insert adds a vector and optional metadata and payload. Commit to persist the assigned ID.

@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.4.0](https://github.com/hupe1980/vecgo/compare/v0.3.0...v0.4.0) · 2026-12-30
+
+**Indexes created with v0.3.0 keep working.** Both releases use storage format 6.
+
+### Search
+
+- `TextSearch` ranks keywords without a query vector. Custom indexes can implement `lexical.FilteredIndex` to apply filters before the cutoff.
+- BM25 splits on Unicode whitespace, ignores blank documents and scores repeated terms once with their combined weight.
+- Approximate search rescores each segment’s candidates with full vectors before merging. Active dot-product searches scan directly. Fixed graph traversal, reciprocal pruning and short candidate lists.
+- Text indexing snapshots batch inputs. After a failed deletion or rollback, keyword and hybrid queries return `ErrLexicalUnavailable`. Reopen with a fresh index to recover.
+
+### Versions and recovery
+
+- `CommitVersion` returns the ID confirmed by the commit. `ListVersions` reports retained IDs, creation times, live rows and segment counts. Timestamp lookups stop at the newest eligible version.
+- Fixed a commit that could omit accepted rows after an allocation failure. Flush and compaction reject unexpected row counts. Ambiguous publication failures block further writes.
+- Vacuum checks shared segment references and deletion history before removal. New flat and graph headers record whether a payload file is required.
+- S3 and MinIO check byte ranges and any object validators supplied at open. Transfer errors survive the final read and close. Both adapters reject malformed listing entries.
+
+### Performance
+
+- Concurrent partial reads can share one cold block fetch. Cache entries are isolated by open object. Publishing metadata skips cache invalidation.
+- ID-only lookups and unfiltered ID scans skip data files. `BatchSearch` keeps parallel workers with `WithStats`.
+- Fixed arm64 graph prefetch hints and reduced scratch and adjacency allocations during graph traversal and construction.
+
 ## [0.3.0](https://github.com/hupe1980/vecgo/compare/v0.2.0...v0.3.0) · 2026-12-30
 
 ### Breaking changes

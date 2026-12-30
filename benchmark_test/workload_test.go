@@ -143,16 +143,16 @@ func (ref reference) evaluate(rows []vecgo.Candidate, c cell, docs []metadata.Do
 	return m
 }
 
-type filterMeter struct {
+type readMeter struct {
 	blobstore.BlobStore
 	requests, bytes atomic.Int64
 }
 type meteredRange struct {
 	blobstore.Blob
-	meter *filterMeter
+	meter *readMeter
 }
 
-func (s *filterMeter) Open(ctx context.Context, key string) (blobstore.Blob, error) {
+func (s *readMeter) Open(ctx context.Context, key string) (blobstore.Blob, error) {
 	b, err := s.BlobStore.Open(ctx, key)
 	if err != nil {
 		return nil, err
@@ -163,7 +163,7 @@ func (s *filterMeter) Open(ctx context.Context, key string) (blobstore.Blob, err
 // Measure bytes consumed through both streaming and random reads.
 type meteredStream struct {
 	io.ReadCloser
-	meter *filterMeter
+	meter *readMeter
 }
 
 func (s meteredStream) Read(p []byte) (int, error) {
@@ -254,7 +254,7 @@ func TestFilterWorkload(t *testing.T) {
 		}
 	}
 	ctx := t.Context()
-	meter := &filterMeter{BlobStore: blobstore.NewMemoryStore()}
+	meter := &readMeter{BlobStore: blobstore.NewMemoryStore()}
 	backend := vecgo.Local(t.TempDir())
 	if r.Layout == "remote" {
 		backend = vecgo.Remote(meter)
@@ -325,7 +325,7 @@ func TestFilterWorkload(t *testing.T) {
 	}
 }
 
-func measureFilter(t *testing.T, db *vecgo.DB, c cell, docs []metadata.Document, queries [][]float32, refs []reference, meter *filterMeter, run int) measurement {
+func measureFilter(t *testing.T, db *vecgo.DB, c cell, docs []metadata.Document, queries [][]float32, refs []reference, meter *readMeter, run int) measurement {
 	t.Helper()
 	var stats vecgo.QueryStats
 	opts := []vecgo.SearchOption{vecgo.WithoutData(), vecgo.WithStats(&stats), vecgo.WithFilter(metadata.NewFilterSet(metadata.Filter{Key: c.Label, Operator: metadata.OpLessThan, Value: metadata.Int(int64(c.Eligible))}))}

@@ -15,6 +15,7 @@ import (
 	"github.com/hupe1980/vecgo/internal/searcher"
 	"github.com/hupe1980/vecgo/internal/segment"
 	"github.com/hupe1980/vecgo/internal/segment/diskann"
+	"github.com/hupe1980/vecgo/internal/segment/flat"
 	"github.com/hupe1980/vecgo/internal/segment/memtable"
 	"github.com/hupe1980/vecgo/model"
 	"golang.org/x/sync/errgroup"
@@ -97,7 +98,7 @@ func (e *Engine) SearchIter(ctx context.Context, q []float32, k int, opts ...fun
 	}
 }
 
-// rank uses one visibility boundary and one bounded heap across segments.
+// rank uses one visibility boundary and compares full scores across segments.
 func (view *readView) rank(ctx context.Context, q []float32, o model.SearchOptions, threshold *float32, strategy *string) ([]model.Candidate, error) {
 	e := view.engine
 	if err := e.validateVector(q); err != nil {
@@ -156,10 +157,14 @@ func (view *readView) rank(ctx context.Context, q []float32, o model.SearchOptio
 			switch x := seg.(type) {
 			case *memtable.MemTable:
 				kind = "hnsw"
-				if x.HasDeferred() {
+				if e.metric == distance.MetricDot {
+					reason = "active dot product"
+				} else if x.HasDeferred() {
 					reason = "deferred inserts"
+				} else if pool >= int(rows) {
+					reason = "candidate pool covers active table"
 				} else if o.NProbes == 0 && memtable.PreferScan(rows, pool) {
-					reason = "graph budget covers average shard"
+					reason = "graph budget covers at least a quarter of an average shard"
 				}
 			case *diskann.Segment:
 				kind = "diskann"
@@ -177,7 +182,15 @@ func (view *readView) rank(ctx context.Context, q []float32, o model.SearchOptio
 		if o.Stats != nil {
 			t = time.Now()
 		}
-		err := seg.Search(ctx, q, pool, filter, local, s)
+		var err error
+		if local.Exact {
+			err = seg.Search(ctx, q, k, filter, local, s)
+		} else {
+			err = rankSegment(ctx, seg, q, k, pool, local, s)
+		}
+		if s.FilterGateStats.GraphFallbacks > before.GraphFallbacks {
+			kind, reason = "mixed", "graph returned too few candidates in an active shard"
+		}
 		if kind == "diskann" && s.FilterGateStats.BruteForceSegments > before.BruteForceSegments {
 			kind, reason = "exact", "graph returned too few candidates"
 		}
@@ -217,8 +230,8 @@ func (view *readView) rank(ctx context.Context, q []float32, o model.SearchOptio
 		o.Stats.SearchTimeMicros = time.Since(start).Microseconds()
 	}
 	merge := time.Now()
-	if err := rerank(ctx, snap, q, k, s); err != nil {
-		return nil, err
+	for _, c := range s.Heap.Candidates {
+		s.Results = append(s.Results, c.ToModel())
 	}
 	for _, r := range s.Results {
 		if math.IsInf(float64(r.Score), 0) || math.IsNaN(float64(r.Score)) {
@@ -271,46 +284,47 @@ func (snap *Snapshot) segment(id model.SegmentID) segment.Segment {
 	return nil
 }
 
-// rerank only recomputes approximate scores. Exact scans need no second pass.
-func rerank(ctx context.Context, snap *Snapshot, q []float32, k int, s *searcher.Searcher) error {
-	for _, c := range s.Heap.Candidates {
+// Estimates from separately trained encodings are incomparable. Refine the
+// segment shortlist before any estimate can evict another segment's winner.
+func rankSegment(ctx context.Context, seg segment.Segment, q []float32, k, pool int, o model.SearchOptions, s *searcher.Searcher) error {
+	// Full-vector partitions already produce comparable scores.
+	if f, ok := seg.(*flat.Segment); ok && pool == k && f.QuantizationType() != flat.QuantizationSQ8 {
+		return f.Search(ctx, q, k, nil, o, s)
+	}
+	winners := s.Heap
+	s.Shortlist.Reset(winners.Descending())
+	s.Heap = &s.Shortlist
+	err := seg.Search(ctx, q, pool, nil, o, s)
+	s.Heap = winners
+	if err != nil {
+		return err
+	}
+	s.ModelScratch = s.ModelScratch[:0]
+	for _, c := range s.Shortlist.Candidates {
 		if c.Approx {
 			s.ModelScratch = append(s.ModelScratch, c.ToModel())
+		} else {
+			winners.TryPushBounded(c, k)
 		}
 	}
-	if len(s.ModelScratch) > 0 {
-		slices.SortFunc(s.ModelScratch, bySegment)
-		for rest := s.ModelScratch; len(rest) > 0; {
-			id := rest[0].Loc.SegmentID
-			n := 1
-			for n < len(rest) && rest[n].Loc.SegmentID == id {
-				n++
-			}
-			var err error
-			s.Results, err = snap.segment(id).Rerank(ctx, q, rest[:n], s.Results)
-			if err != nil {
-				return err
-			}
-			s.FilterGateStats.DistanceComputations += n
-			rest = rest[n:]
-		}
-		for _, c := range s.Heap.Candidates {
-			if !c.Approx {
-				s.Results = append(s.Results, c.ToModel())
-			}
-		}
-		s.Heap.Reset(s.Heap.Descending())
-		for _, c := range s.Results {
-			s.Heap.TryPushBounded(searcher.FromModel(c), k)
-		}
-		s.Results = s.Results[:0]
+	if len(s.ModelScratch) == 0 {
+		return nil
 	}
-	for s.Heap.Len() > k {
-		s.Heap.Pop()
+	refined, err := seg.Rerank(ctx, q, s.ModelScratch, s.Results[:0])
+	if err != nil {
+		return err
 	}
-	for _, c := range s.Heap.Candidates {
-		s.Results = append(s.Results, c.ToModel())
+	if len(refined) != len(s.ModelScratch) {
+		return fmt.Errorf("%w: incomplete rerank", ErrCorrupt)
 	}
+	s.FilterGateStats.DistanceComputations += len(refined)
+	for _, c := range refined {
+		if c.Approx || math.IsNaN(float64(c.Score)) || math.IsInf(float64(c.Score), 0) {
+			return fmt.Errorf("%w: invalid rerank score", ErrCorrupt)
+		}
+		winners.TryPushBounded(searcher.FromModel(c), k)
+	}
+	s.Results = refined[:0]
 	return nil
 }
 
@@ -403,9 +417,6 @@ func (e *Engine) BatchSearch(ctx context.Context, queries [][]float32, k int, op
 		return nil, err
 	}
 	workers := min(len(queries), runtime.GOMAXPROCS(0))
-	if o.Stats != nil && workers > 1 {
-		workers = 1
-	}
 	out := make([][]model.Candidate, len(queries))
 	var next atomic.Int64
 	g, workerCtx := errgroup.WithContext(ctx)
@@ -416,10 +427,11 @@ func (e *Engine) BatchSearch(ctx context.Context, queries [][]float32, k int, op
 				if i >= len(queries) {
 					return nil
 				}
-				if o.Stats != nil {
-					*o.Stats = model.QueryStats{}
+				local := o
+				if i != len(queries)-1 {
+					local.Stats = nil
 				}
-				rows, err := e.search(workerCtx, queries[i], o, nil)
+				rows, err := e.search(workerCtx, queries[i], local, nil)
 				if err != nil {
 					return fmt.Errorf("query %d: %w", i, err)
 				}
@@ -428,6 +440,9 @@ func (e *Engine) BatchSearch(ctx context.Context, queries [][]float32, k int, op
 		})
 	}
 	if err := g.Wait(); err != nil {
+		if o.Stats != nil {
+			*o.Stats = model.QueryStats{}
+		}
 		return nil, err
 	}
 	return out, nil

@@ -25,8 +25,6 @@ func NewShardedLRUBlockCache(capacity, blockSize int64, rc *resource.Controller)
 }
 
 func (s *ShardedLRUBlockCache) shard(key CacheKey) *LRUBlockCache {
-	// Generic blobs share zero segment and manifest IDs. The path is part
-	// of the identity even for the first block of every object.
 	return s.shards[maphash.Comparable(s.seed, key)%uint64(len(s.shards))]
 }
 

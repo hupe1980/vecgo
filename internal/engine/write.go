@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/hupe1980/vecgo/metadata"
@@ -39,18 +40,26 @@ func (e *Engine) finishWrite() {
 	e.metrics.OnMemTableStatus(size, float64(size)/float64(limit))
 }
 
-func (e *Engine) indexText(id model.ID, doc metadata.Document) error {
-	if e.lexicalIndex != nil {
-		if text := doc[e.lexicalField].StringValue(); text != "" {
-			if err := e.lexicalIndex.Add(id, text); err != nil {
-				return fmt.Errorf("index text for %d: %w", id, errors.Join(err, e.lexicalIndex.Delete(id)))
-			}
+func (e *Engine) indexText(id model.ID, text string) error {
+	if text != "" {
+		if err := e.lexicalIndex.Add(id, text); err != nil {
+			return fmt.Errorf("index text for %d: %w", id, errors.Join(err, e.deleteText(id)))
 		}
 	}
 	return nil
 }
 
-// Insert adds a record to the live graph. Commit publishes it.
+// Delete can fail after modifying the index. Until a rebuild, neither
+// ranking may silently rely on that uncertain state.
+func (e *Engine) deleteText(id model.ID) error {
+	if err := e.lexicalIndex.Delete(id); err != nil {
+		e.lexicalErr = fmt.Errorf("%w: delete text for %d: %w", ErrLexicalUnavailable, id, err)
+		return e.lexicalErr
+	}
+	return nil
+}
+
+// Insert adds a record to the active table. Commit publishes it.
 func (e *Engine) Insert(ctx context.Context, vec []float32, doc metadata.Document, payload []byte) (id model.ID, err error) {
 	start := time.Now()
 	defer func() { e.metrics.OnInsert(time.Since(start), err) }()
@@ -91,15 +100,17 @@ func (e *Engine) insertLocked(ctx context.Context, vec []float32, doc metadata.D
 		return 0, err
 	}
 	lsn := e.lsn.Add(1)
-	if err := e.indexText(id, doc); err != nil {
-		e.tombstones[active.ID()].MarkDeleted(uint32(row), lsn)
-		return 0, err
+	if e.lexicalIndex != nil {
+		if err := e.indexText(id, doc[e.lexicalField].StringValue()); err != nil {
+			e.tombstones[active.ID()].MarkDeleted(uint32(row), lsn)
+			return 0, err
+		}
 	}
 	e.pkIndex.Upsert(id, model.Location{SegmentID: active.ID(), RowID: row})
 	return id, nil
 }
 
-// BatchInsert validates all records and builds their graph links in parallel by shard.
+// BatchInsert validates all records and inserts them in parallel by shard.
 func (e *Engine) BatchInsert(ctx context.Context, vectors [][]float32, mds []metadata.Document, payloads [][]byte) ([]model.ID, error) {
 	return e.insertMany(ctx, vectors, mds, payloads, false)
 }
@@ -153,12 +164,19 @@ func (e *Engine) insertMany(ctx context.Context, vectors [][]float32, mds []meta
 	rows, err := active.InsertBatch(ctx, ids, vectors, mds, payloads, deferred)
 	lsn := e.lsn.Add(1)
 	indexed := 0
+	var texts []string
 	if err == nil && e.lexicalIndex != nil {
+		// Capture the same text already stored by the shards before the first
+		// callback can modify a later document or its rollback decision.
+		texts = make([]string, len(mds))
 		for i, doc := range mds {
+			texts[i] = doc[e.lexicalField].StringValue()
+		}
+		for i, text := range texts {
 			if err = ctx.Err(); err != nil {
 				break
 			}
-			if err = e.indexText(ids[i], doc); err != nil {
+			if err = e.indexText(ids[i], text); err != nil {
 				break
 			}
 			indexed++
@@ -171,10 +189,10 @@ func (e *Engine) insertMany(ctx context.Context, vectors [][]float32, mds []meta
 	}
 	if err != nil {
 		for i, id := range ids[:indexed] {
-			if mds[i][e.lexicalField].StringValue() == "" {
+			if texts[i] == "" {
 				continue
 			}
-			if undo := e.lexicalIndex.Delete(id); undo != nil {
+			if undo := e.deleteText(id); undo != nil {
 				err = errors.Join(err, fmt.Errorf("undo text for %d: %w", id, undo))
 			}
 		}
@@ -211,6 +229,9 @@ func (e *Engine) BatchDelete(ctx context.Context, ids []model.ID) (int, error) {
 	if err := e.writable(ctx); err != nil {
 		return 0, err
 	}
+	if e.lexicalIndex != nil {
+		ids = slices.Clone(ids)
+	}
 	for i, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return i, err
@@ -231,8 +252,8 @@ func (e *Engine) deleteLocked(id model.ID) error {
 		return ErrIDExhausted
 	}
 	if e.lexicalIndex != nil {
-		if err := e.lexicalIndex.Delete(id); err != nil {
-			return fmt.Errorf("delete text for %d: %w", id, err)
+		if err := e.deleteText(id); err != nil {
+			return err
 		}
 	}
 	lsn := e.lsn.Add(1)

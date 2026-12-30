@@ -182,11 +182,8 @@ func (pq *PriorityQueue) siftUp(i int) {
 	pq.items[i] = item
 }
 
-// TryPushBounded attempts to add an item to a bounded exploration heap.
-// If the heap is at capacity and the item is worse than the worst, it's rejected.
-// Returns true if the item was added.
-// This is the hot-path for HNSW exploration - avoids heap operations for hopeless candidates.
-// Used by searchLayerUnfiltered to cap exploration heap at efSearch.
+// TryPushBounded retains the smallest distances on a max-heap or the
+// largest on a min-heap. It must not be used to bound a nearest-first frontier.
 func (pq *PriorityQueue) TryPushBounded(item PriorityQueueItem, maxSize int) bool {
 	// Under capacity - always add
 	if len(pq.items) < maxSize {

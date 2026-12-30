@@ -1,6 +1,6 @@
 +++
-title = "Common questions about Vecgo"
-description = "Find out when to use Vecgo, how to supply embeddings, what survives a restart and how to diagnose surprising search results."
+title = "Embedded vector search FAQ"
+description = "Vecgo runs inside your Go application. You supply embeddings and choose local or object storage. Each index needs one writer."
 path = "faq"
 weight = 90
 
@@ -11,19 +11,27 @@ group = "Reference"
 
 ## Does Vecgo need a separate server?
 
-No. Vecgo runs inside your Go application. Open a local directory for files or supply a BlobStore for object storage. The host application manages authentication and coordinates one writer per index.
+No. Use `vecgo.Local(dir)` for files or `vecgo.Remote(store)` for [S3, MinIO or a custom BlobStore](@/deployment.md#coordinate-storage). Your application manages storage credentials.
 
 ## Does Vecgo generate embeddings?
 
 No. Supply finite float32 vectors from your embedding model. Use the same model and dimension for queries. A cosine index also requires nonzero vectors. The [quickstart](@/quickstart.md) uses two coordinates to keep the example reproducible.
 
-## Can I combine keyword and vector search?
+## Can I search by keyword alone?
 
-Yes. Configure a text field with `WithLexicalIndex` and call `HybridSearch`. An exact product code can receive a good keyword rank even when a paraphrase has a better vector rank. [See the scoring example](@/hybrid.md).
+Yes. Configure a string field with `WithLexicalIndex`. Use `TextSearch` for keywords or `HybridSearch` to include semantic neighbors. [See the scoring example](@/hybrid.md).
+
+## Is vector search exact?
+
+Use `vecgo.WithExact()` to rank every eligible vector. A metadata filter also uses full-precision scoring for all matching records. Unfiltered searches can use approximate graph or partition traversal. [Measure recall](@/tuning.md) on your own queries.
 
 ## Do I need to commit before closing?
 
 Yes, if you want to keep pending changes. Call `db.Commit(ctx)` and check the returned error. Close releases resources. When publication is uncertain, [inspect the stored version](@/deployment.md) before replaying writes.
+
+## How do I repeat a search against the same data?
+
+Save the positive ID returned by a successful `CommitVersion`. Reopen it with `WithVersion` while it is retained. Keep the query, embedding model and settings fixed. [Read an earlier version](@/deployment.md#read-an-earlier-version).
 
 ## Can reads block writes?
 

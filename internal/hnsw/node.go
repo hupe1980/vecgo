@@ -1,33 +1,7 @@
 package hnsw
 
-// Node and connection list concurrency model:
-//
-// MEMORY MODEL (Monotonic Arena - DiskANN style):
-// - Arena is append-only. Memory is never reused or reset.
-// - Once an offset is allocated, it remains valid until arena.Free().
-// - Connection lists use copy-on-write (COW) for atomic updates.
-// - All pointer/offset stores use atomic.Store (release semantics).
-// - All pointer/offset loads use atomic.Load (acquire semantics).
-//
-// SAFE OPERATIONS:
-// - Concurrent reads of connection lists (GetConnectionsRaw, GetConnection)
-// - Single-writer updates via SetConnections (COW swap)
-// - Concurrent node lookups via getNode/setNode
-//
-// UNSAFE OPERATIONS (require external synchronization):
-// - Arena Free() while nodes are being accessed
-//
-// LIFETIME:
-// - Slices from GetConnectionsRaw are valid until SetConnections swaps
-// - After SetConnections, old slices point to logically dead (but valid) memory
-// - This is safe because arena is monotonic - memory is never reused
-//
-// BUILD vs QUERY PHASE:
-// - Build phase: allocations and writes allowed
-// - Freeze: call arena.Freeze() to transition to read-only
-// - Query phase: read-only, no allocations, lock-free
-
 import (
+	"errors"
 	"math"
 	"sync/atomic"
 	"unsafe"
@@ -165,16 +139,8 @@ func (n Node) SetConnectionListPtr(a *arena.Arena, layer int, listOffset uint64)
 	atomic.StoreUint64((*uint64)(ptr), listOffset)
 }
 
-// GetConnectionsRaw returns the neighbors for the given layer as raw uint64s.
-// It returns a slice backed by the arena memory.
-//
-// SAFETY: With monotonic arena, the returned slice remains valid memory
-// until arena.Free(). After SetConnections, the slice points to the OLD
-// connection list which is logically dead but still valid memory.
-//
-// Concurrent access: Safe for concurrent reads with single-writer updates.
-// Readers may see the old or new list during SetConnections, but never
-// a corrupted state.
+// GetConnectionsRaw borrows an arena slice. An exclusive owner must
+// finish reading it before the next mutation. Other owners publish copies.
 func (n Node) GetConnectionsRaw(a *arena.Arena, layer int, m, m0 int) []uint64 {
 	offset := n.ref.offset()
 	if offset == 0 {
@@ -249,82 +215,9 @@ func (n Node) GetConnectionsRawFrozen(a *arena.Arena, layer int, m, m0 int) []ui
 	return unsafe.Slice((*uint64)(neighborsPtr), int(count))
 }
 
-// GetConnection returns the neighbor at the given index for the given layer.
-func (n Node) GetConnection(a *arena.Arena, layer int, index int, m, m0 int) Neighbor {
-	listOffset := n.GetConnectionListPtr(a, layer)
-	if listOffset == 0 {
-		return Neighbor{}
-	}
-
-	// List layout: [Count u32][Padding u32][Neighbor0 u64][Neighbor1 u64]...
-	neighborOffset := listOffset + 8 + uint64(index)*8
-
-	ptr := a.Get(neighborOffset)
-	if ptr == nil {
-		return Neighbor{}
-	}
-	return NeighborFromUint64(atomic.LoadUint64((*uint64)(ptr)))
-}
-
-// SetConnection sets the neighbor at the given index for the given layer.
-// NOTE: This mutates in place. For concurrent updates, use SetConnections (COW).
-func (n Node) SetConnection(a *arena.Arena, layer int, index int, neighbor Neighbor, m, m0 int) {
-	listOffset := n.GetConnectionListPtr(a, layer)
-	if listOffset == 0 {
-		return
-	}
-
-	neighborOffset := listOffset + 8 + uint64(index)*8
-	ptr := a.Get(neighborOffset)
-	if ptr == nil {
-		return
-	}
-	atomic.StoreUint64((*uint64)(ptr), neighbor.AsUint64())
-}
-
-// SetCount sets the number of connections for the given layer.
-// NOTE: This mutates in place. For concurrent updates, use SetConnections (COW).
-func (n Node) SetCount(a *arena.Arena, layer int, count int, m, m0 int) {
-	listOffset := n.GetConnectionListPtr(a, layer)
-	if listOffset == 0 {
-		return
-	}
-
-	ptr := a.Get(listOffset)
-	if ptr == nil {
-		return
-	}
-	atomic.StoreUint32((*uint32)(ptr), uint32(count))
-}
-
-// GetCount returns the number of connections for the given layer.
-func (n Node) GetCount(a *arena.Arena, layer int, m, m0 int) int {
-	listOffset := n.GetConnectionListPtr(a, layer)
-	if listOffset == 0 {
-		return 0
-	}
-
-	ptr := a.Get(listOffset)
-	if ptr == nil {
-		return 0
-	}
-	return int(atomic.LoadUint32((*uint32)(ptr)))
-}
-
-// SetConnections atomically replaces the connection list for the given layer (COW).
-//
-// This is the ONLY safe way to update connections with concurrent readers:
-// 1. Allocate new list in arena
-// 2. Write all neighbors
-// 3. Write count
-// 4. Atomically swap pointer
-//
-// Old connection list memory is not reused (monotonic arena), so readers
-// holding old slices still have valid memory.
-//
-// NOTE: No context.Context parameter - this is an internal hot path method.
-// Cancellation checks belong at API boundaries (Insert, BulkInsert), not here.
-func (n Node) SetConnections(a *arena.Arena, layer int, neighbors []Neighbor, m, m0 int) error {
+// Init reserves a full list per layer. Reuse it under the memtable
+// write lock. Standalone graphs publish fresh lists for concurrent readers.
+func (n Node) setConnections(a *arena.Arena, layer int, neighbors []Neighbor, m, m0 int, exclusive bool) error {
 	capacity := m
 	if layer == 0 {
 		capacity = m0
@@ -332,34 +225,35 @@ func (n Node) SetConnections(a *arena.Arena, layer int, neighbors []Neighbor, m,
 	if len(neighbors) > capacity {
 		neighbors = neighbors[:capacity]
 	}
-
-	// Allocate new list
-	size := 8 + capacity*8
-	listOffset, data, err := a.Alloc(size)
-	if err != nil {
-		return err
+	var offset uint64
+	var ptr unsafe.Pointer
+	if exclusive {
+		offset = n.GetConnectionListPtr(a, layer)
+		if offset == 0 || a.IsFrozen() {
+			return errors.New("adjacency list unavailable for update")
+		}
+		ptr = a.Get(offset)
+		if ptr == nil {
+			return errors.New("missing adjacency list")
+		}
+	} else {
+		var data []byte
+		var err error
+		offset, data, err = a.Alloc(8 + capacity*8)
+		if err != nil {
+			return err
+		}
+		ptr = unsafe.Pointer(&data[0])
 	}
-
-	ptr := unsafe.Pointer(&data[0])
-
-	// 1. Write all neighbors FIRST (before count)
-	neighborsPtr := unsafe.Pointer(uintptr(ptr) + 8)
-	target := unsafe.Slice((*uint64)(neighborsPtr), len(neighbors))
+	target := unsafe.Slice((*uint64)(unsafe.Add(ptr, 8)), len(neighbors))
 	for i, neighbor := range neighbors {
 		target[i] = neighbor.AsUint64()
 	}
-
-	// 2. Write count - this acts as release for all neighbor writes
 	atomic.StoreUint32((*uint32)(ptr), uint32(len(neighbors)))
-
-	// 3. Publish pointer - readers will now see the new list
-	n.SetConnectionListPtr(a, layer, listOffset)
+	if !exclusive {
+		n.SetConnectionListPtr(a, layer, offset)
+	}
 	return nil
-}
-
-// ReplaceConnections is an alias for SetConnections for backward compatibility.
-func (n Node) ReplaceConnections(a *arena.Arena, layer int, neighbors []Neighbor, m, m0 int) error {
-	return n.SetConnections(a, layer, neighbors, m, m0)
 }
 
 // Init initializes the node in the arena with empty connection lists.

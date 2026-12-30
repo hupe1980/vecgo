@@ -8,24 +8,16 @@ import (
 
 	"github.com/hupe1980/vecgo/blobstore"
 	"github.com/hupe1980/vecgo/internal/hash"
+	"github.com/hupe1980/vecgo/internal/streamio"
 )
 
-// ReadFull checks cancellation between chunks, including on mapped streams.
+// ReadFull classifies a truncated segment record as corrupt.
 func ReadFull(ctx context.Context, r io.Reader, data []byte) error {
-	for len(data) > 0 {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		n := min(len(data), 64<<10)
-		if _, err := io.ReadFull(r, data[:n]); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return errors.Join(ErrCorrupt, err)
-			}
-			return err
-		}
-		data = data[n:]
+	_, err := streamio.ReadFull(ctx, r, data)
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return errors.Join(ErrCorrupt, err)
 	}
-	return ctx.Err()
+	return err
 }
 
 // VerifyBody checks the existing body checksum, including when it is zero.
@@ -57,7 +49,7 @@ func VerifyBody(ctx context.Context, b blobstore.Blob, data []byte, header int, 
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, r.Close()) }()
+	defer func() { err = streamio.CloseRange(ctx, r, err) }()
 	return checkStream(ctx, r, make([]byte, min(n, 64<<10)), n, want)
 }
 

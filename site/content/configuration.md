@@ -15,10 +15,13 @@ group = "Operate"
 | --- | --- |
 | `Create(dim, metric)` | Supply the shape of a new index. Existing shape must match. |
 | `WithSchema(schema)` | Check types of declared metadata keys when present. Declare it again on reopen. |
-| `WithLexicalIndex(index, field)` | Use a fresh text index for the named string field. |
+| `WithLexicalIndex(index, field)` | Enable [keyword and hybrid search](@/hybrid.md) with a fresh index for the named string field. |
 | `WithVerification()` | Read and check every segment and payload in the selected version before returning. |
-| `ReadOnly()` | Reject inserts, deletes, commit, compaction and vacuum. |
-| `WithCacheDir(path)` | Put disposable remote cache subdirectories under this root. |
+| `ReadOnly()` | Open the latest publication and reject writes, compaction and vacuum. |
+| `WithVersion(id)` or `WithTimestamp(t)` | Select a [retained version](@/deployment.md#read-an-earlier-version) for reading. Choose one selector. |
+| `WithRetentionPolicy(policy)` | Set the writer’s [vacuum rules](@/deployment.md). The default keeps all versions. |
+| `WithCacheDir(path)` | Choose the parent directory for each remote handle’s temporary disk cache. |
+| `WithBlockCacheSize(bytes)` | Set the remote memory cache capacity. Zero selects 256 MiB. |
 | `WithMemoryLimit(bytes)` | Limit managed allocations. The default is 1 GiB. Zero disables the limit. |
 | `WithFlushConfig(cfg)` | Set the automatic flush threshold in bytes. Zero selects 64 MiB. |
 | `WithCompactionThreshold(n)` | Tune the size-tiered compaction policy. |
@@ -38,10 +41,10 @@ If an insert returns `ErrBackpressure`, commit pending rows before retrying. For
 
 ## When does remote storage read payloads?
 
-A segment without payloads has no payload file. Otherwise, a normal open reads a directory of 12 bytes per physical row in a single range. Metadata-only scans skip bodies. Requesting a body can bring neighboring bytes into the cache. Vecgo checks the selected body before returning it.
+A segment with payloads has a separate file. A normal open reads its directory in a single range, 12 bytes per physical row. Metadata-only scans skip bodies. Requesting a body can bring neighboring bytes into the cache. Vecgo checks the selected body before returning it.
 
-Flat files stream into memory once per open. Graph reads use the block cache. [Verifying a backup](@/deployment.md#verify-a-backup) also reads the entire graph and all payloads. Budget for those reads separately.
+A remote open streams each flat file into memory. Random graph and payload reads use 4 MiB blocks by default. Allow up to 10 GiB of disk cache per remote handle. [Verifying a backup](@/deployment.md#verify-a-backup) also reads the entire graph and all payloads. Budget for those reads separately.
 
 ## On each query
 
-Use a positive k and finite coordinates. `WithNProbes` tunes the number of flat partitions or graph search breadth. `WithRefineFactor` widens the candidate pool before reranking. Start at 1 and compare [quality and latency](@/tuning.md). For filtered searches, eligibility is evaluated before scoring and the search uses full vectors.
+Use a positive k and finite coordinates. `WithNProbes` sets graph breadth or the initial number of flat partitions. Vecgo visits more partitions if needed to fill the candidate pool. `WithRefineFactor` widens each segment’s candidate pool. Vecgo rescores approximate candidates with full vectors before merging the segments. Wider pools can increase remote reads. Start at 1 and compare [quality and latency](@/tuning.md). For filtered searches, eligibility is evaluated before scoring and the search uses full vectors.

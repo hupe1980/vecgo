@@ -10,12 +10,12 @@ import (
 
 	"github.com/hupe1980/vecgo/blobstore"
 	"github.com/hupe1980/vecgo/distance"
-
 	"github.com/hupe1980/vecgo/internal/hash"
 	"github.com/hupe1980/vecgo/internal/kmeans"
 	"github.com/hupe1980/vecgo/internal/quantization"
 	"github.com/hupe1980/vecgo/internal/searcher"
 	"github.com/hupe1980/vecgo/internal/segment"
+	"github.com/hupe1980/vecgo/internal/streamio"
 	"github.com/hupe1980/vecgo/metadata"
 	"github.com/hupe1980/vecgo/model"
 )
@@ -112,7 +112,7 @@ func Open(ctx context.Context, blob blobstore.Blob, opts ...Option) (_ *Segment,
 			return nil, e
 		}
 		data = make([]byte, size)
-		if err = errors.Join(segment.ReadFull(ctx, r, data), r.Close()); err != nil {
+		if err = streamio.CloseRange(ctx, r, segment.ReadFull(ctx, r, data)); err != nil {
 			return nil, err
 		}
 	}
@@ -122,6 +122,9 @@ func Open(ctx context.Context, blob blobstore.Blob, opts ...Option) (_ *Segment,
 	header, err := DecodeHeader(data)
 	if err != nil {
 		return nil, err
+	}
+	if !header.PayloadMode.Matches(s.payload) {
+		return nil, fmt.Errorf("%w: flat payload mismatch", segment.ErrCorrupt)
 	}
 	if err = header.validate(size); err != nil {
 		return nil, err
@@ -438,30 +441,15 @@ func (s *Segment) Search(ctx context.Context, q []float32, k int, filter segment
 		return nil
 	}
 
-	if s.numPartitions > 1 {
-		nprobes := opts.NProbes
-		if nprobes <= 0 {
-			nprobes = 1
-		}
-
-		partitions, err := kmeans.FindClosestCentroids(q, s.centroids, dim, nprobes, s.Metric())
-		if err != nil {
-			return err
-		}
-
-		for _, p := range partitions {
-			start := int(s.partitionOffsets[p])
-			end := int(s.partitionOffsets[p+1])
-			if err := scan(start, end); err != nil {
-				return err
-			}
-		}
-	} else {
-		if err := scan(0, int(s.header.RowCount)); err != nil {
+	probes := max(1, opts.NProbes)
+	if probes >= s.numPartitions || k >= int(s.header.RowCount) {
+		return scan(0, int(s.header.RowCount))
+	}
+	for _, p := range kmeans.Select(q, s.centroids, s.partitionOffsets, s.Metric(), probes, k) {
+		if err := scan(int(s.partitionOffsets[p]), int(s.partitionOffsets[p+1])); err != nil {
 			return err
 		}
 	}
-
 	return nil
 }
 
@@ -492,72 +480,6 @@ func (s *Segment) Rerank(ctx context.Context, q []float32, cands []model.Candida
 	}
 
 	return dst, nil
-}
-
-func (s *Segment) Fetch(ctx context.Context, rows []uint32, cols []string) (segment.RecordBatch, error) {
-	fetchVectors, fetchMetadata, fetchPayloads := segment.SelectedColumns(cols)
-
-	batch := &segment.SimpleRecordBatch{
-		IDs: make([]model.ID, len(rows)),
-	}
-	if fetchVectors {
-		batch.Vectors = make([][]float32, len(rows))
-	}
-	if fetchMetadata {
-		batch.Metadatas = make([]metadata.Document, len(rows))
-	}
-	if fetchPayloads {
-		batch.Payloads = make([][]byte, len(rows))
-	}
-
-	dim := int(s.header.Dim)
-	var vectorsBacking []float32
-	if fetchVectors {
-		vectorsBacking = make([]float32, len(rows)*dim)
-	}
-
-	for i, rowID := range rows {
-		if rowID >= s.header.RowCount {
-			return nil, fmt.Errorf("rowID %d out of bounds", rowID)
-		}
-
-		// Fetch ID
-		batch.IDs[i] = s.ids[rowID]
-
-		if fetchVectors {
-			vec := s.vectors[int(rowID)*dim : (int(rowID)+1)*dim]
-			// Use backing array
-			v := vectorsBacking[i*dim : (i+1)*dim]
-			copy(v, vec)
-			batch.Vectors[i] = v
-		}
-
-		// Fetch Metadata
-		if fetchMetadata && len(s.metadataOffsets) > 0 && rowID < uint32(len(s.metadataOffsets)-1) {
-			start := s.metadataOffsets[rowID]
-			end := s.metadataOffsets[rowID+1]
-			size := end - start
-			if size > 0 {
-				mdBytes := s.metadataBlob[start:end]
-				var md metadata.Document
-				if err := md.UnmarshalBinary(mdBytes); err != nil {
-					return nil, fmt.Errorf("failed to unmarshal metadata for row %d: %w", rowID, err)
-				}
-				batch.Metadatas[i] = md
-			}
-		}
-
-		// Fetch Payload
-		if fetchPayloads {
-			p, err := s.payload.Read(ctx, rowID)
-			if err != nil {
-				return nil, err
-			}
-			batch.Payloads[i] = p
-		}
-	}
-
-	return batch, nil
 }
 
 // FetchInto borrows vectors while the segment is pinned. Each payload is owned.
@@ -614,29 +536,6 @@ func (s *Segment) FetchIDs(ctx context.Context, rows []uint32, dst []model.ID) e
 		dst[i] = s.ids[rowID]
 	}
 	return nil
-}
-
-// FetchVectorsInto copies vectors for the given rows into dst.
-// dst must have len >= len(rows)*dim.
-// All vectors are always valid for flat segment (no deletions at segment level).
-func (s *Segment) FetchVectorsInto(_ context.Context, rows []uint32, dim int, dst []float32) ([]bool, error) {
-	if dim != int(s.header.Dim) {
-		return nil, fmt.Errorf("dimension mismatch: got %d, expected %d", dim, s.header.Dim)
-	}
-	if len(dst) < len(rows)*dim {
-		return nil, fmt.Errorf("dst too small: need %d, got %d", len(rows)*dim, len(dst))
-	}
-
-	for i, rowID := range rows {
-		if rowID >= s.header.RowCount {
-			return nil, fmt.Errorf("rowID %d out of bounds", rowID)
-		}
-		src := s.vectors[int(rowID)*dim : int(rowID+1)*dim]
-		dstSlice := dst[i*dim : (i+1)*dim]
-		copy(dstSlice, src)
-	}
-
-	return nil, nil // All valid
 }
 
 // FetchVectorDirect returns a slice pointing directly to the mmap'd vector data.

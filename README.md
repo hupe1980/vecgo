@@ -1,14 +1,12 @@
 # Vecgo
 
-An embedded vector database for Go. Store float32 embeddings alongside typed metadata and byte payloads. Search by vector, combine a query with BM25 text rankings, or reopen a published version.
+Vecgo is an embedded vector database for Go. Search embeddings, match keywords with BM25 or combine both rankings. Filter by typed metadata and store versioned data locally, on S3 or on MinIO.
 
 [Quickstart](https://hupe1980.github.io/vecgo/getting-started/) · [Guides](https://hupe1980.github.io/vecgo/guides/) · [Examples](examples/) · [Benchmarks](benchmark_test/) · [API](https://pkg.go.dev/github.com/hupe1980/vecgo) · [Changelog](CHANGELOG.md)
 
-**Storage format 6.** [Rebuild older indexes in a fresh directory or bucket prefix](CHANGELOG.md#rebuilding-for-format-6).
-
 ## Try it
 
-Use Go 1.26 or newer. Run `go run ./examples/basic` from this checkout. To try the latest release, install it in your module and save the program below as `main.go`.
+Use Go 1.26 or newer. Run `go run ./examples/basic` from the repository root, or install Vecgo in your module and save the program below as `main.go`.
 
 ```sh
 go get github.com/hupe1980/vecgo@latest
@@ -75,31 +73,34 @@ The example uses a temporary directory and prints `original=true score=0.00 payl
 | Goal | API |
 | --- | --- |
 | Find nearby embeddings | `db.Search(ctx, vector, k)` |
-| Verify recall against every eligible vector | Add `vecgo.WithExact()` |
+| Rank every eligible vector | Add `vecgo.WithExact()` |
 | Restrict both vector and text matches | Add `vecgo.WithFilter(filter)` |
-| Combine semantic and keyword ranks | Configure `WithLexicalIndex(bm25.New(), "text")` and call [HybridSearch](examples/rag/) |
+| Match keywords without a query vector | `db.TextSearch(ctx, text, k)` |
+| Combine semantic and keyword ranks | `db.HybridSearch(ctx, vector, text, k, 60)` |
 | Return IDs and scores only | Add `vecgo.WithoutData()` |
 | Read just the payload | `db.Get(ctx, id, vecgo.PayloadField)` |
-| Fetch a page of records | `db.GetMany(ctx, ids, vecgo.MetadataField)` keeps request order and leaves missing slots nil |
+| Check which IDs exist | `db.GetMany(ctx, ids, vecgo.IDField)` uses the in-memory key index |
+| Fetch metadata by ID | `db.GetMany(ctx, ids, vecgo.MetadataField)` keeps request order and leaves missing slots nil |
 | List matching IDs | `db.Scan(ctx, vecgo.WithScanFilter(filter), vecgo.WithScanFields(vecgo.IDField))` |
 | Fetch the vector as well | Add `vecgo.WithVector()` |
 | Inspect execution | Pass `vecgo.WithStats(&stats)` and call [stats.Explain()](examples/explain/) |
 
+For [keyword and hybrid search](examples/rag/), pass `vecgo.WithLexicalIndex(bm25.New(), "text")` at each open. Vecgo rebuilds the index from live string values in that field.
+
 `MetricL2` returns squared Euclidean distance. Lower scores rank first. `MetricDot` and `MetricCosine` return similarities. Higher scores rank first. Cosine vectors must be nonzero. Exact searches break ties by ascending ID before applying k. Search returns metadata and payload by default. Callers own the returned data.
 
-Get, GetMany and Scan return full records by default. GetMany returns independent copies for repeated IDs. [Scan](examples/modern/) captures one view when iteration starts and yields records in ascending ID order.
+Get, GetMany and [Scan](examples/modern/) return full records by default. Scan captures one view at iteration start and yields records in ascending ID order.
 
 ## Store and reopen
 
-Use one writer per directory or bucket prefix. Writes are immediately visible on that handle. A size-triggered flush can publish pending work. **Check the error from `Commit` before acknowledging durability.** Closing discards unpublished changes.
+Use one writer per directory or bucket prefix. Writes are immediately visible on that handle. Automatic flushes can publish pending changes. **Check the error from `Commit` before acknowledging a write.** Close discards unpublished changes.
 
-- On `ErrPublicationUnknown`, let outstanding writes settle, then reopen and check published IDs before replaying writes.
-- Changed commits and compaction can publish versions. Read the current ID with `db.Stats().ManifestID`. [Historical handles](examples/time_travel/) are read-only.
-- Add `vecgo.WithVerification()` to Open to check a restored version, including every vector and payload. This reads all referenced objects. [Example](examples/time_travel/).
-- Versions persist by default, including records deleted later. [Preview retention and coordinate vacuum with readers](https://hupe1980.github.io/vecgo/guides/deployment/).
-- [Remote storage](examples/cloud_tiered/) supports [S3](blobstore/s3/) and [MinIO](blobstore/minio/). Each handle uses a disposable local cache.
-- `ApplyBatch` returns one ID per completed operation, zero for deletes. After a partial write on the same handle, use `batch.DiscardPrefix(len(ids))` before retrying. `BatchDelete` returns the completed count.
-- [BatchInsertDeferred](examples/bulk_load/) skips graph construction for imports. Searches scan deferred tables until flush.
+- Capture the published ID with `db.CommitVersion(ctx)`. Use `db.ListVersions(ctx, 3)` to find the newest three retained versions. [Reopen one by ID](examples/time_travel/).
+- Coordinate [retention and vacuum](https://hupe1980.github.io/vecgo/guides/deployment/) with other readers. By default, old versions retain records deleted later.
+- On `ErrPublicationUnknown`, wait for writes to settle, reopen and inspect published IDs before replaying work. [Resume a partial batch](examples/modern/) from its first unfinished operation.
+- [Remote storage](examples/cloud_tiered/) uses a disposable cache per handle. Choose an [S3](blobstore/s3/) or [MinIO](blobstore/minio/) adapter and a dedicated prefix.
+
+Vecgo uses storage format 6. [Rebuild older formats](CHANGELOG.md#rebuilding-for-format-6) in a fresh location. Add `vecgo.WithVerification()` when opening a backup to check all data in that version.
 
 ## Develop
 

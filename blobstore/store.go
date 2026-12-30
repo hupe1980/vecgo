@@ -48,14 +48,15 @@ type BlobStore interface {
 // Blob is a read-only handle to a data blob.
 type Blob interface {
 	// ReadAt reads len(p) bytes starting at offset off.
-	// Context is used for cancellation (especially important for cloud storage).
+	// Return any transfer error even when the final read fills p.
 	ReadAt(ctx context.Context, p []byte, off int64) (n int, err error)
 	io.Closer
 	// Size returns the size of the blob in bytes.
 	Size() int64
-	// ReadRange returns up to length bytes starting at off. Negative arguments
-	// are invalid. An empty range succeeds. A nonempty range starting at or
-	// past the end returns io.EOF. The caller must close the returned reader.
+	// ReadRange returns length bytes from off, clipped at the end of the blob.
+	// Negative arguments are invalid. An empty range succeeds. A nonempty
+	// range starting at or past the end returns io.EOF. Read the response
+	// through EOF and check Close for delayed errors.
 	ReadRange(ctx context.Context, off, length int64) (io.ReadCloser, error)
 }
 

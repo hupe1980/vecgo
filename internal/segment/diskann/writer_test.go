@@ -11,6 +11,7 @@ import (
 	"github.com/hupe1980/vecgo/distance"
 	"github.com/hupe1980/vecgo/internal/resource"
 	"github.com/hupe1980/vecgo/internal/searcher"
+	"github.com/hupe1980/vecgo/internal/segment"
 	"github.com/hupe1980/vecgo/metadata"
 	"github.com/hupe1980/vecgo/model"
 	"github.com/stretchr/testify/assert"
@@ -207,7 +208,7 @@ func TestMetadataPersistence(t *testing.T) {
 	defer s.Close()
 
 	// Fetch metadata
-	batch, err := s.Fetch(context.Background(), []uint32{0, 1}, []string{"metadata"})
+	batch, err := s.FetchInto(context.Background(), []uint32{0, 1}, []string{"metadata"}, segment.NewFetchArena())
 	require.NoError(t, err)
 	require.Equal(t, 2, batch.RowCount())
 

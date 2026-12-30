@@ -32,15 +32,23 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := db.Commit(ctx); err != nil {
+	version, err := db.CommitVersion(ctx)
+	if err != nil {
 		return err
 	}
-	version := db.Stats().ManifestID
 	if err := db.Delete(ctx, key); err != nil {
 		return err
 	}
 	if err := db.Commit(ctx); err != nil {
 		return err
+	}
+
+	history, err := db.ListVersions(ctx, 2)
+	if err != nil {
+		return err
+	}
+	for _, v := range history {
+		fmt.Printf("Version %d · live rows %d · segments %d\n", v.ID, v.RowCount, v.SegmentCount)
 	}
 
 	old, err := vecgo.Open(ctx, vecgo.Local(dir), vecgo.WithVersion(version), vecgo.WithVerification())
@@ -52,7 +60,7 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Version %d contains %q. Version %d has %d records.\n", version, record.Payload, db.Stats().ManifestID, db.Stats().RowCount)
+	fmt.Printf("Version %d contains %q.\n", version, record.Payload)
 
 	return nil
 }

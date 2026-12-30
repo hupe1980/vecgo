@@ -1,6 +1,6 @@
 +++
-title = "Publish and retain data"
-description = "Commit publishes inserts and deletions as a version. Use one writer per directory or bucket prefix. Retain versions for historical reads and reclaim space with Vacuum."
+title = "Versioned storage, backups and recovery"
+description = "Use one writer per Vecgo index. Commit changes, reopen a saved version, verify backups and reclaim unused files with Vacuum."
 path = "guides/deployment"
 weight = 70
 
@@ -11,37 +11,54 @@ group = "Operate"
 
 ## Coordinate storage
 
-Use a dedicated local directory or bucket prefix. Give it one writer. The application must coordinate writers, readers and cleanup across processes. A BlobStore needs atomic replacement of individual objects, read-after-write visibility and complete listings. A failed write must be finished before its object name can be reused. Use a trusted store. Checksums only detect accidental damage.
+Use a dedicated directory or bucket prefix. Your application coordinates one writer, readers and cleanup across processes. Use trusted storage. Checksums detect accidental damage.
 
-A remote handle accepts a BlobStore such as the [S3 adapter](https://github.com/hupe1980/vecgo/tree/main/blobstore/s3) or [MinIO adapter](https://github.com/hupe1980/vecgo/tree/main/blobstore/minio). Allow local scratch space for its per-open cache, including on read-only deployments. Close the handle and let outstanding reads finish to release that cache. See [the in-memory remote demo](https://github.com/hupe1980/vecgo/tree/main/examples/cloud_tiered).
+| Backend | Requirements |
+| --- | --- |
+| `vecgo.Local(dir)` | A persistent directory for the index and its retained versions. |
+| `vecgo.Remote(store)` | Atomic object replacement, immediate read-after-write visibility, immutable data files and complete listings. Allow local cache space per open handle. |
+
+For [S3](https://github.com/hupe1980/vecgo/tree/main/blobstore/s3) and [MinIO](https://github.com/hupe1980/vecgo/tree/main/blobstore/minio), set request deadlines. Preserve `Content-Range`, ETags and version headers through proxies. Both adapters send `If-Match` when the endpoint supplies an ETag. Retry a read-only open if a concurrent commit changed `CURRENT`.
+
+Test pagination before enabling vacuum. The MinIO iterator hides page counts and tokens, so Vecgo cannot detect every omitted key or stalled page. [Run the in-memory remote example](https://github.com/hupe1980/vecgo/tree/main/examples/cloud_tiered).
 
 ## Publish a version
 
-Check the error from every write. Call `db.Commit(ctx)` before reporting success. For a confirmed failure before replacing `CURRENT`, the handle retains pending rows. Retry Commit on that handle. Repeating Insert can create duplicates.
+Check every write error. Call `db.Commit(ctx)` before reporting success. Close discards pending writes. A size-triggered flush can publish them earlier.
 
-If `errors.Is(err, vecgo.ErrPublicationUnknown)` is true, a write may still be in flight. The handle blocks further changes. Close it and wait until all writes have settled. Reopen and check the published version and record IDs before replaying missing work. Close does not flush. A crash can lose unpublished data.
-
-If `CURRENT` is missing alongside index files, opening returns `ErrCorrupt`. Preserve the directory or prefix. Restore a verified backup, or rebuild from source records in a fresh location. An interrupted first publication can leave staging files that look like lost history.
-
-Reopen a read-only handle to select a newer publication. `WithVersion(id)` selects a published ID. `WithTimestamp(t)` selects the latest retained version published at or before t. The [time travel example](https://github.com/hupe1980/vecgo/tree/main/examples/time_travel) reads a record deleted by a later commit.
+| Outcome | Recovery |
+| --- | --- |
+| Confirmed failure before publication | Retry Commit on the same writer. Repeating Insert can create duplicates. |
+| `ErrPublicationUnknown` | Close the blocked writer. Wait for all writes to settle, reopen and inspect published IDs before replaying missing work. |
+| Missing `CURRENT` alongside index files | Open returns `ErrCorrupt`. Preserve the files and restore a verified backup or rebuild in a fresh location. |
 
 ## How do I resume a partial write?
 
-On the same writer, `ids, err := db.ApplyBatch(ctx, batch)` returns one slot for every completed operation. Validation errors leave the batch unapplied. A runtime error can leave a completed prefix visible, and an automatic flush can publish it.
+`ids, err := db.ApplyBatch(ctx, batch)` returns one ID per completed operation, zero for deletes. Validation errors leave the batch unapplied. A runtime error can leave a completed prefix visible.
 
-1. Save the returned insert IDs. Each deletion occupies a zero slot, including a missing ID.
-2. Check the error from `batch.DiscardPrefix(len(ids))`. The batch now contains only unfinished work. For `n, err := db.BatchDelete(ctx, keys)`, keep `keys[n:]`.
-3. Resolve the cause before retrying. For memory pressure, publish pending work first. Stop if a fresh table still cannot fit one row. [Run the example](https://github.com/hupe1980/vecgo/tree/main/examples/modern).
+1. Save the returned IDs. On the same writer, check the error from `batch.DiscardPrefix(len(ids))`. For `n, err := db.BatchDelete(ctx, keys)`, keep `keys[n:]`.
+2. Fix the cause. For memory pressure, commit pending rows. If an empty table cannot fit a row, increase the budget.
+3. Retry the suffix and commit. After a crash or uncertain publication, reconcile with stored records first. [Run the example](https://github.com/hupe1980/vecgo/tree/main/examples/modern).
 
-Use Commit to confirm publication. After a crash or an uncertain publication, reconcile with stored records before retrying. A completion count describes the writer’s live view.
-
-For inserts that must become visible together, use `BatchInsert` or `BatchInsertDeferred`. A failed group leaves no new live records but may consume IDs. If a custom text index fails to undo a change, reopen with a fresh index to rebuild text rankings from published records.
+Use `BatchInsert` or `BatchInsertDeferred` for a group that must become visible together. A failed group can consume IDs.
 
 ## Read an earlier version
 
-Save `db.Stats().ManifestID` after a successful commit to identify a published version. Compaction can also advance that number.
+`db.ListVersions(ctx, 3)` returns up to three retained versions, newest first. Each has an ID, creation time, live row count and segment count. Zero lists all. A historical reader lists from the current storage head while keeping its own read view.
+
+A limit of one skips listing older manifests. Older requests list names and read the requested manifests. Neither operation reads vectors or payloads.
+
+For replay, capture the ID at commit and reopen with `WithVersion`. The [time travel example](https://github.com/hupe1980/vecgo/tree/main/examples/time_travel) reads a record deleted by a later commit.
 
 ```go
+version, err := db.CommitVersion(ctx)
+if err != nil {
+    return err
+}
+if version == 0 {
+    return fmt.Errorf("no version has been published")
+}
+
 reader, err := vecgo.Open(ctx, vecgo.Local(dir), vecgo.WithVersion(version))
 if err != nil {
     return err
@@ -50,11 +67,13 @@ defer reader.Close()
 record, err := reader.Get(ctx, id)
 ```
 
-Historical handles reject writes, compaction and vacuum. A later deletion leaves the record visible in the retained version.
+An unchanged commit returns the current ID, or zero before the first publication. Saving an ID does not prevent vacuum from removing that version.
+
+`WithTimestamp(t)` opens the highest retained ID created at or before t. Creation precedes storage acknowledgement. Clocks can move backward. Both selectors open read-only handles and return `ErrNotFound` if no version qualifies.
 
 ## Verify a backup
 
-Pause writes and maintenance, commit, close the writer and copy the entire directory or prefix. Record the published version ID separately. Check the copy before serving it.
+Pause writes and maintenance, commit, save the version ID and close the writer. Copy the entire directory or prefix. Verify each version you need on the copy.
 
 ```go
 reader, err := vecgo.Open(ctx, vecgo.Local(backupDir),
@@ -65,13 +84,13 @@ if err != nil {
 defer reader.Close()
 ```
 
-Use `ReadOnly()` in place of `WithVersion(version)` to check the latest publication. Compare its `Stats().ManifestID` with the ID you saved. Verify each retained version you need separately. A checksum cannot detect replacement with an intact older backup.
+Use `ReadOnly()` to verify the latest publication. Compare `Stats().ManifestID` with the saved ID to catch an intact older backup.
 
-Every open checks the publication pointer, manifest, segment headers, flat data, graph IDs and payload directories. By default, graph traversal stays lazy and Vecgo checks payloads when requested. `WithVerification()` reads all referenced bytes, including deleted rows. On `ErrCorrupt`, keep the affected copy for diagnosis and restore from a known good source.
+Every open checks the pointer, manifest, segment headers, flat data, graph IDs and payload directories. Normally, graph reads are lazy and payloads are checked on demand. `WithVerification()` reads every referenced byte, including deleted rows. On `ErrCorrupt`, preserve the damaged copy and restore a known good one.
 
 ## Reclaim space
 
-Configure retention on the writer and call `db.Vacuum(ctx)` during a coordinated maintenance window. For example, `vecgo.WithRetentionPolicy(vecgo.RetentionPolicy{KeepVersions: 3})` retains the newest three publications, including the current one. Compaction publications count. With a duration as well, a version survives if either rule keeps it. The zero policy keeps all history.
+Configure `WithRetentionPolicy` on the writer. The zero policy keeps all history. A count of three keeps the latest three publications, including compactions. If you also set a duration, either rule can keep a version. The current version always survives.
 
 ### What would vacuum remove?
 
@@ -93,6 +112,6 @@ for _, file := range plan.Files {
 }
 ```
 
-Preview reads the latest published inventory even on a historical handle. It checks manifest structure and file listings. It does not read every vector or verify every payload. `Vacuum` recomputes the plan using the writer’s policy. If deletion is interrupted, resolve the storage error and rerun vacuum.
+Preview checks the latest inventory, including file references and deletion history. It skips data reads. `db.Vacuum(ctx)` recomputes the plan using the writer’s policy. If deletion stops, fix the storage error and rerun vacuum.
 
-Vacuum keeps files used by scans and in-flight record fetches on the same handle. A later vacuum can reclaim them. Before removing versions used by other handles, close those readers and let their outstanding reads finish. Physical removal may require compaction followed by vacuum. Keep an independent backup.
+Vacuum protects in-flight reads on its own handle. Close other readers and let their reads finish before removing versions they need. Reclaiming deleted data can require compaction followed by vacuum.

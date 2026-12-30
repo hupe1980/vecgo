@@ -27,11 +27,9 @@ type Searcher struct {
 	// IOBuffer is a reusable buffer for disk I/O (DiskANN).
 	IOBuffer []byte
 
-	// ScratchResults is a reusable buffer for collecting intermediate results (e.g. DiskANN beam search).
-	ScratchResults []PriorityQueueItem
-
-	// CandidateHeap is a reusable heap for model.Candidate (used by flat search).
-	Heap *CandidateHeap
+	// Heap collects winners. Shortlist isolates estimates from a single segment.
+	Heap      *CandidateHeap
+	Shortlist CandidateHeap
 
 	// Scores holds an SQ8 batch or a PQ distance table.
 	Scores []float32
@@ -56,16 +54,13 @@ type Searcher struct {
 }
 
 // FilterGateStats tracks filter effectiveness during HNSW traversal.
-// Used for query feedback and adaptive traversal decisions.
 type FilterGateStats struct {
 	// NodesVisited is the total number of graph nodes visited.
 	NodesVisited int
 	// NodesPassedFilter is the count of nodes that passed the filter.
 	NodesPassedFilter int
-	// NodesRejectedByFilter is the count rejected by filter (before distance).
+	// NodesRejectedByFilter is the count rejected by filter.
 	NodesRejectedByFilter int
-	// ExpansionsSkipped is the count of graph expansions skipped due to filter gating.
-	ExpansionsSkipped int
 	// DistanceComputations is the number of distance computations performed.
 	DistanceComputations int
 	// DistanceShortCircuits is the count of distance computations short-circuited.
@@ -74,64 +69,13 @@ type FilterGateStats struct {
 	CandidatesEvaluated int
 	// BruteForceSegments is the number of segments searched with brute-force.
 	BruteForceSegments int
+	GraphFallbacks     int
 	// HNSWSegments is the number of segments searched with HNSW.
 	HNSWSegments int
 	// FilterTimeNanos is the cumulative time spent on filter evaluation.
 	FilterTimeNanos int64
 	// SearchTimeNanos is the cumulative time spent on search (distance computation + heap operations).
 	SearchTimeNanos int64
-}
-
-// Reset clears the filter gate stats.
-func (f *FilterGateStats) Reset() {
-	f.NodesVisited = 0
-	f.NodesPassedFilter = 0
-	f.NodesRejectedByFilter = 0
-	f.ExpansionsSkipped = 0
-	f.DistanceComputations = 0
-	f.DistanceShortCircuits = 0
-	f.CandidatesEvaluated = 0
-	f.BruteForceSegments = 0
-	f.HNSWSegments = 0
-	f.FilterTimeNanos = 0
-	f.SearchTimeNanos = 0
-}
-
-// Add aggregates stats from another FilterGateStats instance.
-// Used to merge stats from parallel searchers.
-func (f *FilterGateStats) Add(other *FilterGateStats) {
-	f.NodesVisited += other.NodesVisited
-	f.NodesPassedFilter += other.NodesPassedFilter
-	f.NodesRejectedByFilter += other.NodesRejectedByFilter
-	f.ExpansionsSkipped += other.ExpansionsSkipped
-	f.DistanceComputations += other.DistanceComputations
-	f.DistanceShortCircuits += other.DistanceShortCircuits
-	f.CandidatesEvaluated += other.CandidatesEvaluated
-	f.BruteForceSegments += other.BruteForceSegments
-	f.HNSWSegments += other.HNSWSegments
-	f.FilterTimeNanos += other.FilterTimeNanos
-	f.SearchTimeNanos += other.SearchTimeNanos
-}
-
-// FilterPassRate returns the filter pass rate (0.0-1.0).
-func (f *FilterGateStats) FilterPassRate() float64 {
-	if f.NodesVisited == 0 {
-		return 1.0
-	}
-	return float64(f.NodesPassedFilter) / float64(f.NodesVisited)
-}
-
-// FilterIsSelective returns true if the filter is selective enough to benefit
-// from predicate-aware traversal. After warmup (100 visits), if >50% of nodes
-// pass the filter, predicate checking is a pessimization.
-// Used for adaptive mode switching (like Snowflake/DuckDB/ClickHouse).
-func (s *Searcher) FilterIsSelective() bool {
-	// During warmup, assume filter is selective (conservative)
-	if s.FilterGateStats.NodesVisited < 100 {
-		return true
-	}
-	// Filter is selective if <50% of nodes pass
-	return s.FilterGateStats.FilterPassRate() < 0.5
 }
 
 var searcherPool = sync.Pool{
@@ -152,7 +96,6 @@ func NewSearcher(visitedCap, queueCap int) *Searcher {
 		Visited:           NewVisitedSet(visitedCap),
 		Candidates:        NewPriorityQueueWithCapacity(true, pqCap),  // MaxHeap for results
 		ScratchCandidates: NewPriorityQueueWithCapacity(false, pqCap), // MinHeap for exploration
-		ScratchResults:    make([]PriorityQueueItem, 0, queueCap),
 		Heap:              NewCandidateHeap(queueCap, false),
 		Scores:            make([]float32, 256),
 		// IOBuffer for DiskANN PQ/INT4/SignNorm code reads (256 bytes covers most quantization formats)
@@ -180,8 +123,8 @@ func (s *Searcher) Reset() {
 	s.Visited.Reset()
 	s.Candidates.Reset()
 	s.ScratchCandidates.Reset()
-	s.ScratchResults = s.ScratchResults[:0]
 	s.Heap.Reset(false)
+	s.Shortlist.Reset(false)
 
 	// Reset all slice buffers to zero length (preserving capacity)
 	clear(s.Results)
@@ -191,5 +134,5 @@ func (s *Searcher) Reset() {
 	s.ScratchIDs = s.ScratchIDs[:0]
 
 	s.OpsPerformed = 0
-	s.FilterGateStats.Reset()
+	s.FilterGateStats = FilterGateStats{}
 }

@@ -1,15 +1,12 @@
 package cache
 
 import (
+	"container/list"
 	"context"
-	"fmt"
 	"os"
-	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 
-	"github.com/hupe1980/vecgo/model"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -27,36 +24,27 @@ type DiskCacheConfig struct {
 // DiskBlockCache implements BlockCache backed by the local filesystem.
 // It maintains an in-memory LRU index of the files on disk.
 type DiskBlockCache struct {
-	mu          sync.Mutex
-	rootDir     string
-	maxSize     int64
-	currentSize int64
-
-	// writeSem limits concurrent background writes to prevent goroutine explosion.
-	writeSem *semaphore.Weighted
-
-	// Index
-	items   map[CacheKey]*lruEntry
-	lruHead *lruEntry
-	lruTail *lruEntry
-	wg      sync.WaitGroup
-	closed  bool
-	pending map[CacheKey]*bool
-
-	// Stats
-	hits   atomic.Int64
-	misses atomic.Int64
+	mu                   sync.Mutex
+	rootDir              string
+	maxSize, currentSize int64
+	items                map[CacheKey]*list.Element
+	lru                  list.List
+	pending              map[CacheKey]*diskBlock
+	writeSem             *semaphore.Weighted
+	wg                   sync.WaitGroup
+	closed               bool
+	hits, misses         atomic.Int64
 }
 
-type lruEntry struct {
-	key        CacheKey
-	size       int64
-	filePath   string
-	next, prev *lruEntry
+type diskBlock struct {
+	key  CacheKey
+	path string
+	size int64
 }
 
 // NewDiskBlockCache creates a new disk-backed block cache.
-// It scans the directory to rebuild the index on startup before returning.
+// The engine owns a disposable directory and removes it after Close.
+// An earlier handle’s scratch files never participate in a new index.
 func NewDiskBlockCache(config DiskCacheConfig) (*DiskBlockCache, error) {
 	if err := os.MkdirAll(config.RootDir, 0755); err != nil {
 		return nil, err
@@ -70,190 +58,119 @@ func NewDiskBlockCache(config DiskCacheConfig) (*DiskBlockCache, error) {
 	c := &DiskBlockCache{
 		rootDir:  config.RootDir,
 		maxSize:  config.MaxSizeBytes,
-		items:    make(map[CacheKey]*lruEntry),
-		pending:  make(map[CacheKey]*bool),
+		items:    make(map[CacheKey]*list.Element),
+		pending:  make(map[CacheKey]*diskBlock),
 		writeSem: semaphore.NewWeighted(maxWrites),
 	}
-
-	c.scanExistingFiles()
 
 	return c, nil
 }
 
-func (c *DiskBlockCache) scanExistingFiles() {
-	_ = filepath.Walk(c.rootDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return nil //nolint:nilerr // intentionally ignore walk errors to continue scanning
-		}
-		if info.IsDir() {
-			return nil
-		}
-
-		// Parse filepath to Key
-		key, ok := c.parsePathToKey(path)
-		if !ok {
-			return nil
-		}
-
-		c.addToLRU(key, path, info.Size())
-		return nil
-	})
-}
-
-// encodeKeyToRelPath creates a relative path string from a key.
-// Format: <Path>/<Kind>-<SegmentID>-<Offset>.blk
-// The <Path> part is preserved as directory structure.
-func (c *DiskBlockCache) encodeKeyToRelPath(key CacheKey) string {
-	fileName := fmt.Sprintf("%d-%d-%d.blk", key.Kind, key.SegmentID, key.Offset)
-	if key.Path != "" {
-		return filepath.Join(key.Path, fileName)
-	}
-	return filepath.Join("_misc", fileName)
-}
-
-func (c *DiskBlockCache) parsePathToKey(absPath string) (CacheKey, bool) {
-	relPath, err := filepath.Rel(c.rootDir, absPath)
-	if err != nil {
-		return CacheKey{}, false
-	}
-
-	dir, file := filepath.Split(relPath)
-	// dir might be "path/to/file/"
-	// file is "kind-seg-off.blk"
-
-	var k CacheKey
-	var kind int
-	var segID model.SegmentID
-	var off uint64
-
-	n, err := fmt.Sscanf(file, "%d-%d-%d.blk", &kind, &segID, &off)
-	if err != nil || n != 3 {
-		return CacheKey{}, false
-	}
-
-	k.Kind = CacheKind(kind)
-	k.SegmentID = segID
-	k.Offset = off
-
-	// Reconstruct Path from dir
-	if dir != "" {
-		// remove trailing slash provided by Split
-		dir = strings.TrimSuffix(dir, string(filepath.Separator))
-		if dir == "_misc" {
-			k.Path = ""
-		} else {
-			k.Path = dir
-		}
-	}
-
-	return k, true
-}
-
-func (c *DiskBlockCache) Get(ctx context.Context, key CacheKey) ([]byte, bool) {
+func (c *DiskBlockCache) Get(_ context.Context, key CacheKey) ([]byte, bool) {
 	c.mu.Lock()
-	ent, ok := c.items[key]
-	if ok {
-		c.moveToFront(ent)
-	}
-	c.mu.Unlock()
-
-	if !ok {
+	el := c.items[key]
+	if el == nil {
+		c.mu.Unlock()
 		c.misses.Add(1)
 		return nil, false
 	}
+	c.lru.MoveToFront(el)
+	block := el.Value.(diskBlock)
+	c.mu.Unlock()
 
-	data, err := os.ReadFile(ent.filePath)
-	if err != nil {
-		// File missing? Remove from index
-		c.mu.Lock()
-		if c.items[key] == ent {
-			c.removeEntry(ent)
+	// Eviction can race with the read. Require the same entry even if a
+	// later temporary file happens to reuse the removed file's name.
+	data, err := os.ReadFile(block.path)
+	c.mu.Lock()
+	current := c.items[key] == el
+	if !current || err != nil || int64(len(data)) != block.size {
+		if current {
+			c.remove(el)
 		}
 		c.mu.Unlock()
 		c.misses.Add(1)
 		return nil, false
 	}
+	c.mu.Unlock()
 	c.hits.Add(1)
 	return data, true
 }
 
-func (c *DiskBlockCache) Set(ctx context.Context, key CacheKey, b []byte) {
+func (c *DiskBlockCache) Set(_ context.Context, key CacheKey, b []byte) {
 	c.mu.Lock()
-
 	defer c.mu.Unlock()
-	size := int64(len(b))
-	if c.closed || size > c.maxSize || c.pending[key] != nil {
+	if c.closed || len(b) == 0 || int64(len(b)) > c.maxSize || c.pending[key] != nil {
 		return
 	}
-	if ent := c.items[key]; ent != nil {
-		c.moveToFront(ent)
+	if el := c.items[key]; el != nil {
+		c.lru.MoveToFront(el)
 		return
 	}
 	if !c.writeSem.TryAcquire(1) {
 		return
 	}
-	// Invalidation can cancel an in-flight write before the final rename.
-	var cancelled bool
-	c.pending[key] = &cancelled
-	absPath := filepath.Join(c.rootDir, c.encodeKeyToRelPath(key))
-	c.wg.Add(1)
-	go func() {
-		defer c.wg.Done()
+	w := &diskBlock{key: key, size: int64(len(b))}
+	c.pending[key] = w
+	c.wg.Go(func() {
 		defer c.writeSem.Release(1)
-		defer func() {
-			c.mu.Lock()
-			if !cancelled {
-				delete(c.pending, key)
+		path, err := writeBlock(c.rootDir, b)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		// Invalidation can retire a pending write and allow a new one.
+		if c.pending[key] != w {
+			if err == nil {
+				_ = os.Remove(path)
 			}
-			c.mu.Unlock()
-		}()
-
-		// Create dir if needed
-		if err := os.MkdirAll(filepath.Dir(absPath), 0755); err != nil {
 			return
 		}
-
-		tmpFile, err := os.CreateTemp(filepath.Dir(absPath), "tmp-blk-*")
+		delete(c.pending, key)
 		if err != nil {
 			return
 		}
-		tmpName := tmpFile.Name()
-
-		defer func() { _ = os.Remove(tmpName) }()
-		if _, err := tmpFile.Write(b); err != nil {
-			_ = tmpFile.Close() // Intentionally ignore: cleanup path
-			return
+		w.path = path
+		for c.currentSize > c.maxSize-w.size {
+			c.remove(c.lru.Back())
 		}
-		if err := tmpFile.Close(); err != nil {
-			return
-		}
-
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if cancelled || os.Rename(tmpName, absPath) != nil {
-			return
-		}
-		for c.currentSize+size > c.maxSize && c.lruTail != nil {
-			c.evictOne()
-		}
-		c.addToLRU(key, absPath, size)
-	}()
+		c.items[key] = c.lru.PushFront(*w)
+		c.currentSize += w.size
+	})
 }
 
-func (c *DiskBlockCache) Invalidate(predicate func(key CacheKey) bool) {
+// The in-memory index publishes a file only after the write and close succeed.
+func writeBlock(dir string, data []byte) (string, error) {
+	f, err := os.CreateTemp(dir, "block-*")
+	if err != nil {
+		return "", err
+	}
+	_, err = f.Write(data)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
+}
+
+func (c *DiskBlockCache) remove(el *list.Element) {
+	block := c.lru.Remove(el).(diskBlock)
+	delete(c.items, block.key)
+	c.currentSize -= block.size
+	_ = os.Remove(block.path)
+}
+
+func (c *DiskBlockCache) Invalidate(predicate func(CacheKey) bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	for k, cancelled := range c.pending {
-		if predicate(k) {
-			*cancelled = true
-			delete(c.pending, k)
+	for key := range c.pending {
+		if predicate(key) {
+			delete(c.pending, key)
 		}
 	}
-	for k, ent := range c.items {
-		if predicate(k) {
-			_ = os.Remove(ent.filePath)
-			c.removeEntry(ent)
+	for key, el := range c.items {
+		if predicate(key) {
+			c.remove(el)
 		}
 	}
 }
@@ -269,80 +186,4 @@ func (c *DiskBlockCache) Close() error {
 
 func (c *DiskBlockCache) Stats() (hits, misses int64) {
 	return c.hits.Load(), c.misses.Load()
-}
-
-// Internal LRU helpers (must hold lock)
-
-func (c *DiskBlockCache) addToLRU(key CacheKey, path string, size int64) {
-	ent := &lruEntry{
-		key:      key,
-		filePath: path,
-		size:     size,
-	}
-	c.items[key] = ent
-	c.currentSize += size
-
-	// Push Front
-	if c.lruHead == nil {
-		c.lruHead = ent
-		c.lruTail = ent
-	} else {
-		ent.next = c.lruHead
-		c.lruHead.prev = ent
-		c.lruHead = ent
-	}
-}
-
-func (c *DiskBlockCache) moveToFront(ent *lruEntry) {
-	if c.lruHead == ent {
-		return
-	}
-
-	// Detach
-	if ent.prev != nil {
-		ent.prev.next = ent.next
-	}
-	if ent.next != nil {
-		ent.next.prev = ent.prev
-	}
-	if c.lruTail == ent {
-		c.lruTail = ent.prev
-	}
-
-	// Attach Front
-	ent.next = c.lruHead
-	ent.prev = nil
-	if c.lruHead != nil {
-		c.lruHead.prev = ent
-	}
-	c.lruHead = ent
-	if c.lruTail == nil {
-		c.lruTail = ent
-	}
-}
-
-func (c *DiskBlockCache) removeEntry(ent *lruEntry) {
-	if ent.prev != nil {
-		ent.prev.next = ent.next
-	} else {
-		c.lruHead = ent.next
-	}
-
-	if ent.next != nil {
-		ent.next.prev = ent.prev
-	} else {
-		c.lruTail = ent.prev
-	}
-
-	delete(c.items, ent.key)
-	c.currentSize -= ent.size
-}
-
-func (c *DiskBlockCache) evictOne() {
-	if c.lruTail == nil {
-		return
-	}
-	// Delete file
-	_ = os.Remove(c.lruTail.filePath) // ignore error
-	c.removeEntry(c.lruTail)
 }

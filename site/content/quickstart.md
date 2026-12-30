@@ -1,6 +1,6 @@
 +++
-title = "Vector search in Go"
-description = "Store a product in a local vector database, publish it, and search by color and embedding. You need Go 1.26 or newer. The example runs without a server or API key."
+title = "Build a local vector search in Go"
+description = "Store an embedding, commit it to disk and search by color and similarity. This Go 1.26 example runs locally without a server or API key."
 path = "getting-started"
 weight = 10
 aliases = ["docs"]
@@ -18,7 +18,7 @@ cd vecgo
 go run ./examples/basic
 ```
 
-The program creates and removes a temporary directory. It prints this line.
+The example uses a temporary directory and prints the matching record.
 
 ```text
 original=true score=0.00 payload=shoe
@@ -94,4 +94,4 @@ func run(ctx context.Context) error {
 
 ## Keep your index
 
-Replace the temporary directory and its cleanup with a persistent path. Create sets the dimension and metric. Reopen an existing index with `vecgo.Open(ctx, vecgo.Local(dir))`. The first changed commit creates the first readable version. Close discards anything still pending.
+Use a persistent directory and remove the cleanup call. Reopen with `vecgo.Open(ctx, vecgo.Local(dir))` to load the stored dimension and metric. [Commit before closing](@/deployment.md#publish-a-version) to keep pending writes.

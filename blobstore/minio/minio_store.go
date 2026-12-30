@@ -3,6 +3,8 @@ package minio
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"sort"
 	"strings"
@@ -38,7 +40,6 @@ func (s *Store) key(name string) string {
 func (s *Store) Open(ctx context.Context, name string) (blobstore.Blob, error) {
 	key := s.key(name)
 
-	// Get object info to verify existence and get size
 	info, err := s.client.StatObject(ctx, s.bucket, key, minio.StatObjectOptions{})
 	if err != nil {
 		errResp := minio.ToErrorResponse(err)
@@ -48,12 +49,27 @@ func (s *Store) Open(ctx context.Context, name string) (blobstore.Blob, error) {
 		return nil, err
 	}
 
+	if info.Size < 0 {
+		return nil, fmt.Errorf("invalid object size for %q", key)
+	}
+	id := remote.Identity{ETag: info.ETag, Version: info.VersionID}
 	return &remote.Blob{Length: info.Size, Fetch: func(ctx context.Context, start, end int64) (io.ReadCloser, error) {
 		opts := minio.GetObjectOptions{}
+		if id.ETag != "" {
+			if err := opts.SetMatchETag(id.ETag); err != nil {
+				return nil, err
+			}
+		}
 		if err := opts.SetRange(start, end); err != nil {
 			return nil, err
 		}
-		return s.client.GetObject(ctx, s.bucket, key, opts)
+		// Core exposes the response headers and the underlying stream.
+		body, part, header, err := (minio.Core{Client: s.client}).GetObject(ctx, s.bucket, key, opts)
+		if err != nil {
+			return nil, err
+		}
+		actual := remote.Identity{ETag: part.ETag, Version: part.VersionID}
+		return id.CheckRange(body, actual, header.Get("Content-Range"), part.Size, start, end, info.Size)
 	}}, nil
 }
 
@@ -92,14 +108,19 @@ func (s *Store) List(ctx context.Context, prefix string) ([]string, error) {
 	fullPrefix := s.key(prefix)
 
 	var names []string
-	for obj := range s.client.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{
+	seen := make(map[string]bool)
+	for obj := range s.client.ListObjectsIter(ctx, s.bucket, minio.ListObjectsOptions{
 		Prefix:    fullPrefix,
-		Recursive: true,
+		Recursive: true, FetchOwner: new(false),
 	}) {
 		if obj.Err != nil {
 			return nil, obj.Err
 		}
-		if name, ok := strings.CutPrefix(obj.Key, s.prefix); ok && name != "" && strings.HasPrefix(name, prefix) {
+		if obj.Key == "" || !strings.HasPrefix(obj.Key, fullPrefix) || seen[obj.Key] {
+			return nil, errors.New("minio: incomplete listing, missing, unexpected or duplicate object key")
+		}
+		seen[obj.Key] = true
+		if name := strings.TrimPrefix(obj.Key, s.prefix); name != "" {
 			names = append(names, name)
 		}
 	}

@@ -10,6 +10,7 @@ import (
 
 var (
 	ErrPublicationUnknown = manifest.ErrPublicationUnknown
+	ErrLexicalUnavailable = errors.New("lexical index unavailable, reopen with a fresh index")
 	// ErrClosed is returned when an operation is attempted on a closed engine or segment.
 	ErrClosed = errors.New("engine closed")
 

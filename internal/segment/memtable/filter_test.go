@@ -66,3 +66,11 @@ func TestSearchCombinesRowAndDocumentFilters(t *testing.T) {
 		require.Equal(t, expected, sr.Heap.Pop().RowID)
 	}
 }
+
+func TestScanBudget(t *testing.T) {
+	// Both sides of the crossover, including a wider refinement pool.
+	for _, tc := range []struct{ k, rows int }{{10, 12800}, {400, 32000}} {
+		require.True(t, PreferScan(uint32(tc.rows), tc.k))
+		require.False(t, PreferScan(uint32(tc.rows+1), tc.k))
+	}
+}

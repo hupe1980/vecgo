@@ -8,6 +8,9 @@ import (
 
 	"github.com/hupe1980/vecgo/blobstore"
 	"github.com/hupe1980/vecgo/distance"
+	"github.com/hupe1980/vecgo/internal/hash"
+	"github.com/hupe1980/vecgo/internal/manifest"
+	"github.com/hupe1980/vecgo/internal/segment/flat"
 	"github.com/hupe1980/vecgo/model"
 	"github.com/stretchr/testify/require"
 )
@@ -185,6 +188,7 @@ func (s timeoutStore) Put(ctx context.Context, key string, b []byte) error {
 	}
 	return s.BlobStore.Put(ctx, key, b)
 }
+
 func TestPublicationTimeout(t *testing.T) {
 	for _, key := range []string{"CURRENT", "MANIFEST-000001.bin", "segment_1.bin", "segment_1.payload"} {
 		t.Run(key, func(t *testing.T) {
@@ -232,4 +236,124 @@ func TestGraphSettings(t *testing.T) {
 	defer db.Close()
 	_, err = db.Insert(ctx, []float32{1, 2}, nil, nil)
 	require.ErrorIs(t, err, ErrBackpressure)
+}
+
+func TestInventoryConflict(t *testing.T) {
+	ctx := t.Context()
+	for _, change := range []string{"payload", "keys", "delete", "current"} {
+		t.Run(change, func(t *testing.T) {
+			e, s := retainedFixture(t)
+			id := uint64(2)
+			if change == "current" {
+				id = 4
+			}
+			m, err := manifest.NewStore(s).LoadVersion(ctx, id)
+			require.NoError(t, err)
+			seg := &m.Segments[0]
+			switch change {
+			case "payload":
+				b, err := s.Open(ctx, seg.Path)
+				require.NoError(t, err)
+				seg.HasPayload, seg.Size, seg.DirectoryCRC = false, b.Size(), 0
+				require.NoError(t, b.Close())
+			case "keys":
+				seg.HeaderCRC++
+			case "current":
+				m.MaxID++
+			case "delete":
+				old, err := manifest.NewStore(s).LoadVersion(ctx, 1)
+				require.NoError(t, err)
+				old.Segments[0].Deleted = []uint32{1}
+				replaceManifest(t, s, old)
+			}
+			replaceManifest(t, s, m)
+			before, err := s.List(ctx, "")
+			require.NoError(t, err)
+			preview, err := e.PreviewVacuum(ctx, RetentionPolicy{KeepVersions: 1})
+			require.ErrorIs(t, err, ErrCorrupt)
+			require.Empty(t, preview.Files)
+			require.ErrorIs(t, e.Vacuum(ctx), ErrCorrupt)
+			after, err := s.List(ctx, "")
+			require.NoError(t, err)
+			require.ElementsMatch(t, before, after)
+		})
+	}
+}
+
+type combinedDelete struct {
+	blobstore.BlobStore
+	failure error
+}
+
+func (s *combinedDelete) Delete(ctx context.Context, key string) error {
+	if key == "segment_1.bin" && s.failure != nil {
+		return errors.Join(blobstore.ErrNotFound, s.failure)
+	}
+	return s.BlobStore.Delete(ctx, key)
+}
+
+func TestVacuumDeleteFailure(t *testing.T) {
+	ctx := t.Context()
+	e, s := retainedFixture(t)
+	require.NoError(t, e.Close())
+	d := &combinedDelete{s, errors.New("delete response lost")}
+	db, err := OpenRemote(ctx, d, WithRetentionPolicy(RetentionPolicy{KeepVersions: 1}))
+	require.NoError(t, err)
+	defer db.Close()
+	require.ErrorIs(t, db.Vacuum(ctx), d.failure)
+	d.failure = nil
+	require.NoError(t, db.Vacuum(ctx))
+	names, err := s.List(ctx, "segment_")
+	require.NoError(t, err)
+	require.NotContains(t, names, "segment_1.bin")
+}
+
+func TestVacuumSharedPayloadConflict(t *testing.T) {
+	ctx := t.Context()
+	s := blobstore.NewMemoryStore()
+	db, err := OpenRemote(ctx, s, WithDimension(1), WithMetric(distance.MetricL2))
+	require.NoError(t, err)
+	ids, err := db.BatchInsert(ctx, [][]float32{{1}, {2}}, nil, [][]byte{[]byte("one"), []byte("two")})
+	require.NoError(t, err)
+	require.NoError(t, db.Commit(ctx))
+	require.NoError(t, db.Delete(ctx, ids[0]))
+	require.NoError(t, db.Commit(ctx))
+	require.NoError(t, db.Close())
+	// Each manifest alone passes its checksum. Only the pair reveals the conflict.
+	m, err := manifest.NewStore(s).Load(ctx)
+	require.NoError(t, err)
+	seg := &m.Segments[0]
+	b, err := s.Open(ctx, seg.Path)
+	require.NoError(t, err)
+	seg.HasPayload, seg.Size, seg.DirectoryCRC = false, b.Size(), 0
+	require.NoError(t, b.Close())
+	replaceManifest(t, s, m)
+	_, err = OpenRemote(ctx, s, WithVerification())
+	require.ErrorIs(t, err, ErrCorrupt)
+	// Simulate older files whose headers did not record payload presence.
+	data := make([]byte, seg.Size)
+	b, err = s.Open(ctx, seg.Path)
+	require.NoError(t, err)
+	_, err = b.ReadAt(ctx, data, 0)
+	require.NoError(t, err)
+	require.NoError(t, b.Close())
+	header, err := flat.DecodeHeader(data)
+	require.NoError(t, err)
+	header.PayloadMode = 0
+	copy(data, header.Encode())
+	require.NoError(t, s.Put(ctx, seg.Path, data))
+	seg.HeaderCRC = hash.CRC32C(data[:flat.HeaderSize])
+	replaceManifest(t, s, m)
+	old, err := manifest.NewStore(s).LoadVersion(ctx, 1)
+	require.NoError(t, err)
+	old.Segments[0].HeaderCRC = seg.HeaderCRC
+	replaceManifest(t, s, old)
+	db, err = OpenRemote(ctx, s, WithRetentionPolicy(RetentionPolicy{KeepVersions: 1}))
+	require.NoError(t, err)
+	defer db.Close()
+	require.ErrorIs(t, db.Vacuum(ctx), ErrCorrupt)
+	names, err := s.List(ctx, "")
+	require.NoError(t, err)
+	require.Contains(t, names, "segment_1.payload")
+	require.Contains(t, names, "MANIFEST-000001.bin")
 }

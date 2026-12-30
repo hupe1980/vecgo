@@ -9,7 +9,7 @@ import (
 	"github.com/hupe1980/vecgo/model"
 )
 
-// Column name constants for Fetch operations.
+// Column names for FetchInto.
 const (
 	ColVector   = "vector"
 	ColMetadata = "metadata"
@@ -27,16 +27,7 @@ const (
 	AccessDontNeed
 )
 
-// RecordBatch represents a batch of columnar data fetched from a segment.
-type RecordBatch interface {
-	RowCount() int
-	ID(i int) model.ID
-	Vector(i int) []float32
-	Metadata(i int) metadata.Document
-	Payload(i int) []byte
-}
-
-// SimpleRecordBatch is a basic implementation of RecordBatch.
+// SimpleRecordBatch lends selected columns from the fetch arena.
 type SimpleRecordBatch struct {
 	IDs       []model.ID
 	Vectors   [][]float32
@@ -96,9 +87,6 @@ type Segment interface {
 	// Results are appended to dst.
 	Rerank(ctx context.Context, q []float32, cands []model.Candidate, dst []model.Candidate) ([]model.Candidate, error)
 
-	// Fetch resolves RowIDs to payload columns.
-	Fetch(ctx context.Context, rows []uint32, cols []string) (RecordBatch, error)
-
 	// FetchInto lends the batch, vectors and metadata until the next reset.
 	// Each requested nonempty payload has its own backing array and may be
 	// transferred to one caller. An empty body is nil.
@@ -107,22 +95,6 @@ type Segment interface {
 	// FetchIDs resolves RowIDs to IDs.
 	// Results are written to dst.
 	FetchIDs(ctx context.Context, rows []uint32, dst []model.ID) error
-
-	// FetchVectorsInto copies vectors for the given rows into dst.
-	// dst must have len >= len(rows)*dim.
-	// Returns a bitmap indicating which slots in dst contain valid vectors
-	// (some rows may be missing/deleted). Use bit i to check if dst[i*dim:(i+1)*dim] is valid.
-	// Returns nil bitmap if all vectors are valid.
-	FetchVectorsInto(ctx context.Context, rows []uint32, dim int, dst []float32) (validMask []bool, err error)
-
-	// FetchVectorDirect returns a slice pointing directly to the segment's internal storage
-	// for the given rowID. This is zero-copy and very fast, but the returned slice:
-	// - Must NOT be modified
-	// - Is only valid while the segment is open
-	// - May point to mmap'd memory
-	// Returns nil if the row doesn't exist or the segment doesn't support direct access.
-	// Use this for read-only operations like distance computation.
-	FetchVectorDirect(rowID uint32) []float32
 
 	// Iterate iterates over all vectors in the segment.
 	// The context is used for cancellation during long iterations.

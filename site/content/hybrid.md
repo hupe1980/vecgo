@@ -1,45 +1,72 @@
 +++
-title = "Combine vector search with BM25"
-description = "HybridSearch combines semantic similarity with keyword relevance. Vecgo filters both rankings before reciprocal rank fusion, so an excluded keyword hit cannot take a result slot."
+title = "Keyword and hybrid search with BM25 in Go"
+description = "Use TextSearch for BM25 keyword matches or HybridSearch for keywords and embeddings. Both support metadata filters before ranking."
 path = "guides/hybrid"
 weight = 40
 
 [extra]
-nav = "Hybrid search"
+nav = "Text and hybrid"
 group = "Search"
 +++
 
-## Index a text field
+## Can I search without a query embedding?
 
-Configure the index when opening the database. Import `github.com/hupe1980/vecgo/lexical/bm25` and supply a fresh BM25 instance per handle. Store the searchable text in the configured string field. On reopen, Vecgo rebuilds the text index from live metadata. It skips fetching vectors and payloads for this step.
+Yes. `TextSearch` takes a string. Each stored record still needs a vector.
+
+| Method | Query input | Result order |
+| --- | --- | --- |
+| `Search` | Vector | [Index metric](@/records.md) |
+| `TextSearch` | Text | Highest keyword score first |
+| `HybridSearch` | Vector and text | Highest fused rank score first |
+
+Import `github.com/hupe1980/vecgo/lexical/bm25` and select a string field at open. Supply a fresh index for each handle. Opening a published version rebuilds BM25 from its live metadata.
 
 ```go
 db, err := vecgo.Open(ctx, vecgo.Local(dir),
     vecgo.Create(2, vecgo.MetricCosine),
     vecgo.WithLexicalIndex(bm25.New(), "text"),
 )
+if err != nil {
+    return err
+}
+defer db.Close()
 ```
 
-Check the open error before writing. Insert records with a nonempty `text` string and a `collection` value, then query with a two-dimensional embedding.
+With records containing `text` and `collection`, restrict both searches to the same collection.
 
 ```go
-collection := metadata.NewFilterSet(metadata.Filter{
+history := metadata.NewFilterSet(metadata.Filter{
     Key: "collection", Operator: metadata.OpEqual, Value: metadata.String("history"),
 })
-query := []float32{1, 0}
-hits, err := db.HybridSearch(ctx, query, "moon", 10, 60, vecgo.WithFilter(collection))
+keywords, err := db.TextSearch(ctx, "moon", 10, vecgo.WithFilter(history))
+if err != nil {
+    return err
+}
+combined, err := db.HybridSearch(ctx, []float32{1, 0}, "moon", 10, 60, vecgo.WithFilter(history))
+if err != nil {
+    return err
+}
+fmt.Println(len(keywords), len(combined))
 ```
+
+Run `go run ./examples/rag` from the repository root for the [complete example](https://github.com/hupe1980/vecgo/tree/main/examples/rag).
+
+## What matches a keyword?
+
+BM25 lowercases tokens and splits on Unicode whitespace. Punctuation stays attached. `SKU-42` matches `sku-42` but misses `sku-42,`. Any matching token can qualify. Repeating a query term increases its weight. Blank fields contribute no terms or length.
+
+Higher BM25 scores rank first. The filter controls eligibility. Term statistics still cover the whole indexed corpus. Use a metadata equality filter for an exact field value.
 
 ## How does fusion score a hit?
 
-Vecgo snapshots the filter once for both rankings. Each source contributes up to `max(50, 2*k)` eligible records. BM25 lowercases text and splits it on whitespace. Punctuation stays attached.
+Each source contributes up to `max(50, 2*k)` eligible results. A record can appear on either list. Reciprocal rank fusion adds `1 / (rrfK + rank)` for each appearance. Ranks start at 1. With `rrfK = 60`, a record ranked second by vector and first by BM25 gets `1/62 + 1/61`, about 0.0325. A first place in only one list earns about 0.0164.
 
-Reciprocal rank fusion adds `1 / (rrfK + rank)` for each list containing the record. Ranks start at 1. The example sets `rrfK` to 60. Higher sums win, with exact ties broken by ascending ID before rounding the displayed score.
+Higher sums win. Exact ties use ascending ID before rounding the displayed score. `WithExact()` makes the vector ranking exhaustive and leaves the fusion window unchanged.
 
-A record ranked second by vector similarity and first by BM25 gets `1/62 + 1/61`, about 0.0325. A record ranked first in only one list gets about 0.0164. A fused score has no cosine or distance units.
+## How do I use a custom text index?
 
-## Can I supply a text index?
+Implement [lexical.Index](https://pkg.go.dev/github.com/hupe1980/vecgo/lexical#Index). Support concurrent reads and return unique IDs in rank order with finite scores. The optional `lexical.FilteredIndex` checks eligibility during selection. Otherwise a filtered query can request the entire ranking.
 
-Supply a fresh [lexical.Index](https://pkg.go.dev/github.com/hupe1980/vecgo/lexical#Index) per handle. Support concurrent searches and make deletion of missing IDs succeed. Vecgo calls `Delete` to clean up failed additions. Avoid calling the same database from an index callback.
+Keep callbacks inside the index. Calling the same database from a callback can deadlock. Make deletion of a missing ID succeed so Vecgo can undo a failed addition.
 
-Run [the complete retrieval example](https://github.com/hupe1980/vecgo/tree/main/examples/rag). It uses hand-written vectors so the output is reproducible.
+If deletion or rollback fails, keyword and hybrid queries return `ErrLexicalUnavailable`. Vector queries remain available. Check which writes succeeded, commit the changes you want to keep and reopen with a fresh index.

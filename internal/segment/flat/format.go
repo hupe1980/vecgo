@@ -37,14 +37,15 @@ type FileHeader struct {
 	_                     [7]byte // Padding to align offsets to 8 bytes
 	CentroidOffset        uint64
 	PartitionOffsetOffset uint64
-	QuantizationOffset    uint64   // Offset to start of quantization metadata (mins/maxs)
-	CodesOffset           uint64   // Offset to start of quantized codes
-	VectorOffset          uint64   // Offset to start of vector data
-	PKOffset              uint64   // Offset to start of PK data (uint64 array)
-	MetadataOffset        uint64   // Offset to start of metadata (offsets + data)
-	_                     uint64   // Reserved.
-	Checksum              uint32   // CRC32C of the body (everything after header)
-	_                     [20]byte // Reserved for future use
+	QuantizationOffset    uint64 // Offset to start of quantization metadata (mins/maxs)
+	CodesOffset           uint64 // Offset to start of quantized codes
+	VectorOffset          uint64 // Offset to start of vector data
+	PKOffset              uint64 // Offset to start of PK data (uint64 array)
+	MetadataOffset        uint64 // Offset to start of metadata (offsets + data)
+	_                     uint64 // Reserved.
+	Checksum              uint32 // CRC32C of the body (everything after header)
+	PayloadMode           segment.PayloadMode
+	_                     [19]byte // Reserved
 }
 
 // Size of the header in bytes.
@@ -69,6 +70,7 @@ func (h *FileHeader) Encode() []byte {
 	binary.LittleEndian.PutUint64(buf[80:], h.PKOffset)
 	binary.LittleEndian.PutUint64(buf[88:], h.MetadataOffset)
 	binary.LittleEndian.PutUint32(buf[104:], h.Checksum)
+	buf[108] = byte(h.PayloadMode)
 	return buf
 }
 
@@ -100,6 +102,7 @@ func DecodeHeader(buf []byte) (*FileHeader, error) {
 	h.PKOffset = binary.LittleEndian.Uint64(buf[80:])
 	h.MetadataOffset = binary.LittleEndian.Uint64(buf[88:])
 	h.Checksum = binary.LittleEndian.Uint32(buf[104:])
+	h.PayloadMode = segment.PayloadMode(buf[108])
 	return h, nil
 }
 
