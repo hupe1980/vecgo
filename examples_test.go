@@ -8,17 +8,17 @@ import (
 
 // The example is compiled by go test ./... and copied verbatim into both quickstarts.
 func TestPublishedExample(t *testing.T) {
-	src, err := os.ReadFile("examples/basic/main.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, program, _ := strings.Cut(string(src), "\n")
-	for _, file := range []string{"README.md", "site/content/quickstart.md"} {
-		body, err := os.ReadFile(file)
+	read := func(file string) string {
+		t.Helper()
+		data, err := os.ReadFile(file)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(string(body), "\x60\x60\x60go\n"+program+"\x60\x60\x60") {
+		return strings.ReplaceAll(string(data), "\r\n", "\n")
+	}
+	_, program, _ := strings.Cut(read("examples/basic/main.go"), "\n")
+	for _, file := range []string{"README.md", "site/content/quickstart.md"} {
+		if !strings.Contains(read(file), "```go\n"+program+"```") {
 			t.Errorf("sync %s with examples/basic/main.go", file)
 		}
 	}
