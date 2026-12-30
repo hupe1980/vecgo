@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the pinned Linux build for CI and the development container.
+# Install the pinned Linux build for the Pages workflow.
 set -euo pipefail
 version=0.23.6
 case "$(uname -m)" in

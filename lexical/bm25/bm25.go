@@ -299,6 +299,9 @@ func (idx *MemoryIndex) SearchFiltered(ctx context.Context, text string, k int, 
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if idx.docCount == 0 {
 		return nil, nil
 	}
@@ -373,7 +376,7 @@ func (idx *MemoryIndex) SearchFiltered(ctx context.Context, text string, k int, 
 		// Update Top-K Heap
 		if score > 0 {
 			pk := idx.docIDToPK[minDoc]
-			candidate := model.Candidate{ID: pk, Score: float32(score)}
+			candidate := textHit{ID: pk, Score: score}
 			// Only eligible hits enter the heap. Once full, its worst hit is a
 			// bound even when a later match has the same score and a smaller ID.
 			if len(*h) == k && !worse((*h)[0], candidate) {
@@ -400,9 +403,13 @@ func (idx *MemoryIndex) SearchFiltered(ctx context.Context, text string, k int, 
 	// Pop worst first into the result in reverse order.
 	candidates := make([]model.Candidate, len(*h))
 	for i := len(*h) - 1; i >= 0; i-- {
-		candidates[i] = h.pop()
+		hit := h.pop()
+		candidates[i] = model.Candidate{ID: hit.ID, Score: float32(hit.Score)}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return candidates, nil
 }
 
@@ -416,19 +423,25 @@ func (idx *MemoryIndex) Close() error {
 	return nil
 }
 
-// candidateHeap is a min-heap of candidates by score.
-type candidateHeap []model.Candidate
+// Keep the full BM25 precision until heap admission and ordering finish.
+type textHit struct {
+	ID    model.ID
+	Score float64
+}
 
-func worse(a, b model.Candidate) bool {
+// candidateHeap is a min-heap of candidates by score.
+type candidateHeap []textHit
+
+func worse(a, b textHit) bool {
 	return a.Score < b.Score || (a.Score == b.Score && a.ID > b.ID)
 }
 
-func (h *candidateHeap) push(x model.Candidate) {
+func (h *candidateHeap) push(x textHit) {
 	*h = append(*h, x)
 	h.up(len(*h) - 1)
 }
 
-func (h *candidateHeap) pop() model.Candidate {
+func (h *candidateHeap) pop() textHit {
 	old := *h
 	n := len(old)
 	root := old[0]

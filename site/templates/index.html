@@ -4,7 +4,7 @@
   <div class="pitch">
     <p class="eyebrow"><i></i> Embedded vector database</p>
     <h1>Vector search,<br>built into <em>Go.</em></h1>
-    <p class="lede">Vecgo combines embeddings, keyword search and typed filters in one Go library. Keep your index in local files or object storage.</p>
+    <p class="lede">Vecgo is an embedded vector database for Go. Combine vector search with BM25 and metadata filters. Save versions on disk or in object storage.</p>
     <div class="actions">
       <a class="button" href="{{ quickstart | safe }}">Get started <span aria-hidden="true">→</span></a>
       <a class="outline" href="{{ get_url(path='@/reference.md') }}">Explore the API</a>
@@ -42,12 +42,12 @@
   <a href="{{ get_url(path='@/tuning.md') }}">
     <svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="12"/><circle cx="16" cy="16" r="6"/><path d="M16 16 28 4m-5 0h5v5"/></svg>
     <h2>Exact search <span>↗</span></h2>
-    <p>Check recall against full-vector scores. Inspect how each segment searched your data.</p>
+    <p>Use exact search as a reference. Inspect which segments ran a scan or used a graph.</p>
   </a>
   <a href="{{ get_url(path='@/deployment.md') }}">
     <svg viewBox="0 0 32 32" aria-hidden="true"><path d="m2 10 14-7 14 7-14 7zM2 16l14 7 14-7M2 22l14 7 14-7"/></svg>
     <h2>Versioned storage <span>↗</span></h2>
-    <p>Publish changes with Commit. Reopen a retained version by ID or timestamp.</p>
+    <p>Reopen a version by ID or timestamp. Preview which files vacuum would remove.</p>
   </a>
 </section>
 <section class="walk">

@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +9,7 @@ import (
 	"maps"
 	"math"
 	"os"
+	"reflect"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -23,19 +23,13 @@ import (
 	"github.com/hupe1980/vecgo/internal/pk"
 	"github.com/hupe1980/vecgo/internal/quantization"
 	"github.com/hupe1980/vecgo/internal/resource"
+	"github.com/hupe1980/vecgo/internal/segment"
 	"github.com/hupe1980/vecgo/internal/segment/diskann"
 	"github.com/hupe1980/vecgo/internal/segment/memtable"
 	"github.com/hupe1980/vecgo/lexical"
 	"github.com/hupe1980/vecgo/metadata"
 	"github.com/hupe1980/vecgo/model"
 )
-
-// VacuumStats holds results of the vacuum operation.
-type VacuumStats struct {
-	ManifestsDeleted int
-	SegmentsDeleted  int
-	BytesReclaimed   int64
-}
 
 // RetentionPolicy defines rules for retaining old versions.
 type RetentionPolicy struct {
@@ -64,19 +58,22 @@ type Engine struct {
 	// nextID is the next auto-increment ID to assign.
 	nextID atomic.Uint64
 
-	current atomic.Pointer[Snapshot]
+	current  atomic.Pointer[Snapshot]
+	scanPins map[*Snapshot]int
 
 	invalidSelector bool
+	optionError     error
 	targetVersion   uint64    // If > 0, engine is read-only at this version
 	targetTimestamp time.Time // Latest retained version at or before this time
 	retentionPolicy RetentionPolicy
 
 	tombstones map[model.SegmentID]*VersionedTombstones
 
-	policy       CompactionPolicy
-	compactionCh chan struct{}
-	closeCh      chan struct{}
-	wg           sync.WaitGroup
+	policy        CompactionPolicy
+	compactionCh  chan struct{}
+	closeCh       chan struct{}
+	cancelWorkers context.CancelFunc
+	wg            sync.WaitGroup
 
 	metrics MetricsObserver
 
@@ -121,16 +118,27 @@ type FlushConfig struct {
 
 // CompactionConfig holds configuration for compaction.
 type CompactionConfig struct {
-	// DiskANNThreshold is the number of rows above which DiskANN is used.
+	// DiskANNThreshold is the number of rows at which L2 compaction can build a graph.
 	// If 0, defaults to 10000.
 	DiskANNThreshold int
 
-	// FlatQuantizationType is the quantization type for Flat segments.
-	// 0=None, 1=SQ8, 2=PQ.
-	FlatQuantizationType int
+	DiskANNOptions DiskANNOptions
+}
 
-	// DiskANNOptions are the options for DiskANN segments.
-	DiskANNOptions diskann.Options
+// DiskANNOptions controls graph construction. Zero values select defaults.
+// Select the encoding with WithQuantization.
+type DiskANNOptions struct {
+	R            int     // Maximum neighbors per vertex.
+	L            int     // Candidate list size during construction.
+	Alpha        float32 // Pruning multiplier, at least one.
+	PQSubvectors int     // Must divide the vector dimension.
+	PQCentroids  int     // At most 256 for byte codes.
+}
+
+// DefaultDiskANNOptions returns graph construction defaults.
+func DefaultDiskANNOptions() DiskANNOptions {
+	o := diskann.DefaultOptions()
+	return DiskANNOptions{R: o.R, L: o.L, Alpha: o.Alpha, PQCentroids: o.PQCentroids}
 }
 
 // Option defines a configuration option for the Engine.
@@ -154,6 +162,10 @@ func WithResourceController(rc *resource.Controller) Option {
 // If set to 0, memory is unlimited.
 func WithMemoryLimit(bytes int64) Option {
 	return func(e *Engine) {
+		if bytes < 0 {
+			e.optionError = fmt.Errorf("%w: negative limit", ErrInvalidArgument)
+			return
+		}
 		e.resourceController = resource.NewController(resource.Config{
 			MemoryLimitBytes: bytes,
 		})
@@ -163,7 +175,7 @@ func WithMemoryLimit(bytes int64) Option {
 // WithMetricsObserver sets the metrics observer for the engine.
 func WithMetricsObserver(observer MetricsObserver) Option {
 	return func(e *Engine) {
-		if observer != nil {
+		if !nilInterface(observer) {
 			e.metrics = observer
 		}
 	}
@@ -173,7 +185,7 @@ func WithMetricsObserver(observer MetricsObserver) Option {
 // If unset, the engine uses a default size-tiered policy.
 func WithCompactionPolicy(policy CompactionPolicy) Option {
 	return func(e *Engine) {
-		if policy != nil {
+		if !nilInterface(policy) {
 			e.policy = policy
 		}
 	}
@@ -183,6 +195,10 @@ func WithCompactionPolicy(policy CompactionPolicy) Option {
 // size-tiered compaction policy.
 func WithCompactionThreshold(threshold int) Option {
 	return func(e *Engine) {
+		if threshold < 0 {
+			e.optionError = fmt.Errorf("%w: negative limit", ErrInvalidArgument)
+			return
+		}
 		if threshold > 0 {
 			e.policy = &BoundedSizeTieredPolicy{Threshold: threshold}
 		}
@@ -197,9 +213,25 @@ func WithDiskANNThreshold(threshold int) Option {
 	}
 }
 
+// Public options can carry a typed nil through a non-nil interface.
+func nilInterface(value any) bool {
+	v := reflect.ValueOf(value)
+	switch v.Kind() {
+	case reflect.Invalid:
+		return true
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	}
+	return false
+}
+
 // WithLexicalIndex sets the lexical index and the metadata field to index.
 func WithLexicalIndex(idx lexical.Index, field string) Option {
 	return func(e *Engine) {
+		if nilInterface(idx) || field == "" || e.lexicalIndex != nil {
+			e.optionError = fmt.Errorf("%w: expected one lexical index and a nonempty field", ErrInvalidArgument)
+			return
+		}
 		e.lexicalIndex = idx
 		e.lexicalField = field
 	}
@@ -283,7 +315,7 @@ func WithVersion(v uint64) Option {
 }
 
 // WithQuantization selects an encoding for compaction. SQ8 uses flat segments.
-// PQ, INT4 and RaBitQ apply to L2 graph segments.
+// PQ, INT4 and SignNorm apply to L2 graph segments.
 func WithQuantization(t quantization.Type) Option {
 	return func(e *Engine) {
 		e.quantizationType = t
@@ -351,7 +383,13 @@ func OpenLocal(ctx context.Context, dir string, opts ...Option) (*Engine, error)
 	}
 
 	for _, opt := range opts {
+		if opt == nil {
+			return nil, fmt.Errorf("%w: nil option", ErrInvalidArgument)
+		}
 		opt(e)
+		if e.optionError != nil {
+			return nil, e.optionError
+		}
 	}
 
 	// Local mode: use local store if not overridden
@@ -368,7 +406,7 @@ func OpenRemote(ctx context.Context, store blobstore.BlobStore, opts ...Option) 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if store == nil {
+	if nilInterface(store) {
 		return nil, fmt.Errorf("%w: missing storage", ErrInvalidArgument)
 	}
 	e := &Engine{
@@ -382,7 +420,13 @@ func OpenRemote(ctx context.Context, store blobstore.BlobStore, opts ...Option) 
 	}
 
 	for _, opt := range opts {
+		if opt == nil {
+			return nil, fmt.Errorf("%w: nil option", ErrInvalidArgument)
+		}
 		opt(e)
+		if e.optionError != nil {
+			return nil, e.optionError
+		}
 	}
 
 	// Cache keys are local to a single open. Two stores can use identical blob names.
@@ -404,8 +448,16 @@ func OpenRemote(ctx context.Context, store blobstore.BlobStore, opts ...Option) 
 	return db, err
 }
 
-// init completes engine initialization (shared by OpenLocal and OpenRemote).
-// The ctx parameter is used for initialization I/O only; it is not stored.
+func manifestError(err error) error {
+	switch {
+	case errors.Is(err, manifest.ErrNotFound):
+		return fmt.Errorf("%w: %w", ErrNotFound, err)
+	case errors.Is(err, manifest.ErrInvalidManifest):
+		return fmt.Errorf("%w: %w", ErrCorrupt, err)
+	}
+	return err
+}
+
 func (e *Engine) init(ctx context.Context) (*Engine, error) {
 	e.maintenance = make(chan struct{}, 1)
 	if e.blockCacheSize < 0 || e.blockCacheBlockSize < 0 || e.diskCacheSize < 0 || e.diskCacheBlockSize < 0 {
@@ -488,19 +540,14 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 	if e.targetVersion > 0 {
 		m, err = mStore.LoadVersion(ctx, e.targetVersion)
 		if err != nil {
-			return nil, fmt.Errorf("failed to load version %d: %w", e.targetVersion, err)
+			return nil, fmt.Errorf("failed to load version %d: %w", e.targetVersion, manifestError(err))
 		}
 	} else if !e.targetTimestamp.IsZero() {
 		// Time Travel by Timestamp
 		versions, lErr := mStore.ListVersions(ctx)
 		if lErr != nil {
-			return nil, fmt.Errorf("failed to list versions for timestamp lookup: %w", lErr)
+			return nil, fmt.Errorf("failed to list versions for timestamp lookup: %w", manifestError(lErr))
 		}
-		slices.SortFunc(versions, func(a, b *manifest.Manifest) int {
-			// Sort ID Descending (Newest First)
-			return cmp.Compare(b.ID, a.ID)
-		})
-
 		if e.logger != nil {
 			e.logger.Info("TimeTravel resolving version", "target", e.targetTimestamp.Format(time.RFC3339Nano), "candidates", len(versions))
 		}
@@ -514,7 +561,7 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 			}
 		}
 		if best == nil {
-			return nil, fmt.Errorf("no version found at or before %v", e.targetTimestamp)
+			return nil, fmt.Errorf("%w: no version found at or before %v", ErrNotFound, e.targetTimestamp)
 		}
 		m = best
 		if e.logger != nil {
@@ -532,7 +579,7 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 			}
 			m = manifest.New(e.dim, e.metric.String())
 		} else {
-			return nil, fmt.Errorf("failed to load manifest: %w", err)
+			return nil, fmt.Errorf("failed to load manifest: %w", manifestError(err))
 		}
 	} else {
 		// Loaded existing manifest, use its properties
@@ -554,7 +601,7 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 	}
 	switch e.quantizationType {
 	case quantization.TypeNone, quantization.TypeSQ8:
-	case quantization.TypePQ, quantization.TypeINT4, quantization.TypeRaBitQ:
+	case quantization.TypePQ, quantization.TypeINT4, quantization.TypeSignNorm:
 		if e.metric != distance.MetricL2 {
 			return nil, fmt.Errorf("%w: graph encoding requires L2", ErrInvalidArgument)
 		}
@@ -562,11 +609,18 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 		return nil, fmt.Errorf("%w: unsupported encoding %v", ErrInvalidArgument, e.quantizationType)
 	}
 	cfg := e.compactionConfig
-	if cfg.DiskANNThreshold < 0 || cfg.FlatQuantizationType < 0 || cfg.FlatQuantizationType > 2 || cfg.DiskANNOptions.R < 0 || cfg.DiskANNOptions.L < 0 || e.flushConfig.MaxMemTableSize < 0 {
+	g := cfg.DiskANNOptions
+	if cfg.DiskANNThreshold < 0 || g.R < 0 || g.L < 0 || uint64(g.R) > math.MaxUint32 || uint64(g.L) > math.MaxUint32 || e.flushConfig.MaxMemTableSize < 0 {
 		return nil, fmt.Errorf("%w: invalid maintenance configuration", ErrInvalidArgument)
 	}
-	if e.dim <= 0 {
-		return nil, fmt.Errorf("%w: dimension must be positive", ErrInvalidArgument)
+	if g.Alpha != 0 && !(g.Alpha >= 1 && g.Alpha <= math.MaxFloat32) {
+		return nil, fmt.Errorf("%w: graph alpha must be finite and at least one", ErrInvalidArgument)
+	}
+	if g.PQSubvectors < 0 || g.PQSubvectors > math.MaxUint16 || g.PQSubvectors > 0 && e.dim%g.PQSubvectors != 0 || g.PQCentroids < 0 || g.PQCentroids > 256 {
+		return nil, fmt.Errorf("%w: PQ requires a subvector count dividing the dimension and up to 256 centroids", ErrInvalidArgument)
+	}
+	if e.dim <= 0 || uint64(e.dim) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: dimension must be a positive uint32", ErrInvalidArgument)
 	}
 	if _, err := distance.Provider(e.metric); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidArgument, err)
@@ -575,14 +629,14 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 	if e.retentionPolicy.KeepVersions < 0 || e.retentionPolicy.KeepDuration < 0 {
 		return nil, fmt.Errorf("%w: negative retention", ErrInvalidArgument)
 	}
-	if e.lexicalIndex != nil && e.lexicalField == "" {
-		return nil, fmt.Errorf("%w: missing lexical field", ErrInvalidArgument)
-	}
 	e.pkIndex = pk.New()
 	e.tombstones = make(map[model.SegmentID]*VersionedTombstones)
 	segments := make(map[model.SegmentID]*RefCountedSegment, len(m.Segments))
 	defer func() {
 		if e.current.Load() == nil {
+			if e.lexicalIndex != nil {
+				_ = e.lexicalIndex.Close()
+			}
 			for _, seg := range segments {
 				seg.DecRef()
 			}
@@ -618,12 +672,7 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 			return nil, fmt.Errorf("recover keys: %w", err)
 		}
 		if e.lexicalIndex != nil {
-			err = seg.Iterate(ctx, func(row uint32, id model.ID, _ []float32, md metadata.Document, _ []byte) error {
-				if vt.IsDeleted(row, m.MaxLSN) {
-					return nil
-				}
-				return e.indexText(id, md)
-			})
+			err = e.rebuildText(ctx, seg, vt, m.MaxLSN)
 			if err != nil {
 				return nil, fmt.Errorf("recover lexical index: %w", err)
 			}
@@ -654,8 +703,10 @@ func (e *Engine) init(ctx context.Context) (*Engine, error) {
 	if !e.readOnly {
 		e.nextID.Store(m.MaxID)
 		e.wg.Add(2)
-		GoSafe(e.runFlushLoop)
-		GoSafe(e.runCompactionLoop)
+		workers, cancel := context.WithCancel(context.Background())
+		e.cancelWorkers = cancel
+		GoSafe(func() { e.runFlushLoop(workers) })
+		GoSafe(func() { e.runCompactionLoop(workers) })
 	}
 
 	return e, nil
@@ -665,14 +716,19 @@ func (e *Engine) validateVector(vec []float32) error {
 	if len(vec) != e.dim {
 		return fmt.Errorf("%w: dimension mismatch: expected %d, got %d", ErrInvalidArgument, e.dim, len(vec))
 	}
-	nonzero := false
+	var norm2 float64
 	for i, v := range vec {
-		nonzero = nonzero || v != 0
+		norm2 += float64(v) * float64(v)
 		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
 			return fmt.Errorf("%w: vector contains NaN or Inf at index %d", ErrInvalidArgument, i)
 		}
 	}
-	if e.metric == distance.MetricCosine && !nonzero {
+	// Squared L2 can reach four times the larger squared norm. Keep
+	// headroom for float32 accumulation. Cosine normalizes before scoring.
+	if e.metric != distance.MetricCosine && norm2 > math.MaxFloat32/8 {
+		return fmt.Errorf("%w: vector norm too large for float32 scoring", ErrInvalidArgument)
+	}
+	if e.metric == distance.MetricCosine && norm2 == 0 {
 		return fmt.Errorf("%w: zero cosine vector", ErrInvalidArgument)
 	}
 	return nil
@@ -680,33 +736,56 @@ func (e *Engine) validateVector(vec []float32) error {
 
 // ScanOption configures a record scan.
 type ScanOption func(*ScanConfig)
-type ScanConfig struct{ Filter *metadata.Filter }
+type ScanConfig struct{ Filter *metadata.FilterSet }
 
-func WithScanFilter(f *metadata.Filter) ScanOption { return func(c *ScanConfig) { c.Filter = f } }
+func WithScanFilter(f *metadata.FilterSet) ScanOption {
+	return func(c *ScanConfig) { c.Filter = combineFilters(c.Filter, f) }
+}
 
 // Scan pins the selected segments and the primary-key sequence at iteration start.
 // Caller code runs without engine locks and may commit or mutate the database.
 func (e *Engine) Scan(ctx context.Context, opts ...ScanOption) iter.Seq2[*model.Record, error] {
-	var cfg ScanConfig
-	for _, opt := range opts {
-		opt(&cfg)
-	}
 	return func(yield func(*model.Record, error) bool) {
+		var cfg ScanConfig
+		for _, opt := range opts {
+			if opt == nil {
+				yield(nil, ErrInvalidArgument)
+				return
+			}
+			opt(&cfg)
+		}
+		if err := cfg.Filter.Validate(); err != nil {
+			yield(nil, fmt.Errorf("%w: %w", ErrInvalidArgument, err))
+			return
+		}
 		if err := ctx.Err(); err != nil {
 			yield(nil, err)
 			return
 		}
-		e.mu.RLock()
+		cfg.Filter = cfg.Filter.Clone()
+		e.mu.Lock()
 		if e.closed.Load() {
-			e.mu.RUnlock()
+			e.mu.Unlock()
 			yield(nil, ErrClosed)
 			return
 		}
 		snap := e.current.Load()
 		snap.IncRef()
+		if e.scanPins == nil {
+			e.scanPins = make(map[*Snapshot]int)
+		}
+		e.scanPins[snap]++
 		lsn := e.lsn.Load()
-		e.mu.RUnlock()
-		defer snap.DecRef()
+		e.mu.Unlock()
+		defer func() {
+			e.mu.Lock()
+			e.scanPins[snap]--
+			if e.scanPins[snap] == 0 {
+				delete(e.scanPins, snap)
+			}
+			e.mu.Unlock()
+			snap.DecRef()
+		}()
 		for id, loc := range e.pkIndex.Scan(lsn) {
 			rec, err := snap.readRecord(ctx, id, loc)
 			if err != nil {
@@ -757,7 +836,7 @@ func (snap *Snapshot) readRecord(ctx context.Context, id model.ID, loc model.Loc
 	if batch.ID(0) != id {
 		return nil, fmt.Errorf("%w: wrong key at %v", ErrCorrupt, loc)
 	}
-	return &model.Record{ID: id, Vector: slices.Clone(batch.Vector(0)), Payload: slices.Clone(batch.Payload(0)), Metadata: batch.Metadata(0).Clone()}, nil
+	return copyRecord(batch, 0), nil
 }
 
 // EngineStats contains runtime statistics for the engine.
@@ -767,7 +846,7 @@ type EngineStats struct {
 	RowCount         int
 	TombstoneCount   int
 	DiskUsageBytes   int64
-	MemoryUsageBytes int64 // L0 + overhead
+	MemoryUsageBytes int64 // Estimated active table bytes, including payloads. Excludes metadata content and mapped segments.
 }
 
 // Stats returns the current engine statistics.
@@ -788,12 +867,53 @@ func (e *Engine) Stats() EngineStats {
 	return stats
 }
 
+// rebuildText fetches only metadata for live rows. Projecting in bounded
+// batches avoids reading payloads and full vectors on a remote reopen.
+func (e *Engine) rebuildText(ctx context.Context, seg segment.Segment, deleted *VersionedTombstones, seq uint64) error {
+	arena := segment.GetFetchArena()
+	defer segment.PutFetchArena(arena)
+	rows := make([]uint32, 0, 256)
+	for start := uint32(0); start < seg.RowCount(); {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rows = rows[:0]
+		end := start + min(seg.RowCount()-start, uint32(cap(rows)))
+		for ; start < end; start++ {
+			if !deleted.IsDeleted(start, seq) {
+				rows = append(rows, start)
+			}
+		}
+		if len(rows) == 0 {
+			continue
+		}
+		batch, err := seg.FetchInto(ctx, rows, []string{"metadata"}, arena)
+		if err != nil {
+			return err
+		}
+		for i, row := range rows {
+			id := batch.ID(i)
+			loc, ok := e.pkIndex.Get(id, seq)
+			if !ok || loc.SegmentID != seg.ID() || uint32(loc.RowID) != row {
+				return ErrCorrupt
+			}
+			if err := e.indexText(id, batch.Metadata(i)); err != nil {
+				return err
+			}
+		}
+	}
+	return ctx.Err()
+}
+
 // Close releases resources. Commit pending writes explicitly before closing.
 func (e *Engine) Close() error {
 	if !e.closed.CompareAndSwap(false, true) {
 		return ErrClosed
 	}
 	close(e.closeCh)
+	if e.cancelWorkers != nil {
+		e.cancelWorkers()
+	}
 	e.wg.Wait()
 	e.maintenance <- struct{}{}
 	defer e.endMaintenance()
@@ -840,7 +960,6 @@ func (e *Engine) SegmentInfo() []manifest.SegmentInfo {
 	copy(infos, e.manifest.Segments)
 	for i := range infos {
 		infos[i].Deleted = slices.Clone(infos[i].Deleted)
-		infos[i].Stats = infos[i].Stats.Clone()
 	}
 	return infos
 }
@@ -863,14 +982,14 @@ func (e *Engine) DebugInfo() string {
 	)
 }
 
-func (e *Engine) runFlushLoop() {
+func (e *Engine) runFlushLoop(ctx context.Context) {
 	defer e.wg.Done()
 	for {
 		select {
 		case <-e.closeCh:
 			return
 		case <-e.flushCh:
-			if err := e.Commit(context.Background()); err != nil {
+			if err := e.Commit(ctx); err != nil {
 				if e.logger != nil {
 					e.logger.Error("Background flush failed", "error", err)
 				}
@@ -879,16 +998,8 @@ func (e *Engine) runFlushLoop() {
 	}
 }
 
-func (e *Engine) runCompactionLoop() {
+func (e *Engine) runCompactionLoop(ctx context.Context) {
 	defer e.wg.Done()
-	// Create a cancellable context that gets cancelled when closeCh is closed.
-	// This allows in-flight compactions to be interrupted gracefully.
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		<-e.closeCh
-		cancel()
-	}()
-
 	for {
 		select {
 		case <-e.closeCh:

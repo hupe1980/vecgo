@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/hupe1980/vecgo/internal/manifest"
+	"github.com/hupe1980/vecgo/internal/resource"
 )
 
 var (
@@ -21,7 +22,7 @@ var (
 	ErrIncompatibleFormat = manifest.ErrIncompatibleFormat
 
 	// ErrBackpressure is returned when the system is under heavy load and rejects the operation.
-	ErrBackpressure = errors.New("backpressure: resource limit exceeded")
+	ErrBackpressure = resource.ErrMemoryLimitExceeded
 
 	// ErrNotFound is returned when a requested ID is not found.
 	ErrNotFound = errors.New("not found")

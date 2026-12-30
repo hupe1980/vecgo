@@ -9,6 +9,7 @@ import (
 	"github.com/hupe1980/vecgo/blobstore"
 	"github.com/hupe1980/vecgo/distance"
 	"github.com/hupe1980/vecgo/internal/engine"
+	"github.com/hupe1980/vecgo/internal/manifest"
 	"github.com/hupe1980/vecgo/internal/quantization"
 	"github.com/hupe1980/vecgo/lexical"
 	"github.com/hupe1980/vecgo/metadata"
@@ -17,7 +18,7 @@ import (
 
 // DB is an open vector index. Close it when all readers and writers are done.
 type DB struct {
-	*engine.Engine
+	engine *engine.Engine
 }
 
 // Backend represents a storage backend for the vector database.
@@ -63,7 +64,7 @@ func Open(ctx context.Context, backend Backend, opts ...Option) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &DB{Engine: e}, nil
+	return &DB{engine: e}, nil
 }
 
 // InsertRecord inserts a record and returns its assigned ID.
@@ -89,11 +90,32 @@ func (db *DB) BatchInsertRecords(ctx context.Context, records []Record) ([]ID, e
 // Vacuum removes expired versions and unreferenced segments. Coordinate
 // cleanup with readers that may still use those versions.
 func (db *DB) Vacuum(ctx context.Context) error {
-	return db.Engine.Vacuum(ctx)
+	return db.engine.Vacuum(ctx)
 }
 
-// NewRecord creates a new RecordBuilder for fluent record construction.
-var NewRecord = model.NewRecord
+// SegmentID identifies a physical segment. Compaction replaces segment IDs.
+type SegmentID = model.SegmentID
+
+// SegmentInfo describes a published segment.
+type SegmentInfo = manifest.SegmentInfo
+
+// EngineStats summarizes a handle's current state.
+type EngineStats = engine.EngineStats
+
+// SegmentStats is the input to a compaction policy.
+type SegmentStats = engine.SegmentStats
+
+// CompactionTask describes a set of input segments and an output level.
+type CompactionTask = engine.CompactionTask
+
+// NoopMetricsObserver can be embedded to implement selected metric callbacks.
+type NoopMetricsObserver = engine.NoopMetricsObserver
+
+// DiskANNOptions configures graph construction during compaction.
+type DiskANNOptions = engine.DiskANNOptions
+
+// DefaultDiskANNOptions returns the graph builder defaults.
+func DefaultDiskANNOptions() DiskANNOptions { return engine.DefaultDiskANNOptions() }
 
 // Option configures the engine.
 type Option = engine.Option
@@ -107,17 +129,11 @@ type Candidate = model.Candidate
 // Record represents a single item to be inserted.
 type Record = model.Record
 
-// WriteBatch groups inserts and deletes for ApplyBatch.
-type WriteBatch = engine.WriteBatch
-
-// NewWriteBatch creates an empty batch.
-func NewWriteBatch() *WriteBatch { return engine.NewWriteBatch() }
-
 // ScanOption configures a record scan.
 type ScanOption = engine.ScanOption
 
-// WithScanFilter restricts a scan to records satisfying f.
-func WithScanFilter(f *metadata.Filter) ScanOption { return engine.WithScanFilter(f) }
+// WithScanFilter adds predicates to the scan. Repeated filters are ANDed.
+func WithScanFilter(f *metadata.FilterSet) ScanOption { return engine.WithScanFilter(f) }
 
 // Metric defines the distance comparison type.
 type Metric = distance.Metric
@@ -138,22 +154,25 @@ var (
 	ErrReadOnly           = engine.ErrReadOnly
 )
 
-var (
-	WithDiskANNThreshold    = engine.WithDiskANNThreshold
-	WithCompactionThreshold = engine.WithCompactionThreshold
-	WithQuantization        = engine.WithQuantization
-)
+// WithDiskANNThreshold sets the minimum eligible row count for L2 graph compaction.
+func WithDiskANNThreshold(rows int) Option { return engine.WithDiskANNThreshold(rows) }
+
+// WithCompactionThreshold sets the segment count that triggers size-tiered compaction.
+func WithCompactionThreshold(count int) Option { return engine.WithCompactionThreshold(count) }
+
+// WithQuantization selects an encoding for compacted segments.
+func WithQuantization(kind QuantizationType) Option { return engine.WithQuantization(kind) }
 
 const (
 	MetricL2     = distance.MetricL2
 	MetricCosine = distance.MetricCosine
 	MetricDot    = distance.MetricDot
 
-	QuantizationTypeNone   = quantization.TypeNone
-	QuantizationTypePQ     = quantization.TypePQ
-	QuantizationTypeSQ8    = quantization.TypeSQ8
-	QuantizationTypeRaBitQ = quantization.TypeRaBitQ
-	QuantizationTypeINT4   = quantization.TypeINT4
+	QuantizationTypeNone     = quantization.TypeNone
+	QuantizationTypePQ       = quantization.TypePQ
+	QuantizationTypeSQ8      = quantization.TypeSQ8
+	QuantizationTypeSignNorm = quantization.TypeSignNorm
+	QuantizationTypeINT4     = quantization.TypeINT4
 )
 
 // Create sets the dimension and metric for a new index.
@@ -193,7 +212,7 @@ func WithRefineFactor(factor float32) SearchOption {
 	return engine.WithRefineFactor(factor)
 }
 
-// WithFilter sets a typed metadata filter for the search.
+// WithFilter adds a metadata filter. Every supplied filter must match.
 func WithFilter(filter *metadata.FilterSet) SearchOption {
 	return engine.WithFilter(filter)
 }
@@ -217,13 +236,16 @@ func WithoutData() SearchOption {
 // its own destination. Use QueryStats.Explain for a readable summary.
 func WithStats(stats *QueryStats) SearchOption {
 	return func(o *model.SearchOptions) {
-		o.Stats = stats
+		o.Stats = (*model.QueryStats)(stats)
 	}
 }
 
 // QueryStats provides detailed execution statistics for a search query.
 // Use WithStats to collect these during a search.
-type QueryStats = model.QueryStats
+type QueryStats model.QueryStats
+
+// Explain summarizes the search strategy, work and latency.
+func (s *QueryStats) Explain() string { return (*model.QueryStats)(s).Explain() }
 
 // SegmentQueryStats contains execution statistics for a single segment.
 type SegmentQueryStats = model.SegmentQueryStats
@@ -259,8 +281,21 @@ type CompactionPolicy = engine.CompactionPolicy
 // Used with Vacuum() to control time-travel storage overhead.
 type RetentionPolicy = engine.RetentionPolicy
 
-// VacuumStats holds results of the vacuum operation.
-type VacuumStats = engine.VacuumStats
+// VacuumPreview describes version and file retention at one instant.
+type VacuumPreview = engine.VacuumPreview
+
+// VersionRetention explains which rules keep a published version.
+type VersionRetention = engine.VersionRetention
+
+// FileRetention counts references from retained versions and active scans.
+type FileRetention = engine.FileRetention
+
+// PreviewVacuum evaluates a proposed policy against the current publication,
+// including on read-only and historical handles. Vacuum always recomputes
+// using the writer's configured policy. Coordinate other readers separately.
+func (db *DB) PreviewVacuum(ctx context.Context, policy RetentionPolicy) (VacuumPreview, error) {
+	return db.engine.PreviewVacuum(ctx, policy)
+}
 
 // WithRetentionPolicy configures which versions Vacuum keeps.
 // The zero policy retains all published versions.
@@ -332,3 +367,12 @@ func WithTimestamp(t time.Time) Option {
 func WithVersion(v uint64) Option {
 	return engine.WithVersion(v)
 }
+
+// Field selects a column for GetMany. Every returned record includes its ID.
+type Field = engine.Field
+
+const (
+	VectorField   = engine.VectorField
+	MetadataField = engine.MetadataField
+	PayloadField  = engine.PayloadField
+)

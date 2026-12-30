@@ -166,18 +166,3 @@ void int4L2DistancePrecomputedNeon(const float *__restrict__ query,
     
     *out = total;
 }
-
-// int4L2DistanceBatchNeon computes L2 distances for multiple INT4 codes.
-void int4L2DistanceBatchNeon(const float *__restrict__ query,
-                             const uint8_t *__restrict__ codes,
-                             int64_t dim,
-                             int64_t n,
-                             const float *__restrict__ minVal,
-                             const float *__restrict__ diff,
-                             float *__restrict__ out) {
-    int64_t codeSize = (dim + 1) / 2;
-    
-    for (int64_t j = 0; j < n; j++) {
-        int4L2DistanceNeon(query, codes + j * codeSize, dim, minVal, diff, out + j);
-    }
-}

@@ -8,13 +8,16 @@ type CandidateHeap struct {
 }
 
 // InternalCandidateBetter reports whether a is better than b under the metric direction.
-// Tie-breaker is (SegmentID, RowID) ascending for determinism.
+// Stable IDs decide ties before any physical location.
 func InternalCandidateBetter(a, b InternalCandidate, descending bool) bool {
 	if a.Score != b.Score {
 		if descending {
 			return a.Score > b.Score
 		}
 		return a.Score < b.Score
+	}
+	if a.ID != b.ID {
+		return a.ID < b.ID
 	}
 	if a.SegmentID != b.SegmentID {
 		return a.SegmentID < b.SegmentID
@@ -23,18 +26,8 @@ func InternalCandidateBetter(a, b InternalCandidate, descending bool) bool {
 }
 
 // InternalCandidateWorse reports whether a is worse than b under the metric direction.
-// Tie-breaker is (SegmentID, RowID) descending for determinism (so the heap evicts larger locations first).
 func InternalCandidateWorse(a, b InternalCandidate, descending bool) bool {
-	if a.Score != b.Score {
-		if descending {
-			return a.Score < b.Score
-		}
-		return a.Score > b.Score
-	}
-	if a.SegmentID != b.SegmentID {
-		return a.SegmentID > b.SegmentID
-	}
-	return a.RowID > b.RowID
+	return InternalCandidateBetter(b, a, descending)
 }
 
 // NewCandidateHeap creates a new CandidateHeap.
@@ -111,6 +104,19 @@ func (h *CandidateHeap) TryReplaceTop(x InternalCandidate) bool {
 	h.Candidates[0] = x
 	h.down(0, h.Len())
 	return true
+}
+
+// Competitive skips strictly worse scores before constructing a candidate
+// or reading its key. Equal scores still need the ID comparison.
+func (h *CandidateHeap) Competitive(score float32, k int) bool {
+	if len(h.Candidates) < k {
+		return true
+	}
+	worst := h.Candidates[0].Score
+	if h.descending {
+		return score >= worst
+	}
+	return score <= worst
 }
 
 // TryPushBounded attempts to add a candidate to a bounded heap of size k.

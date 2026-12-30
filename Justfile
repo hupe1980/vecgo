@@ -44,6 +44,16 @@ bench-baseline:
 bench-compare:
     benchstat benchmark_test/baseline.txt benchmark_test/current.txt
 
+# Regenerate all SIMD kernels with LLVM 18.
+simd-generate:
+    go generate ./internal/simd
+
+# Compare the checked-in assembly and declarations with the C sources.
+simd-check:
+    go run ./internal/simd/cmd/generator -all internal/simd -check
+    GOARCH=amd64 go vet -asmdecl ./internal/simd ./internal/vectorstore
+    GOARCH=arm64 go vet -asmdecl ./internal/simd ./internal/vectorstore
+
 # Runs SIMD microbenchmarks (asm enabled via runtime dispatch).
 simd-bench:
     go test ./internal/simd -run '^$' -bench . -benchmem

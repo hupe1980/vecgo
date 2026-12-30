@@ -122,11 +122,9 @@ func TestScalarQuantizer_UniformValues(t *testing.T) {
 		t.Fatalf("Train failed: %v", err)
 	}
 
-	// Should handle uniform values by adding a small range
-	if sq.Max(0) <= sq.Min(0) {
-		t.Error("Max should be greater than min even for uniform values")
+	if sq.Max(0) != sq.Min(0) {
+		t.Error("a constant dimension must keep its original bounds")
 	}
-
 	// Encode/decode should still work
 	original := []float32{5.0, 5.0, 5.0}
 	quantized, err := sq.Encode(original)

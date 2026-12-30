@@ -14,7 +14,7 @@
 //
 // PREFETCHT0 fetches data into all cache levels (L1, L2, L3).
 // Each cache line is 64 bytes on x86-64.
-TEXT ·prefetchBatchAMD64(SB), NOSPLIT, $0-56
+TEXT ·prefetchBatchAMD64(SB), NOSPLIT, $0-48
     MOVQ base+0(FP), AX      // AX = base pointer
     MOVQ dim+8(FP), BX       // BX = dimension
     MOVQ count+16(FP), CX    // CX = count

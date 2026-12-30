@@ -81,8 +81,7 @@ func TestKey(t *testing.T) {
 
 	// Array Key
 	arr := Array([]Value{Int(1), Int(2)})
-	// "a:i:1\x1fi:2" assuming separator is \x1f
-	assert.Contains(t, arr.Key(), "a:i:1")
+	assert.Contains(t, arr.Key(), "a:3:i:1")
 	assert.Contains(t, arr.Key(), "i:2")
 
 	assert.Equal(t, "a:", Array([]Value{}).Key())

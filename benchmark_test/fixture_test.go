@@ -76,7 +76,7 @@ var QuickFixtures = []FixtureConfig{
 // ============================================================================
 
 const (
-	fixtureBaseDir  = "testdata/fixtures-v4"
+	fixtureBaseDir  = "testdata/fixtures-v5"
 	fixtureMetaFile = "fixture.meta"
 	queryFile       = "queries.bin"
 	groundTruthFile = "ground_truth.bin"

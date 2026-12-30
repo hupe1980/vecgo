@@ -54,21 +54,27 @@ func (sq *ScalarQuantizer) SetBounds(mins, maxs []float32) error {
 	}
 	sq.mins = make([]float32, sq.dimension)
 	sq.maxs = make([]float32, sq.dimension)
-	sq.scales = make([]float32, sq.dimension)
-	sq.invScales = make([]float32, sq.dimension)
 
 	copy(sq.mins, mins)
 	copy(sq.maxs, maxs)
 
+	return sq.initScales()
+}
+
+func (sq *ScalarQuantizer) initScales() error {
+	sq.trained = false
+	sq.scales = make([]float32, sq.dimension)
+	sq.invScales = make([]float32, sq.dimension)
 	for i := range sq.dimension {
-		diff := sq.maxs[i] - sq.mins[i]
-		if diff < 1e-9 {
-			sq.scales[i] = 0
-			sq.invScales[i] = 0
-		} else {
-			sq.scales[i] = 255.0 / diff
-			sq.invScales[i] = diff / 255.0
+		width := sq.maxs[i] - sq.mins[i]
+		if width < 0 || math.IsNaN(float64(width)) || math.IsInf(float64(width), 0) {
+			return errors.New("invalid scalar quantization bounds")
 		}
+		if width == 0 {
+			continue
+		}
+		sq.scales[i] = 255 / width
+		sq.invScales[i] = width / 255
 	}
 	sq.trained = true
 	return nil
@@ -101,7 +107,7 @@ func (sq *ScalarQuantizer) L2DistanceBatch(q []float32, codes []byte, n int, out
 	if len(out) < n {
 		return errors.New("output buffer too small")
 	}
-	simd.Sq8uL2BatchPerDimension(q, codes, sq.mins, sq.invScales, sq.dimension, out)
+	simd.Sq8uL2BatchPerDimension(q, codes, sq.mins, sq.invScales, sq.dimension, out[:n])
 	return nil
 }
 
@@ -139,8 +145,6 @@ func (sq *ScalarQuantizer) Train(vectors [][]float32) error {
 
 	sq.mins = make([]float32, dim)
 	sq.maxs = make([]float32, dim)
-	sq.scales = make([]float32, dim)
-	sq.invScales = make([]float32, dim)
 
 	// Initialize min/max
 	for i := range dim {
@@ -163,20 +167,7 @@ func (sq *ScalarQuantizer) Train(vectors [][]float32) error {
 		}
 	}
 
-	// Compute scales
-	for i := range dim {
-		// Handle edge case where min == max (constant dimension)
-		if sq.mins[i] == sq.maxs[i] {
-			sq.maxs[i] = sq.mins[i] + 1e-6 // Avoid division by zero
-		}
-
-		rangeVal := sq.maxs[i] - sq.mins[i]
-		sq.scales[i] = 255.0 / rangeVal
-		sq.invScales[i] = rangeVal / 255.0
-	}
-
-	sq.trained = true
-	return nil
+	return sq.initScales()
 }
 
 // Encode quantizes a float32 vector to 8-bit representation.
@@ -217,6 +208,9 @@ func (sq *ScalarQuantizer) EncodeInto(v []float32, dst []byte) {
 
 		// Map to [0, 255]
 		normalized := (val - minVal) * scale
+		if scale > math.MaxFloat32 {
+			normalized = float32(255 * float64(val-minVal) / float64(maxVal-minVal))
+		}
 		dst[i] = uint8(normalized + 0.5) // Round to nearest
 	}
 }
@@ -303,27 +297,14 @@ func (sq *ScalarQuantizer) UnmarshalBinary(data []byte) error {
 
 	sq.mins = make([]float32, sq.dimension)
 	sq.maxs = make([]float32, sq.dimension)
-	sq.scales = make([]float32, sq.dimension)
-	sq.invScales = make([]float32, sq.dimension)
 
 	offset := 4
 	for i := 0; i < sq.dimension; i++ {
 		sq.mins[i] = math.Float32frombits(binary.LittleEndian.Uint32(data[offset : offset+4]))
 		sq.maxs[i] = math.Float32frombits(binary.LittleEndian.Uint32(data[offset+4 : offset+8]))
 		offset += 8
-
-		// Recompute scales
-		if sq.mins[i] == sq.maxs[i] {
-			sq.maxs[i] = sq.mins[i] + 1e-6
-		}
-		rangeVal := sq.maxs[i] - sq.mins[i]
-		sq.scales[i] = 255.0 / rangeVal
-		sq.invScales[i] = rangeVal / 255.0
 	}
-
-	sq.trained = true
-
-	return nil
+	return sq.initScales()
 }
 
 // CompressionRatio returns the memory compression ratio (always 4.0 for 8-bit quantization).

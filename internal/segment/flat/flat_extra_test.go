@@ -133,7 +133,7 @@ func TestFlatSegment_Extra_Coverage(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, h.Len())
 	top := h.Candidates[0]
-	assert.Equal(t, uint32(1), top.SegmentID)
+	assert.Equal(t, model.SegmentID(1), top.SegmentID)
 	assert.Equal(t, uint32(0), top.RowID)
 
 	// 6. Filter test
@@ -209,7 +209,7 @@ func TestFlatSegment_ErrorCases(t *testing.T) {
 
 	mainBlob := &bytesBlob{data: buf.Bytes()}
 	payloadBlob := &bytesBlob{data: payloadBuf.Bytes()}
-	s, mdErr := Open(context.Background(), mainBlob, WithPayloadBlob(payloadBlob), WithBlockCache(nil)) // Cover WithBlockCache
+	s, mdErr := Open(context.Background(), mainBlob, WithPayloadBlob(payloadBlob))
 	require.NoError(t, mdErr)
 	defer s.Close()
 

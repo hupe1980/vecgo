@@ -31,4 +31,4 @@ Fewer live records may satisfy the predicate. A threshold can also exclude match
 
 ## Why does an old index fail to open?
 
-Vecgo reads manifest format 4. For `ErrIncompatibleFormat`, rebuild from the original records in a new directory or prefix. Verify row counts, payloads and representative searches before switching readers.
+Vecgo reads manifest format 5. For `ErrIncompatibleFormat`, rebuild from the original records in a new directory or prefix. Verify row counts, payloads and representative searches before switching readers.

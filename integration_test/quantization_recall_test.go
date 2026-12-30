@@ -44,8 +44,8 @@ func TestQuantizationRecall(t *testing.T) {
 			dim:          128,
 		},
 		{
-			name:         "RaBitQ",
-			quantization: vecgo.QuantizationTypeRaBitQ,
+			name:         "SignNorm",
+			quantization: vecgo.QuantizationTypeSignNorm,
 			minRecall:    0.75, // Binary quantization has lower base recall
 			vectorCount:  500,
 			dim:          128,

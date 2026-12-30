@@ -138,9 +138,9 @@ type ColumnarStore struct {
 
 	mu sync.RWMutex
 	// deleted  []uint64 // Removed in favor of atomic.Pointer
-	versions []uint64 // Version numbers for each vector (optional)
-	count    uint64   // Total vectors (including deleted)
-	live     uint64   // Live (non-deleted) vectors
+
+	count uint64 // Total vectors (including deleted)
+	live  uint64 // Live (non-deleted) vectors
 
 	acquirer arena.MemoryAcquirer
 }
@@ -162,8 +162,7 @@ func (s *ColumnarStore) Close() error {
 }
 
 // New creates a new in-memory columnar store with the given dimension.
-// The store is created without pre-allocated memory. Call Preallocate()
-// to acquire initial memory with fail-fast semantics.
+// Vector storage grows on demand under the managed memory budget.
 func New(dim int, acquirer arena.MemoryAcquirer) (*ColumnarStore, error) {
 	if dim <= 0 {
 		dim = 1
@@ -177,8 +176,8 @@ func New(dim int, acquirer arena.MemoryAcquirer) (*ColumnarStore, error) {
 	// Start with empty slice - no memory acquisition needed
 	data := make([]float32, 0)
 	s := &ColumnarStore{
-		dim:      dimU32,
-		versions: make([]uint64, 0, 1024),
+		dim: dimU32,
+
 		acquirer: acquirer,
 	}
 	s.data.Store(&data)
@@ -187,44 +186,6 @@ func New(dim int, acquirer arena.MemoryAcquirer) (*ColumnarStore, error) {
 	s.deleted.Store(&deleted)
 
 	return s, nil
-}
-
-// Preallocate acquires initial memory for ~1K vectors.
-// This is optional - the store will grow on demand during Append.
-// Use this to fail fast if memory is not available.
-func (s *ColumnarStore) Preallocate() error {
-	initialCap := 1024 * int(s.dim)
-
-	if s.acquirer != nil {
-		if err := s.acquirer.AcquireMemory(int64(initialCap * 4)); err != nil {
-			return fmt.Errorf("failed to acquire initial memory: %w", err)
-		}
-	}
-
-	// Allocate aligned memory for SIMD operations
-	data := mem.AllocAlignedFloat32(initialCap)
-	data = data[:0]
-	s.data.Store(&data)
-
-	return nil
-}
-
-// ReserveForAppend pre-acquires memory for n vectors.
-// This is the fail-fast phase of the two-phase append pattern.
-// Use this before calling Append to fail early if memory is unavailable.
-//
-// Example:
-//
-//	if err := store.ReserveForAppend(n); err != nil {
-//	    return err // Out of memory
-//	}
-//	id, err := store.Append(vec) // Will complete (memory reserved)
-func (s *ColumnarStore) ReserveForAppend(n int) error {
-	if s.acquirer == nil || n <= 0 {
-		return nil
-	}
-	bytes := int64(n * int(s.dim) * 4)
-	return s.acquirer.AcquireMemory(bytes)
 }
 
 // Dimension returns the vector dimensionality.
@@ -252,11 +213,6 @@ func (s *ColumnarStore) Size() int64 {
 	if deleted != nil {
 		size += int64(cap(*deleted)) * 8
 	}
-	// Add versions size
-	s.mu.RLock()
-	size += int64(cap(s.versions)) * 8
-	s.mu.RUnlock()
-
 	return size
 }
 
@@ -379,10 +335,6 @@ func (s *ColumnarStore) GetVectorUnsafe(id model.RowID) ([]float32, bool) {
 
 // SetVector sets (or replaces) the vector at the given ID.
 // This is part of the vectorstore.VectorStore interface.
-//
-// This method is non-cancelable by design. Once called, the mutation will
-// complete atomically. For cancelable resource acquisition, use ReserveForAppend
-// before calling this method.
 func (s *ColumnarStore) SetVector(id model.RowID, v []float32) error {
 	if len(v) != int(s.dim) {
 		return ErrWrongDimension
@@ -444,7 +396,7 @@ func (s *ColumnarStore) growAndSet(id model.RowID, requiredLen int, currentData,
 		newCap := max(len(currentData)*2, requiredLen*2)
 
 		// Memory acquisition is non-blocking fail-fast. Once mutation starts,
-		// it must complete. Callers wanting cancellation should use ReserveForAppend.
+		// it must complete.
 		if s.acquirer != nil {
 			delta := int64(newCap*4 - cap(currentData)*4)
 			if delta > 0 {
@@ -479,10 +431,6 @@ func (s *ColumnarStore) growAndSet(id model.RowID, requiredLen int, currentData,
 }
 
 // Append adds a new vector and returns its ID.
-//
-// This method is non-cancelable by design. Once called, the mutation will
-// complete atomically. For cancelable resource acquisition, use ReserveForAppend
-// before calling this method.
 func (s *ColumnarStore) Append(v []float32) (model.RowID, error) {
 	if len(v) != int(s.dim) {
 		return 0, ErrWrongDimension
@@ -509,7 +457,7 @@ func (s *ColumnarStore) Append(v []float32) (model.RowID, error) {
 		newCap := max(requiredLen*2, len(currentData)*2)
 
 		// Memory acquisition is non-blocking fail-fast. Once mutation starts,
-		// it must complete. Callers wanting cancellation should use ReserveForAppend.
+		// it must complete.
 		if s.acquirer != nil {
 			delta := int64(newCap*4 - cap(currentData)*4)
 			if delta > 0 {

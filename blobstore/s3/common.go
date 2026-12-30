@@ -17,6 +17,7 @@ import (
 
 func (s *Store) list(ctx context.Context, fullPrefix, prefix string) ([]string, error) {
 	var keys []string
+	seen := make(map[string]bool)
 	paginator := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
 		Bucket: aws.String(s.bucket), Prefix: aws.String(fullPrefix),
 	})
@@ -25,7 +26,17 @@ func (s *Store) list(ctx context.Context, fullPrefix, prefix string) ([]string, 
 		if err != nil {
 			return nil, err
 		}
+		if aws.ToBool(page.IsTruncated) {
+			token := aws.ToString(page.NextContinuationToken)
+			if token == "" || seen[token] {
+				return nil, errors.New("s3: incomplete listing, missing or repeated continuation token")
+			}
+			seen[token] = true
+		}
 		for _, obj := range page.Contents {
+			if obj.Key == nil {
+				return nil, errors.New("s3: incomplete listing, missing object key")
+			}
 			name, ok := strings.CutPrefix(aws.ToString(obj.Key), s.prefix)
 			if ok && name != "" && strings.HasPrefix(name, prefix) {
 				keys = append(keys, name)

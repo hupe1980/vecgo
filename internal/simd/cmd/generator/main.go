@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"flag"
 	"fmt"
+	"go/format"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,19 +17,20 @@ import (
 )
 
 const (
-	archARM64 = "arm64"
-	archAMD64 = "amd64"
+	archARM64   = "arm64"
+	archAMD64   = "amd64"
+	float32Type = "float32"
 )
 
 var (
+	all         = flag.String("all", "", "regenerate a SIMD package from its src directory")
+	check       = flag.Bool("check", false, "verify -all output without writing files")
 	verbose     = flag.Bool("v", false, "verbose output")
 	optimize    = flag.String("O", "3", "optimization level")
 	output      = flag.String("o", "", "output directory (default: internal/simd)")
 	arch        = flag.String("arch", "", "target architecture (arm64, amd64)")
 	goos        = flag.String("goos", "", "target OS (linux, darwin)")
-	noTail      = flag.Bool("no-tail", false, "define SIMD_NO_TAIL when compiling C (omit scalar tails in kernels that support it)")
 	emitGoStubs = flag.Bool("go-stubs", true, "emit a Go file containing //go:noescape declarations matching parsed C signatures")
-	allowRelocs = flag.Bool("allow-relocs", false, "allow relocations in the compiled object (unsafe with raw WORD emission)")
 	keepTemp    = flag.Bool("keep-temp", false, "keep temporary assembly/object files for debugging")
 	defines     multiFlag
 )
@@ -39,6 +41,17 @@ func init() {
 
 func main() {
 	flag.Parse()
+	if *all != "" {
+		if err := generateAll(*all, *check); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if *check {
+		fmt.Fprintln(os.Stderr, "-check requires -all")
+		os.Exit(1)
+	}
 
 	if *arch == "" || *goos == "" {
 		fmt.Fprintln(os.Stderr, "must specify -arch and -goos explicitly")
@@ -64,9 +77,7 @@ func main() {
 		OptLevel:    *optimize,
 		Arch:        *arch,
 		OS:          *goos,
-		NoTail:      *noTail,
 		EmitGoStubs: *emitGoStubs,
-		AllowReloc:  *allowRelocs,
 		KeepTemp:    *keepTemp,
 		Defines:     append([]string(nil), defines...),
 	}
@@ -87,9 +98,7 @@ type Generator struct {
 	Arch       string
 	OS         string
 
-	NoTail      bool
 	EmitGoStubs bool
-	AllowReloc  bool
 	KeepTemp    bool
 	Defines     []string
 }
@@ -104,12 +113,11 @@ func (m *multiFlag) Set(value string) error {
 }
 
 type Function struct {
-	Name            string
-	Lines           []AsmLine
-	Parameters      []Parameter
-	ArgOffsets      map[string]int
-	ReturnType      string
-	StackParamCount int // Number of parameters pushed to stack (AMD64 overflow params)
+	Name       string
+	Lines      []AsmLine
+	Parameters []Parameter
+	ArgOffsets map[string]int
+	ReturnType string
 }
 
 type Parameter struct {
@@ -146,10 +154,8 @@ func (g *Generator) Generate() error {
 	if err != nil {
 		return err
 	}
-	if !g.AllowReloc {
-		if err := g.validateNoRelocations(absPath); err != nil {
-			return err
-		}
+	if err := g.validateNoRelocations(absPath); err != nil {
+		return err
 	}
 
 	// Parse C source to extract function signatures
@@ -163,12 +169,17 @@ func (g *Generator) Generate() error {
 		return err
 	}
 
+	if len(functions) == 0 || len(functions) != len(functionSigs) {
+		return fmt.Errorf("source declares %d functions, compiler emitted %d", len(functionSigs), len(functions))
+	}
 	// Attach parameter info from C source to functions
 	for name, fn := range functions {
 		if sig, ok := functionSigs[name]; ok {
 			fn.Parameters = sig.Parameters
 			fn.ReturnType = sig.ReturnType
 			fn.ArgOffsets = sig.ArgOffsets
+		} else {
+			return fmt.Errorf("missing C declaration for %s", name)
 		}
 	}
 
@@ -322,7 +333,11 @@ func (g *Generator) generateGoStubs(functions map[string]*Function) error {
 		fmt.Fprintf(&buf, "func %s(%s)%s\n\n", name, strings.Join(params, ", "), retType)
 	}
 
-	return os.WriteFile(goFile, buf.Bytes(), 0600)
+	src, err := format.Source(buf.Bytes())
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(goFile, src, 0600)
 }
 
 // isPointerType checks if a C type is a pointer type.
@@ -338,7 +353,7 @@ func isFloatType(cType string) bool {
 		return false
 	}
 	return cType == "float" || cType == "double" ||
-		cType == "float32" || cType == "float64"
+		cType == float32Type || cType == "float64"
 }
 
 func cTypeToGo(cType string) string {
@@ -351,7 +366,7 @@ func cTypeToGo(cType string) string {
 
 	switch cType {
 	case "float":
-		return "float32"
+		return float32Type
 	case "double":
 		return "float64"
 	case "int", "int32_t":
@@ -417,15 +432,12 @@ func (g *Generator) compileToAssembly() (string, error) {
 		"-fno-slp-vectorize",
 	}
 
-	if g.NoTail {
-		args = append(args, "-DSIMD_NO_TAIL")
-	}
 	for _, d := range g.Defines {
 		args = append(args, "-D"+d)
 	}
 
 	if g.Arch == archARM64 {
-		args = append(args, "-ffixed-x18")
+		args = append(args, "-ffixed-x18", "-ffixed-x28")
 
 		// Detect SIMD instruction set from filename and add appropriate flags
 		baseName := strings.ToLower(filepath.Base(g.SourcePath))
@@ -443,9 +455,9 @@ func (g *Generator) compileToAssembly() (string, error) {
 		// Detect SIMD instruction set from filename and add appropriate flags
 		baseName := strings.ToLower(filepath.Base(g.SourcePath))
 		if strings.Contains(baseName, "avx512") {
-			args = append(args, "-mavx512f", "-mavx512dq", "-mavx2", "-mfma", "-mf16c", "-mavx512vl", "-mavx512bw", "-mavx512vpopcntdq")
+			args = append(args, "-mavx512f", "-mavx512dq", "-mavx2", "-mfma", "-mavx512vl", "-mavx512bw", "-mavx512vpopcntdq")
 		} else if strings.Contains(baseName, "avx") {
-			args = append(args, "-mavx2", "-mfma", "-mf16c")
+			args = append(args, "-mavx2", "-mfma")
 		}
 	}
 
@@ -491,7 +503,7 @@ func (g *Generator) validateNoRelocations(objPath string) error {
 
 	// Heuristic: relocation dumps contain 'RELOCATION RECORDS' headers.
 	if strings.Contains(text, "RELOCATION") || strings.Contains(text, "Relocations") {
-		return fmt.Errorf("object contains relocations; raw WORD emission is unsafe. Rework the C to avoid literal pools/calls, or rerun with -allow-relocs.\nllvm-objdump -r output:\n%s", text)
+		return fmt.Errorf("object contains relocations; raw WORD emission is unsafe. Rework the C to avoid literal pools/calls.\nllvm-objdump -r output:\n%s", text)
 	}
 	return nil
 }
@@ -723,6 +735,10 @@ func isHex(s string) bool {
 // Go assembly generation
 // ------------------------------------------------------------
 
+// These instructions are emitted as raw bytes. The Go runtime cannot
+// describe hidden stack adjustments or calls in a zero-frame leaf.
+var unsafeLeaf = regexp.MustCompile(`\b(sp|rsp|esp|rbp|ebp|pushq?|popq?|x18|w18|x28|w28|r14[a-z]*|callq?|bl|blr)\b`)
+
 func (g *Generator) generateGoAsm(functions map[string]*Function) error {
 	base := strings.TrimSuffix(filepath.Base(g.SourcePath), filepath.Ext(g.SourcePath))
 	out := filepath.Join(g.OutputDir, base+".s")
@@ -743,8 +759,7 @@ func (g *Generator) generateGoAsm(functions map[string]*Function) error {
 		// Calculate frame size: each parameter is 8 bytes on 64-bit platforms
 		numParams := len(fn.Parameters)
 		if numParams == 0 {
-			// Default to 4 parameters if not parsed
-			numParams = 4
+			return fmt.Errorf("%s: missing argument list", name)
 		}
 		argSize := numParams * 8
 		retSize := 0
@@ -772,7 +787,11 @@ func (g *Generator) generateGoAsm(functions map[string]*Function) error {
 				}
 				if isFloatType(param.Type) {
 					if floatRegIdx < len(floatRegisters) {
-						fmt.Fprintf(&buf, "\tFMOVD %s+%d(FP), %s\n", param.Name, offset, floatRegisters[floatRegIdx])
+						mov := "FMOVD"
+						if cTypeToGo(param.Type) == float32Type {
+							mov = "FMOVS"
+						}
+						fmt.Fprintf(&buf, "\t%s %s+%d(FP), %s\n", mov, param.Name, offset, floatRegisters[floatRegIdx])
 						floatRegIdx++
 					}
 				} else {
@@ -787,19 +806,10 @@ func (g *Generator) generateGoAsm(functions map[string]*Function) error {
 			// Generate parameter loads for AMD64 (System V ABI)
 			// Integers/pointers go to DI, SI, DX, CX, R8, R9
 			// Floats/doubles go to XMM0-XMM7
-			// Parameters beyond 6 integers must be pushed onto the stack
-			// in reverse order so C code can access them at expected offsets.
 			intRegisters := []string{"DI", "SI", "DX", "CX", "R8", "R9"}
 			floatRegisters := []string{"X0", "X1", "X2", "X3", "X4", "X5", "X6", "X7"}
 			intRegIdx := 0
 			floatRegIdx := 0
-
-			// Track parameters that exceed register count (need stack passing)
-			type stackParam struct {
-				name     string
-				fpOffset int
-			}
-			var stackParams []stackParam
 
 			for i, param := range fn.Parameters {
 				offset := i * 8
@@ -808,7 +818,11 @@ func (g *Generator) generateGoAsm(functions map[string]*Function) error {
 				}
 				if isFloatType(param.Type) {
 					if floatRegIdx < len(floatRegisters) {
-						fmt.Fprintf(&buf, "\tMOVSD %s+%d(FP), %s\n", param.Name, offset, floatRegisters[floatRegIdx])
+						mov := "MOVSD"
+						if cTypeToGo(param.Type) == float32Type {
+							mov = "MOVSS"
+						}
+						fmt.Fprintf(&buf, "\t%s %s+%d(FP), %s\n", mov, param.Name, offset, floatRegisters[floatRegIdx])
 						floatRegIdx++
 					}
 				} else {
@@ -816,46 +830,25 @@ func (g *Generator) generateGoAsm(functions map[string]*Function) error {
 						fmt.Fprintf(&buf, "\tMOVQ %s+%d(FP), %s\n", param.Name, offset, intRegisters[intRegIdx])
 						intRegIdx++
 					} else {
-						// Integer parameter beyond 6th - needs stack passing
-						stackParams = append(stackParams, stackParam{
-							name:     param.Name,
-							fpOffset: offset,
-						})
-						intRegIdx++
+						return fmt.Errorf("%s requires stack arguments", fn.Name)
 					}
 				}
 			}
-
-			// Push overflow parameters onto stack in reverse order
-			// This places them where System V ABI expects: param7 at RSP+8 after return
-			// The C code will access them at predictable offsets after its prologue
-			if len(stackParams) > 0 {
-				for i := len(stackParams) - 1; i >= 0; i-- {
-					fmt.Fprintf(&buf, "\tPUSHQ %s+%d(FP)\n", stackParams[i].name, stackParams[i].fpOffset)
-				}
-				// Push dummy value for 16-byte stack alignment (System V ABI requirement)
-				buf.WriteString("\tPUSHQ $0\n")
-			}
-
 			buf.WriteString("\n")
-
-			// Store stack param count for epilogue generation
-			fn.StackParamCount = len(stackParams)
 		}
 
 		for _, l := range fn.Lines {
+			if len(l.Binary) == 0 || l.Disasm == "" || strings.Contains(l.Disasm, "<unknown>") {
+				return fmt.Errorf("%s: missing instruction for %q", fn.Name, l.Assembly)
+			}
+			if unsafeLeaf.MatchString(l.Disasm) {
+				return fmt.Errorf("%s requires a frame or reserved register: %s", fn.Name, l.Disasm)
+			}
 			for _, lbl := range l.Labels {
 				fmt.Fprintf(&buf, "%s:\n", lbl)
 			}
 
 			if l.Assembly == "ret" || l.Assembly == "retq" {
-				// Pop stack parameters before return (AMD64 overflow params)
-				// We pushed N params + 1 alignment dummy, so pop N+1 times
-				if g.Arch == archAMD64 && fn.StackParamCount > 0 {
-					for i := 0; i <= fn.StackParamCount; i++ {
-						buf.WriteString("\tPOPQ AX\n") // Use AX as scratch (will be clobbered)
-					}
-				}
 				if fn.ReturnType != "void" && fn.ReturnType != "" {
 					retOffset := argSize
 					if g.Arch == "arm64" {

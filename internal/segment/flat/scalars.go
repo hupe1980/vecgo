@@ -116,27 +116,45 @@ func (idx scalarIndex) selectRows(f metadata.Filter) (selection, bool) {
 	return selection{ints: c.ints, floats: c.floats}.numeric(f)
 }
 
-// Select a small exact set, narrowing repeated bounds on its sorted column
-// in place. Only skip document evaluation when every predicate is accounted for.
+// Intersect numeric bounds by column before picking the smallest posting.
+// Predicates on other columns still require a document check.
 func (idx scalarIndex) narrowest(filters []metadata.Filter) (best selection, indexed, complete bool) {
-	var key string
-	covered := 0
+	if len(filters) == 1 {
+		s, ok := idx.selectRows(filters[0])
+		return s, ok, ok
+	}
+	type span struct {
+		selection
+		bounds int
+	}
+	ranges := make(map[string]span)
 	for _, f := range filters {
-		if indexed && f.Key == key {
-			if subset, ok := best.numeric(f); ok {
-				best = subset
-				covered++
-				continue
+		var s selection
+		var ok bool
+		covered := 1
+		if prev, found := ranges[f.Key]; found {
+			s, ok = prev.numeric(f)
+			if ok {
+				covered += prev.bounds
 			}
 		}
-		if s, ok := idx.selectRows(f); ok && (!indexed || s.count() < best.count()) {
-			best, indexed, key, covered = s, true, f.Key, 1
-			if best.count() == 0 {
-				break
-			}
+		if !ok {
+			s, ok = idx.selectRows(f)
+		}
+		if !ok {
+			continue
+		}
+		if s.count() == 0 {
+			return s, true, true
+		}
+		if !indexed || s.count() < best.count() || covered == len(filters) {
+			best, indexed, complete = s, true, covered == len(filters)
+		}
+		if len(s.ints)+len(s.floats) > 0 {
+			ranges[f.Key] = span{s, covered}
 		}
 	}
-	return best, indexed, covered == len(filters)
+	return best, indexed, complete
 }
 
 func (s selection) row(i int) uint32 {

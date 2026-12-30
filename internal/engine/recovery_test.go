@@ -133,9 +133,7 @@ func TestReadOnlyMatrix(t *testing.T) {
 	for _, opt := range []Option{ReadOnly(), WithVersion(1), WithTimestamp(time.Now())} {
 		rd, err := OpenRemote(ctx, store, opt)
 		require.NoError(t, err)
-		batch := NewWriteBatch()
-		batch.AddDelete(id)
-		_, err = rd.ApplyBatch(ctx, batch)
+		_, err = rd.ApplyBatch(ctx, []BatchOp{{Type: OpDelete, ID: id}})
 		require.ErrorIs(t, err, ErrReadOnly)
 		_, err = rd.BatchInsert(ctx, [][]float32{v}, nil, nil)
 		require.ErrorIs(t, err, ErrReadOnly)

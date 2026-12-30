@@ -11,4 +11,3 @@ func dotBatchNeon(query unsafe.Pointer, targets unsafe.Pointer, dim int64, n int
 
 //go:noescape
 func squaredL2BatchNeon(query unsafe.Pointer, targets unsafe.Pointer, dim int64, n int64, out unsafe.Pointer)
-

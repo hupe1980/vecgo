@@ -21,21 +21,19 @@ TEXT ·dotProductAvx2(SB), NOSPLIT, $0-32
 	LONG $0x20fa8348 // cmpq	$0x20, %rdx
 	JLT LBB0_4
 	LONG $0x05f8c149 // sarq	$0x5, %r8
-	WORD $0x3145; BYTE $0xc9 // xorl	%r9d, %r9d
+	LONG $0x0060b941; WORD $0x0000 // movl	$0x60, %r9d
 	LONG $0xc957f0c5 // vxorps	%xmm1, %xmm1, %xmm1
 	LONG $0xd257e8c5 // vxorps	%xmm2, %xmm2, %xmm2
 	LONG $0xdb57e0c5 // vxorps	%xmm3, %xmm3, %xmm3
 LBB0_2:
-	QUAD $0x0001000f8c180f42; BYTE $0x00 // prefetcht0	0x100(%rdi,%r9)
-	QUAD $0x0001000e8c180f42; BYTE $0x00 // prefetcht0	0x100(%rsi,%r9)
-	LONG $0x107ca1c4; WORD $0x0f24 // vmovups	(%rdi,%r9), %ymm4
-	LONG $0x107ca1c4; WORD $0x0f6c; BYTE $0x20 // vmovups	0x20(%rdi,%r9), %ymm5
-	LONG $0x107ca1c4; WORD $0x0f74; BYTE $0x40 // vmovups	0x40(%rdi,%r9), %ymm6
-	LONG $0x107ca1c4; WORD $0x0f7c; BYTE $0x60 // vmovups	0x60(%rdi,%r9), %ymm7
-	LONG $0xb85da2c4; WORD $0x0e04 // vfmadd231ps	(%rsi,%r9), %ymm4, %ymm0 # ymm0 = (ymm4 * mem) + ymm0
-	LONG $0xb855a2c4; WORD $0x0e4c; BYTE $0x20 // vfmadd231ps	0x20(%rsi,%r9), %ymm5, %ymm1 # ymm1 = (ymm5 * mem) + ymm1
-	LONG $0xb84da2c4; WORD $0x0e54; BYTE $0x40 // vfmadd231ps	0x40(%rsi,%r9), %ymm6, %ymm2 # ymm2 = (ymm6 * mem) + ymm2
-	LONG $0xb845a2c4; WORD $0x0e5c; BYTE $0x60 // vfmadd231ps	0x60(%rsi,%r9), %ymm7, %ymm3 # ymm3 = (ymm7 * mem) + ymm3
+	LONG $0x107ca1c4; WORD $0x0f64; BYTE $0xa0 // vmovups	-0x60(%rdi,%r9), %ymm4
+	LONG $0x107ca1c4; WORD $0x0f6c; BYTE $0xc0 // vmovups	-0x40(%rdi,%r9), %ymm5
+	LONG $0x107ca1c4; WORD $0x0f74; BYTE $0xe0 // vmovups	-0x20(%rdi,%r9), %ymm6
+	LONG $0x107ca1c4; WORD $0x0f3c // vmovups	(%rdi,%r9), %ymm7
+	LONG $0xb85da2c4; WORD $0x0e44; BYTE $0xa0 // vfmadd231ps	-0x60(%rsi,%r9), %ymm4, %ymm0 # ymm0 = (ymm4 * mem) + ymm0
+	LONG $0xb855a2c4; WORD $0x0e4c; BYTE $0xc0 // vfmadd231ps	-0x40(%rsi,%r9), %ymm5, %ymm1 # ymm1 = (ymm5 * mem) + ymm1
+	LONG $0xb84da2c4; WORD $0x0e54; BYTE $0xe0 // vfmadd231ps	-0x20(%rsi,%r9), %ymm6, %ymm2 # ymm2 = (ymm6 * mem) + ymm2
+	LONG $0xb845a2c4; WORD $0x0e1c // vfmadd231ps	(%rsi,%r9), %ymm7, %ymm3 # ymm3 = (ymm7 * mem) + ymm3
 	LONG $0x80e98349 // subq	$-0x80, %r9
 	WORD $0xff49; BYTE $0xc8 // decq	%r8
 	JNE LBB0_2
@@ -92,25 +90,25 @@ LBB2_4:
 	LONG $0xc957f0c5 // vxorps	%xmm1, %xmm1, %xmm1
 	WORD $0x3145; BYTE $0xc9 // xorl	%r9d, %r9d
 LBB2_5:
-	LONG $0x317da2c4; WORD $0x0e14 // vpmovzxbd	(%rsi,%r9), %ymm2
+	LONG $0x317da2c4; WORD $0x0e14 // vpmovzxbd	(%rsi,%r9), %ymm2 # ymm2 = mem[0],zero,zero,zero,mem[1],zero,zero,zero,mem[2],zero,zero,zero,mem[3],zero,zero,zero,mem[4],zero,zero,zero,mem[5],zero,zero,zero,mem[6],zero,zero,zero,mem[7],zero,zero,zero
 	LONG $0xd2fefdc5 // vpaddd	%ymm2, %ymm0, %ymm2
 	LONG $0xdb57e0c5 // vxorps	%xmm3, %xmm3, %xmm3
 	LONG $0xe476ddc5 // vpcmpeqd	%ymm4, %ymm4, %ymm4
 	LONG $0x925de2c4; WORD $0x971c // vgatherdps	%ymm4, (%rdi,%ymm2,4), %ymm3
 	LONG $0xcb58f4c5 // vaddps	%ymm3, %ymm1, %ymm1
-	LONG $0x317da2c4; WORD $0x0e54; BYTE $0x08 // vpmovzxbd	0x8(%rsi,%r9), %ymm2
+	LONG $0x317da2c4; WORD $0x0e54; BYTE $0x08 // vpmovzxbd	0x8(%rsi,%r9), %ymm2 # ymm2 = mem[0],zero,zero,zero,mem[1],zero,zero,zero,mem[2],zero,zero,zero,mem[3],zero,zero,zero,mem[4],zero,zero,zero,mem[5],zero,zero,zero,mem[6],zero,zero,zero,mem[7],zero,zero,zero
 	LONG $0xd2fefdc5 // vpaddd	%ymm2, %ymm0, %ymm2
 	LONG $0xdb57e0c5 // vxorps	%xmm3, %xmm3, %xmm3
 	LONG $0xe476ddc5 // vpcmpeqd	%ymm4, %ymm4, %ymm4
 	QUAD $0x2000979c925de2c4; WORD $0x0000 // vgatherdps	%ymm4, 0x2000(%rdi,%ymm2,4), %ymm3
-	LONG $0x317da2c4; WORD $0x0e54; BYTE $0x10 // vpmovzxbd	0x10(%rsi,%r9), %ymm2
+	LONG $0x317da2c4; WORD $0x0e54; BYTE $0x10 // vpmovzxbd	0x10(%rsi,%r9), %ymm2 # ymm2 = mem[0],zero,zero,zero,mem[1],zero,zero,zero,mem[2],zero,zero,zero,mem[3],zero,zero,zero,mem[4],zero,zero,zero,mem[5],zero,zero,zero,mem[6],zero,zero,zero,mem[7],zero,zero,zero
 	LONG $0xcb58f4c5 // vaddps	%ymm3, %ymm1, %ymm1
 	LONG $0xd2fefdc5 // vpaddd	%ymm2, %ymm0, %ymm2
 	LONG $0xdb57e0c5 // vxorps	%xmm3, %xmm3, %xmm3
 	LONG $0xe476ddc5 // vpcmpeqd	%ymm4, %ymm4, %ymm4
 	QUAD $0x4000979c925de2c4; WORD $0x0000 // vgatherdps	%ymm4, 0x4000(%rdi,%ymm2,4), %ymm3
 	LONG $0xcb58f4c5 // vaddps	%ymm3, %ymm1, %ymm1
-	LONG $0x317da2c4; WORD $0x0e54; BYTE $0x18 // vpmovzxbd	0x18(%rsi,%r9), %ymm2
+	LONG $0x317da2c4; WORD $0x0e54; BYTE $0x18 // vpmovzxbd	0x18(%rsi,%r9), %ymm2 # ymm2 = mem[0],zero,zero,zero,mem[1],zero,zero,zero,mem[2],zero,zero,zero,mem[3],zero,zero,zero,mem[4],zero,zero,zero,mem[5],zero,zero,zero,mem[6],zero,zero,zero,mem[7],zero,zero,zero
 	LONG $0xd2fefdc5 // vpaddd	%ymm2, %ymm0, %ymm2
 	LONG $0xdb57e0c5 // vxorps	%xmm3, %xmm3, %xmm3
 	LONG $0xe476ddc5 // vpcmpeqd	%ymm4, %ymm4, %ymm4
@@ -127,7 +125,7 @@ LBB2_6:
 	WORD $0x0149; BYTE $0xf1 // addq	%rsi, %r9
 	WORD $0x3145; BYTE $0xd2 // xorl	%r10d, %r10d
 LBB2_8:
-	LONG $0x317d82c4; WORD $0xd114 // vpmovzxbd	(%r9,%r10,8), %ymm2
+	LONG $0x317d82c4; WORD $0xd114 // vpmovzxbd	(%r9,%r10,8), %ymm2 # ymm2 = mem[0],zero,zero,zero,mem[1],zero,zero,zero,mem[2],zero,zero,zero,mem[3],zero,zero,zero,mem[4],zero,zero,zero,mem[5],zero,zero,zero,mem[6],zero,zero,zero,mem[7],zero,zero,zero
 	LONG $0xd2fefdc5 // vpaddd	%ymm2, %ymm0, %ymm2
 	LONG $0xdb76e5c5 // vpcmpeqd	%ymm3, %ymm3, %ymm3
 	LONG $0xe457d8c5 // vxorps	%xmm4, %xmm4, %xmm4
@@ -192,17 +190,16 @@ TEXT ·scaleAvx2(SB), NOSPLIT, $0-24
 	JLO LBB3_4
 	WORD $0x8948; BYTE $0xf0 // movq	%rsi, %rax
 	LONG $0x05e8c148 // shrq	$0x5, %rax
-	WORD $0x8948; BYTE $0xf9 // movq	%rdi, %rcx
+	LONG $0x604f8d48 // leaq	0x60(%rdi), %rcx
 LBB3_3:
-	LONG $0x0089180f; WORD $0x0001; BYTE $0x00 // prefetcht0	0x100(%rcx)
-	LONG $0x0959fcc5 // vmulps	(%rcx), %ymm0, %ymm1
-	LONG $0x5159fcc5; BYTE $0x20 // vmulps	0x20(%rcx), %ymm0, %ymm2
-	LONG $0x5959fcc5; BYTE $0x40 // vmulps	0x40(%rcx), %ymm0, %ymm3
-	LONG $0x6159fcc5; BYTE $0x60 // vmulps	0x60(%rcx), %ymm0, %ymm4
-	LONG $0x0911fcc5 // vmovups	%ymm1, (%rcx)
-	LONG $0x5111fcc5; BYTE $0x20 // vmovups	%ymm2, 0x20(%rcx)
-	LONG $0x5911fcc5; BYTE $0x40 // vmovups	%ymm3, 0x40(%rcx)
-	LONG $0x6111fcc5; BYTE $0x60 // vmovups	%ymm4, 0x60(%rcx)
+	LONG $0x4959fcc5; BYTE $0xa0 // vmulps	-0x60(%rcx), %ymm0, %ymm1
+	LONG $0x5159fcc5; BYTE $0xc0 // vmulps	-0x40(%rcx), %ymm0, %ymm2
+	LONG $0x5959fcc5; BYTE $0xe0 // vmulps	-0x20(%rcx), %ymm0, %ymm3
+	LONG $0x2159fcc5 // vmulps	(%rcx), %ymm0, %ymm4
+	LONG $0x4911fcc5; BYTE $0xa0 // vmovups	%ymm1, -0x60(%rcx)
+	LONG $0x5111fcc5; BYTE $0xc0 // vmovups	%ymm2, -0x40(%rcx)
+	LONG $0x5911fcc5; BYTE $0xe0 // vmovups	%ymm3, -0x20(%rcx)
+	LONG $0x2111fcc5 // vmovups	%ymm4, (%rcx)
 	LONG $0x80e98348 // subq	$-0x80, %rcx
 	WORD $0xff48; BYTE $0xc8 // decq	%rax
 	JNE LBB3_3
@@ -257,21 +254,19 @@ TEXT ·squaredL2Avx2(SB), NOSPLIT, $0-32
 	LONG $0x20fa8348 // cmpq	$0x20, %rdx
 	JLT LBB1_4
 	LONG $0x05f8c149 // sarq	$0x5, %r8
-	WORD $0x3145; BYTE $0xc9 // xorl	%r9d, %r9d
+	LONG $0x0060b941; WORD $0x0000 // movl	$0x60, %r9d
 	LONG $0xc957f0c5 // vxorps	%xmm1, %xmm1, %xmm1
 	LONG $0xd257e8c5 // vxorps	%xmm2, %xmm2, %xmm2
 	LONG $0xdb57e0c5 // vxorps	%xmm3, %xmm3, %xmm3
 LBB1_2:
-	QUAD $0x0001000f8c180f42; BYTE $0x00 // prefetcht0	0x100(%rdi,%r9)
-	QUAD $0x0001000e8c180f42; BYTE $0x00 // prefetcht0	0x100(%rsi,%r9)
-	LONG $0x107ca1c4; WORD $0x0f24 // vmovups	(%rdi,%r9), %ymm4
-	LONG $0x107ca1c4; WORD $0x0f6c; BYTE $0x20 // vmovups	0x20(%rdi,%r9), %ymm5
-	LONG $0x107ca1c4; WORD $0x0f74; BYTE $0x40 // vmovups	0x40(%rdi,%r9), %ymm6
-	LONG $0x107ca1c4; WORD $0x0f7c; BYTE $0x60 // vmovups	0x60(%rdi,%r9), %ymm7
-	LONG $0x5c5ca1c4; WORD $0x0e24 // vsubps	(%rsi,%r9), %ymm4, %ymm4
-	LONG $0x5c54a1c4; WORD $0x0e6c; BYTE $0x20 // vsubps	0x20(%rsi,%r9), %ymm5, %ymm5
-	LONG $0x5c4ca1c4; WORD $0x0e74; BYTE $0x40 // vsubps	0x40(%rsi,%r9), %ymm6, %ymm6
-	LONG $0x5c44a1c4; WORD $0x0e7c; BYTE $0x60 // vsubps	0x60(%rsi,%r9), %ymm7, %ymm7
+	LONG $0x107ca1c4; WORD $0x0f64; BYTE $0xa0 // vmovups	-0x60(%rdi,%r9), %ymm4
+	LONG $0x107ca1c4; WORD $0x0f6c; BYTE $0xc0 // vmovups	-0x40(%rdi,%r9), %ymm5
+	LONG $0x107ca1c4; WORD $0x0f74; BYTE $0xe0 // vmovups	-0x20(%rdi,%r9), %ymm6
+	LONG $0x107ca1c4; WORD $0x0f3c // vmovups	(%rdi,%r9), %ymm7
+	LONG $0x5c5ca1c4; WORD $0x0e64; BYTE $0xa0 // vsubps	-0x60(%rsi,%r9), %ymm4, %ymm4
+	LONG $0x5c54a1c4; WORD $0x0e6c; BYTE $0xc0 // vsubps	-0x40(%rsi,%r9), %ymm5, %ymm5
+	LONG $0x5c4ca1c4; WORD $0x0e74; BYTE $0xe0 // vsubps	-0x20(%rsi,%r9), %ymm6, %ymm6
+	LONG $0x5c44a1c4; WORD $0x0e3c // vsubps	(%rsi,%r9), %ymm7, %ymm7
 	LONG $0xb85de2c4; BYTE $0xc4 // vfmadd231ps	%ymm4, %ymm4, %ymm0 # ymm0 = (ymm4 * ymm4) + ymm0
 	LONG $0xb855e2c4; BYTE $0xcd // vfmadd231ps	%ymm5, %ymm5, %ymm1 # ymm1 = (ymm5 * ymm5) + ymm1
 	LONG $0xb84de2c4; BYTE $0xd6 // vfmadd231ps	%ymm6, %ymm6, %ymm2 # ymm2 = (ymm6 * ymm6) + ymm2

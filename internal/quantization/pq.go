@@ -210,13 +210,9 @@ func (pq *ProductQuantizer) Decode(codes []byte) ([]float32, error) {
 		centroidStart := codebookStart + centroidIdx*subvectorDim
 		start := m * subvectorDim
 
-		// Bounds check elimination hint for the inner loop
-		// We know centroidStart + subvectorDim <= len(codebooks)
-		// and start + subvectorDim <= len(reconstructed)
-		// But it's hard to hint for dynamic ranges.
-		// Let's try to slice the arrays to fixed ranges if possible, or just use local variables.
-
-		// Slicing might help
+		if centroidIdx >= numCentroids {
+			return nil, errors.New("invalid PQ centroid")
+		}
 		src := codebooks[centroidStart : centroidStart+subvectorDim]
 		dst := reconstructed[start : start+subvectorDim]
 
@@ -236,6 +232,9 @@ func (pq *ProductQuantizer) ComputeAsymmetricDistance(query []float32, codes []b
 		return 0, errors.New("ProductQuantizer not trained")
 	}
 
+	if len(query) != pq.dimension || len(codes) != pq.numSubvectors {
+		return 0, errors.New("invalid PQ query or code length")
+	}
 	var distance float32
 
 	// Compute distance contribution from each subvector
@@ -245,6 +244,9 @@ func (pq *ProductQuantizer) ComputeAsymmetricDistance(query []float32, codes []b
 		querySubvec := query[start:end]
 
 		centroidIdx := int(codes[m])
+		if centroidIdx >= pq.numCentroids {
+			return 0, errors.New("invalid PQ centroid")
+		}
 		scale := pq.scales[m]
 		offset := pq.offsets[m]
 
@@ -466,11 +468,23 @@ func (pq *ProductQuantizer) SetCodebooks(codebooks []int8, scales, offsets []flo
 // from query subvector m to centroid k.
 // This enables fast ADC computation using SIMD.
 func (pq *ProductQuantizer) BuildDistanceTable(query []float32) ([]float32, error) {
+	return pq.DistanceTableInto(query, nil)
+}
+
+// DistanceTableInto reuses dst for the M contiguous rows of centroid distances.
+func (pq *ProductQuantizer) DistanceTableInto(query, dst []float32) ([]float32, error) {
+	if !pq.trained {
+		return nil, errors.New("product quantizer is not trained")
+	}
 	if len(query) != pq.dimension {
 		return nil, fmt.Errorf("query dimension mismatch: expected %d, got %d", pq.dimension, len(query))
 	}
 
-	table := make([]float32, pq.numSubvectors*pq.numCentroids)
+	size := pq.numSubvectors * pq.numCentroids
+	if cap(dst) < size {
+		dst = make([]float32, size)
+	}
+	table := dst[:size]
 
 	for m := 0; m < pq.numSubvectors; m++ {
 		start := m * pq.subvectorDim
@@ -493,8 +507,20 @@ func (pq *ProductQuantizer) BuildDistanceTable(query []float32) ([]float32, erro
 // AdcDistance computes the approximate distance between a query (represented by the distance table)
 // and a quantized vector (represented by codes).
 func (pq *ProductQuantizer) AdcDistance(table []float32, codes []byte) (float32, error) {
-	if len(codes) != pq.numSubvectors {
-		return 0, errors.New("codes length mismatch")
+	if len(codes) != pq.numSubvectors || len(table) != pq.numSubvectors*pq.numCentroids {
+		return 0, errors.New("invalid PQ table or code length")
 	}
-	return simd.PqAdcLookup(table, codes, pq.numSubvectors), nil
+	// The SIMD kernel has a fixed 256-entry stride. Smaller trained tables
+	// are packed, and each code must identify a centroid within its own row.
+	if pq.numCentroids == 256 {
+		return simd.PqAdcLookup(table, codes, pq.numSubvectors), nil
+	}
+	var d float32
+	for i, code := range codes {
+		if int(code) >= pq.numCentroids {
+			return 0, errors.New("invalid PQ centroid")
+		}
+		d += table[i*pq.numCentroids+int(code)]
+	}
+	return d, nil
 }

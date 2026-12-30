@@ -10,9 +10,9 @@ TEXT ·dotProductSve2(SB), NOSPLIT, $0-32
 	MOVD n+16(FP), R2
 	MOVD result+24(FP), R3
 
+	WORD $0x2598e3e0 // ptrue	p0.s
 	WORD $0x25b8c000 // mov	z0.s, #0x0              // =0
 	WORD $0x04a0e3e8 // cntw	x8
-	WORD $0x2598e3e0 // ptrue	p0.s
 	WORD $0xeb02011f // cmp	x8, x2
 	WORD $0x5400006d // b.le	0x1c <dotProductSve2+0x1c>
 	WORD $0xaa1f03e8 // mov	x8, xzr
@@ -24,8 +24,8 @@ LBB0_3:
 	WORD $0xa5484022 // ld1w	{ z2.s }, p0/z, [x1, x8, lsl #2]
 	WORD $0x04b0e3e8 // incw	x8
 	WORD $0xaa0803e9 // mov	x9, x8
-	WORD $0x65a20020 // fmla	z0.s, p0/m, z1.s, z2.s
 	WORD $0x04b0e3e9 // incw	x9
+	WORD $0x65a20020 // fmla	z0.s, p0/m, z1.s, z2.s
 	WORD $0xeb02013f // cmp	x9, x2
 	WORD $0x54ffff2d // b.le	0x20 <dotProductSve2+0x20>
 LBB0_4:
@@ -140,9 +140,9 @@ TEXT ·squaredL2Sve2(SB), NOSPLIT, $0-32
 	MOVD n+16(FP), R2
 	MOVD result+24(FP), R3
 
+	WORD $0x2598e3e0 // ptrue	p0.s
 	WORD $0x25b8c000 // mov	z0.s, #0x0              // =0
 	WORD $0x04a0e3e8 // cntw	x8
-	WORD $0x2598e3e0 // ptrue	p0.s
 	WORD $0xeb02011f // cmp	x8, x2
 	WORD $0x5400006d // b.le	0x13c <squaredL2Sve2+0x1c>
 	WORD $0xaa1f03e8 // mov	x8, xzr
@@ -153,11 +153,11 @@ LBB2_3:
 	WORD $0xa5484001 // ld1w	{ z1.s }, p0/z, [x0, x8, lsl #2]
 	WORD $0xa5484022 // ld1w	{ z2.s }, p0/z, [x1, x8, lsl #2]
 	WORD $0x04b0e3e8 // incw	x8
-	WORD $0x65820421 // fsub	z1.s, z1.s, z2.s
 	WORD $0xaa0803e9 // mov	x9, x8
 	WORD $0x04b0e3e9 // incw	x9
-	WORD $0x65a10020 // fmla	z0.s, p0/m, z1.s, z1.s
+	WORD $0x65820421 // fsub	z1.s, z1.s, z2.s
 	WORD $0xeb02013f // cmp	x9, x2
+	WORD $0x65a10020 // fmla	z0.s, p0/m, z1.s, z1.s
 	WORD $0x54ffff0d // b.le	0x140 <squaredL2Sve2+0x20>
 LBB2_4:
 	WORD $0xeb02011f // cmp	x8, x2

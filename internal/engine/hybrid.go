@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"math/big"
 	"slices"
 	"time"
 
@@ -24,6 +25,7 @@ func (e *Engine) HybridSearch(ctx context.Context, q []float32, text string, k, 
 	if err != nil {
 		return nil, err
 	}
+	defer func() { e.metrics.OnSearch(time.Since(start), "hybrid", o.K, len(rows), err) }()
 	if rrfK < 0 {
 		return nil, fmt.Errorf("%w: negative rank constant", ErrInvalidArgument)
 	}
@@ -45,13 +47,16 @@ func (e *Engine) HybridSearch(ctx context.Context, q []float32, text string, k, 
 			o.Stats.Strategy = "hybrid"
 		}()
 	}
+	// A plug-in can reuse the caller's filter during the lexical search.
+	o.Filter = o.Filter.Clone()
 	live := e.pkIndex.Count()
 	k = min(k, live)
 	window := min(live, max(50, k+min(k, live-k)))
 	vector := o
 	vector.K = window
 	vector.IncludeVector, vector.IncludeMetadata, vector.IncludePayload = false, false, false
-	vec, err := e.searchLocked(ctx, q, vector)
+	var strategy string
+	vec, err := e.searchLocked(ctx, q, vector, nil, &strategy)
 	if err != nil || k == 0 {
 		return nil, err
 	}
@@ -67,7 +72,11 @@ func (e *Engine) HybridSearch(ctx context.Context, q []float32, text string, k, 
 			return false, ErrCorrupt
 		}
 		row := uint32(loc.RowID)
-		if stored, ok := seg.GetID(ctx, row); !ok || stored != id {
+		var keys [1]model.ID
+		if err := seg.FetchIDs(ctx, []uint32{row}, keys[:]); err != nil {
+			return false, err
+		}
+		if keys[0] != id {
 			return false, ErrCorrupt
 		}
 		return seg.MatchesMetadata(ctx, row, o.Filter)
@@ -87,9 +96,12 @@ func (e *Engine) HybridSearch(ctx context.Context, q []float32, text string, k, 
 	if err != nil {
 		return nil, fmt.Errorf("lexical search: %w", err)
 	}
-	scores := make(map[model.ID]float64, len(vec))
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	scores := make(map[model.ID]fusionRanks, len(vec))
 	for rank, row := range vec {
-		scores[row.ID] = 1 / (float64(rrfK) + float64(rank+1))
+		scores[row.ID] = fusionRanks{first: uint64(rank + 1)}
 	}
 	seen := make(map[model.ID]struct{}, min(window, len(lex)))
 	for _, row := range lex {
@@ -106,7 +118,12 @@ func (e *Engine) HybridSearch(ctx context.Context, q []float32, text string, k, 
 			continue
 		}
 		seen[row.ID] = struct{}{}
-		scores[row.ID] += 1 / (float64(rrfK) + float64(len(seen)))
+		r := scores[row.ID]
+		r.second = uint64(len(seen))
+		if r.first == 0 || r.first > r.second {
+			r.first, r.second = r.second, r.first
+		}
+		scores[row.ID] = r
 		if len(seen) == window {
 			break
 		}
@@ -115,8 +132,14 @@ func (e *Engine) HybridSearch(ctx context.Context, q []float32, text string, k, 
 	for id, score := range scores {
 		loc, ok := e.pkIndex.Get(id, lsn)
 		if ok {
-			rows = append(rows, model.Candidate{ID: id, Loc: loc, Score: float32(score)})
+			rows = append(rows, model.Candidate{ID: id, Loc: loc, Score: score.value(uint64(rrfK))})
 		}
+	}
+	compareFused := func(a, b model.Candidate) int {
+		if c := scores[a.ID].compare(scores[b.ID], uint64(rrfK)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
 	}
 	slices.SortFunc(rows, compareFused)
 	rows = rows[:min(len(rows), k)]
@@ -126,12 +149,59 @@ func (e *Engine) HybridSearch(ctx context.Context, q []float32, text string, k, 
 		return nil, err
 	}
 	slices.SortFunc(rows, compareFused)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return rows, nil
 }
 
-func compareFused(a, b model.Candidate) int {
-	if a.Score != b.Score {
-		return cmp.Compare(b.Score, a.Score)
+// fusionRanks stores the smaller rank first. A zero second rank means
+// the record occurred in only one of the source lists.
+type fusionRanks struct{ first, second uint64 }
+
+func (r fusionRanks) value(k uint64) float32 {
+	score := 1 / float64(k+r.first)
+	if r.second != 0 {
+		score += 1 / float64(k+r.second)
 	}
-	return cmp.Compare(a.ID, b.ID)
+	return float32(score)
+}
+
+// compare orders exact reciprocal sums. Two denominators below 2^21
+// give cross products below 2^64, including the sum of two numerators.
+func (r fusionRanks) compare(s fusionRanks, k uint64) int {
+	if r == s {
+		return 0
+	}
+	if r.second == 0 && s.second == 0 {
+		return cmp.Compare(r.first, s.first)
+	}
+	if k+max(r.first, r.second, s.first, s.second) < 1<<21 {
+		a, b := r.fraction(k)
+		c, d := s.fraction(k)
+		return cmp.Compare(c*b, a*d)
+	}
+	return s.rational(k).Cmp(r.rational(k))
+}
+
+func (r fusionRanks) fraction(k uint64) (uint64, uint64) {
+	a := k + r.first
+	if r.second == 0 {
+		return 1, a
+	}
+	b := k + r.second
+	return a + b, a * b
+}
+
+// For unusually large rank constants even adjacent ranks can round to
+// the same float64. Form denominators before division without signed overflow.
+func (r fusionRanks) rational(k uint64) *big.Rat {
+	reciprocal := func(rank uint64) *big.Rat {
+		return new(big.Rat).SetFrac(big.NewInt(1), new(big.Int).SetUint64(k+rank))
+	}
+	v := reciprocal(r.first)
+	if r.second != 0 {
+		v.Add(v, reciprocal(r.second))
+	}
+	return v
 }

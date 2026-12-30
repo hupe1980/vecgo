@@ -106,7 +106,7 @@ func TestTypesHelper(t *testing.T) {
 		assert.Equal(t, "b:0", Bool(false).Key())
 
 		arr := Array([]Value{Int(1), Int(2)})
-		assert.Equal(t, "a:i:1\x1fi:2", arr.Key())
+		assert.Equal(t, "a:3:i:13:i:2", arr.Key())
 
 		assert.Equal(t, "a:", Array([]Value{}).Key())
 	})

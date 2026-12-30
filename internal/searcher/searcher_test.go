@@ -89,7 +89,6 @@ func TestSearcher_Reset_AllFields(t *testing.T) {
 	s.Results = append(s.Results, model.Candidate{Score: 1.0})
 	s.ModelScratch = append(s.ModelScratch, model.Candidate{Score: 3.0})
 	s.ScratchIDs = append(s.ScratchIDs, 100)
-	s.ScratchForeignIDs = append(s.ScratchForeignIDs, model.ID(200))
 	s.OpsPerformed = 100
 
 	// Reset
@@ -119,9 +118,6 @@ func TestSearcher_Reset_AllFields(t *testing.T) {
 	}
 	if len(s.ScratchIDs) != 0 {
 		t.Error("ScratchIDs not cleared")
-	}
-	if len(s.ScratchForeignIDs) != 0 {
-		t.Error("ScratchForeignIDs not cleared")
 	}
 	if s.OpsPerformed != 0 {
 		t.Error("OpsPerformed not cleared")

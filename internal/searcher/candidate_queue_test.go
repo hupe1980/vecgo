@@ -4,6 +4,8 @@ import (
 	"math/rand"
 	"testing"
 	"time"
+
+	"github.com/hupe1980/vecgo/model"
 )
 
 func TestCandidateHeap(t *testing.T) {
@@ -147,7 +149,7 @@ func TestCandidateHeap(t *testing.T) {
 			for i := range cands {
 				cands[i] = InternalCandidate{
 					Score:     float32(rng.Intn(10)), // Many duplicates
-					SegmentID: uint32(rng.Intn(5)),
+					SegmentID: model.SegmentID(rng.Intn(5)),
 					RowID:     uint32(rng.Intn(100)),
 				}
 			}

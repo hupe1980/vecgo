@@ -36,11 +36,12 @@ type BlobStore interface {
 	Open(ctx context.Context, name string) (Blob, error)
 	// Create creates a new blob for writing.
 	Create(ctx context.Context, name string) (WritableBlob, error)
-	// Put writes a blob atomically. (Useful for small metadata files like MANIFEST).
+	// Put replaces an object atomically. Report ambiguous completion with a timeout
+	// or cancellation error. Other failures must leave no writes in flight.
 	Put(ctx context.Context, name string, data []byte) error
 	// Delete deletes a blob.
 	Delete(ctx context.Context, name string) error
-	// List returns all blobs matching the prefix.
+	// List returns every matching key once or an error. Never report a partial listing as complete.
 	List(ctx context.Context, prefix string) ([]string, error)
 }
 

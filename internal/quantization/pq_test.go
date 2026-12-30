@@ -195,3 +195,40 @@ func squaredL2(a, b []float32) float32 {
 	}
 	return sum
 }
+
+func TestPQStride(t *testing.T) {
+	for _, k := range []int{1, 7, 16, 256} {
+		pq, err := NewProductQuantizer(24, 3, k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pq.trained = true
+		for i := range pq.codebooks {
+			pq.codebooks[i] = int8(i % 127)
+		}
+		for i := range pq.scales {
+			pq.scales[i] = 0.5
+			pq.offsets[i] = 2
+		}
+		query := make([]float32, 24)
+		code := []byte{0, byte(k / 2), byte(k - 1)}
+		table, err := pq.BuildDistanceTable(query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		direct, err := pq.ComputeAsymmetricDistance(query, code)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := pq.AdcDistance(table, code)
+		if err != nil || got != direct {
+			t.Fatalf("centroids=%d lookup=%v direct=%v err=%v", k, got, direct, err)
+		}
+		if k < 256 {
+			code[0] = byte(k)
+			if _, err = pq.AdcDistance(table, code); err == nil {
+				t.Fatal("invalid centroid accepted")
+			}
+		}
+	}
+}

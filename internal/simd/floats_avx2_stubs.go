@@ -17,4 +17,3 @@ func scaleAvx2(a unsafe.Pointer, n int64, scalar unsafe.Pointer)
 
 //go:noescape
 func squaredL2Avx2(vec1 unsafe.Pointer, vec2 unsafe.Pointer, n int64, result unsafe.Pointer)
-

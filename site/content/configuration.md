@@ -18,12 +18,22 @@ group = "Operate"
 | `WithLexicalIndex(index, field)` | Use a fresh text index for the named string field. |
 | `ReadOnly()` | Reject inserts, deletes, commit, compaction and vacuum. |
 | `WithCacheDir(path)` | Put disposable remote cache subdirectories under this root. |
-| `WithFlushConfig(cfg)` | Set MaxMemTableSize in bytes. Zero selects 64 MiB. |
+| `WithMemoryLimit(bytes)` | Limit managed allocations. The default is 1 GiB. Zero disables the limit. |
+| `WithFlushConfig(cfg)` | Set the automatic flush threshold in bytes. Zero selects 64 MiB. |
 | `WithCompactionThreshold(n)` | Tune the size-tiered compaction policy. |
 | `WithDiskANNThreshold(n)` | Minimum compacted L2 rows for a graph. Zero selects 10,000. |
-| `WithQuantization(kind)` | Choose an encoding for compaction. SQ8 uses flat segments. PQ, INT4 and RaBitQ target L2 graphs. |
+| `WithCompactionConfig(cfg)` | Set a graph threshold and tune `DiskANNOptions`. R limits neighbors, L controls construction breadth and Alpha controls pruning. |
+| `WithQuantization(kind)` | Choose an encoding for compaction. SQ8 uses flat segments. PQ, INT4 and SignNorm target L2 graphs. |
 
-Newly flushed segments store full vectors. A quantized segment keeps full vectors for reranking. PQ requires enough rows for its codebook. Verify each segment's encoding using `WithStats`. Quantization can change recall, build cost and space usage.
+Newly flushed segments store full vectors. A quantized segment keeps full vectors for reranking. PQ needs at least as many rows as centroids. Choose at most 256 centroids and a subvector count that divides the dimension. Zero values select defaults. Verify each segment's encoding using `WithStats`. Quantization can change recall, build cost and space usage.
+
+`QuantizationTypeSignNorm` stores coordinate signs and the vector norm. Vectors in the same orthant with equal norms have identical codes. Test recall with your embeddings. Reranking can only recover candidates that reached the pool.
+
+## How much memory does a write need?
+
+Shards allocate vector and graph capacity on demand. A first insert can require more space than later inserts. The managed budget excludes some allocations, including payloads, so allow headroom for process memory. The automatic flush estimate includes payload bytes.
+
+If an insert returns `ErrBackpressure`, commit pending rows before retrying. If even an empty table cannot admit a row, reopen with a larger budget.
 
 ## On each query
 

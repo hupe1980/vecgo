@@ -64,15 +64,14 @@ var (
 	// activeISA is the selected SIMD implementation.
 	activeISA ISA
 
-	// hasOverride is true if VECGO_SIMD was set.
+	// hasOverride is true if the VECGO_SIMD override was applied.
 	hasOverride bool
 
 	// CPU feature flags (set by platform-specific init)
-	hasASIMD    bool // ARM64 NEON
-	hasSVE2     bool // ARM64 SVE2
-	hasAVX2     bool // x86-64 AVX2 + FMA
-	hasAVX512F  bool // x86-64 AVX-512 Foundation
-	hasAVX512BW bool // x86-64 AVX-512 Byte/Word
+	hasASIMD  bool // ARM64 NEON
+	hasSVE2   bool // ARM64 SVE2
+	hasAVX2   bool // x86-64 AVX2 + FMA
+	hasAVX512 bool
 )
 
 // initCapabilities is called from platform-specific init functions
@@ -81,9 +80,9 @@ func initCapabilities() {
 	// Check for environment override
 	if override := os.Getenv("VECGO_SIMD"); override != "" {
 		if isa, ok := ParseISA(override); ok {
-			hasOverride = true
 			// Validate the override is available
 			if isISAAvailable(isa) {
+				hasOverride = true
 				activeISA = isa
 				return
 			}
@@ -107,7 +106,7 @@ func isISAAvailable(isa ISA) bool {
 	case AVX2:
 		return hasAVX2
 	case AVX512:
-		return hasAVX512F && hasAVX512BW
+		return hasAVX512
 	default:
 		return false
 	}
@@ -127,12 +126,7 @@ func selectBestISA() ISA {
 
 // selectBestARM64 selects the best ISA for ARM64.
 func selectBestARM64() ISA {
-	// On macOS (Apple Silicon), NEON is faster than SVE2 because
-	// Apple's SVE2 support is emulated. On Linux ARM servers
-	// (Graviton, Ampere), SVE2 is native and 2x faster.
-	preferNEON := runtime.GOOS == "darwin"
-
-	if hasSVE2 && !preferNEON {
+	if hasSVE2 {
 		return SVE2
 	}
 	if hasASIMD {
@@ -143,8 +137,7 @@ func selectBestARM64() ISA {
 
 // selectBestAMD64 selects the best ISA for AMD64.
 func selectBestAMD64() ISA {
-	// AVX-512 requires both Foundation and BW for our kernels
-	if hasAVX512F && hasAVX512BW {
+	if hasAVX512 {
 		return AVX512
 	}
 	if hasAVX2 {
@@ -158,7 +151,7 @@ func ActiveISA() ISA {
 	return activeISA
 }
 
-// IsOverridden returns true if VECGO_SIMD was set.
+// IsOverridden returns true if the VECGO_SIMD override was applied.
 func IsOverridden() bool {
 	return hasOverride
 }
@@ -173,12 +166,12 @@ func HasSVE2() bool {
 	return hasSVE2
 }
 
-// HasAVX2 returns true if x86-64 AVX2+FMA is available.
+// HasAVX2 returns true if x86-64 supports every compiled AVX2 kernel.
 func HasAVX2() bool {
 	return hasAVX2
 }
 
-// HasAVX512 returns true if x86-64 AVX-512 (F+BW) is available.
+// HasAVX512 returns true if x86-64 supports every compiled AVX-512 kernel.
 func HasAVX512() bool {
-	return hasAVX512F && hasAVX512BW
+	return hasAVX512
 }

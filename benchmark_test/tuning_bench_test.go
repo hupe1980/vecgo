@@ -125,3 +125,46 @@ func BenchmarkSearchPaths(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkReadPage(b *testing.B) {
+	ctx := b.Context()
+	db, err := vecgo.Open(ctx, vecgo.Local(b.TempDir()), vecgo.Create(384, vecgo.MetricL2))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+	ids := make([]vecgo.ID, 32)
+	for i := range ids {
+		ids[i], err = db.Insert(ctx, make([]float32, 384), metadata.Document{"i": metadata.Int(int64(i))}, make([]byte, 1024))
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err = db.Commit(ctx); err != nil {
+		b.Fatal(err)
+	}
+	b.Run("Get", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			for _, id := range ids {
+				if _, err := db.Get(ctx, id); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+	})
+	for _, test := range []struct {
+		name   string
+		fields []vecgo.Field
+	}{{"GetMany", nil}, {"Metadata", []vecgo.Field{vecgo.MetadataField}}} {
+		b.Run(test.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				rows, err := db.GetMany(ctx, ids, test.fields...)
+				if err != nil || len(rows) != len(ids) {
+					b.Fatalf("read page: %d rows, %v", len(rows), err)
+				}
+			}
+		})
+	}
+}

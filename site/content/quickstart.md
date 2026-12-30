@@ -1,5 +1,5 @@
 +++
-title = "Get started"
+title = "Vector search in Go"
 description = "Store a product in a local vector database, publish it, and search by color and embedding. You need Go 1.26 or newer. The example runs without a server or API key."
 path = "getting-started"
 weight = 10

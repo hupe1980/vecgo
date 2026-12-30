@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/vecgo"
 title = "Vecgo"
-description = "Vecgo is an embedded vector database for Go. Search embeddings and text with BM25, typed filters and versioned storage in local files or object storage."
+description = "Vecgo is an embedded vector database for Go. Search embeddings with typed filters and BM25, commit versions and reopen indexes on disk or in object storage."
 default_language = "en"
 build_search_index = true
 generate_sitemap = true

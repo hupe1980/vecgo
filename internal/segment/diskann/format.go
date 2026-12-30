@@ -26,17 +26,16 @@ type FileHeader struct {
 	MaxDegree        uint32  // R
 	SearchListSize   uint32  // L
 	Entrypoint       uint32  // ID of the entry point node
-	QuantizationType uint8   // 0 = None, 1 = SQ8, 2 = PQ, 3 = BQ, 4 = RaBitQ, 5 = INT4
+	QuantizationType uint8   // Stored quantization.Type value
 	PQSubvectors     uint16  // M
 	PQCentroids      uint16  // K
-	CompressionType  uint8   // 0 = None, 1 = LZ4
-	_                [5]byte // Padding to align offsets to 8 bytes
+	_                [6]byte // Padding to align offsets to 8 bytes
 
 	// Offsets
-	VectorOffset     uint64   // Full precision vectors (or compressed block start)
+	VectorOffset     uint64   // Full precision vectors
 	GraphOffset      uint64   // Adjacency list (fixed size per node: R * 4 bytes)
 	PQCodesOffset    uint64   // PQ compressed vectors
-	BQCodesOffset    uint64   // BQ or RaBitQ compressed vectors
+	BQCodesOffset    uint64   // SignNorm codes
 	PQCodebookOffset uint64   // PQ codebooks (if PQ enabled)
 	PKOffset         uint64   // Primary keys (uint64)
 	MetadataOffset   uint64   // Offset to start of metadata
@@ -61,7 +60,6 @@ func (h *FileHeader) Encode() []byte {
 	buf[37] = h.QuantizationType
 	binary.LittleEndian.PutUint16(buf[38:], h.PQSubvectors)
 	binary.LittleEndian.PutUint16(buf[40:], h.PQCentroids)
-	buf[42] = h.CompressionType
 	// Padding [43:48]
 	binary.LittleEndian.PutUint64(buf[48:], h.VectorOffset)
 	binary.LittleEndian.PutUint64(buf[56:], h.GraphOffset)
@@ -98,9 +96,6 @@ func DecodeHeader(buf []byte) (*FileHeader, error) {
 	h.QuantizationType = buf[37]
 	h.PQSubvectors = binary.LittleEndian.Uint16(buf[38:])
 	h.PQCentroids = binary.LittleEndian.Uint16(buf[40:])
-	if h.Version >= 2 {
-		h.CompressionType = buf[42]
-	}
 
 	h.VectorOffset = binary.LittleEndian.Uint64(buf[48:])
 	h.GraphOffset = binary.LittleEndian.Uint64(buf[56:])

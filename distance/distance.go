@@ -9,14 +9,14 @@ import (
 )
 
 // Dot calculates the dot product of two vectors.
-// Assumes vectors are the same length (caller's responsibility).
+// Panics if the lengths differ.
 // Uses SIMD acceleration when available.
 func Dot(a, b []float32) float32 {
 	return simd.Dot(a, b)
 }
 
 // SquaredL2 calculates the squared L2 (Euclidean) distance between two vectors.
-// Assumes vectors are the same length (caller's responsibility).
+// Panics if the lengths differ.
 // Uses SIMD acceleration when available.
 func SquaredL2(a, b []float32) float32 {
 	return simd.SquaredL2(a, b)
@@ -24,15 +24,14 @@ func SquaredL2(a, b []float32) float32 {
 
 // SquaredL2Bounded calculates squared L2 distance with early exit optimization.
 // Returns (distance, exceeded) where exceeded=true if distance > bound.
-// This provides 10-20% speedup in HNSW traversal by avoiding full computation
-// when a candidate is clearly worse than the current worst result.
+// Panics if the lengths differ.
 // Uses SIMD acceleration with periodic bound checks when available.
 func SquaredL2Bounded(a, b []float32, bound float32) (float32, bool) {
 	return simd.SquaredL2Bounded(a, b, bound)
 }
 
 // Hamming calculates the Hamming distance between two byte slices.
-// Assumes slices are the same length.
+// Panics if the lengths differ.
 // Returns the count of differing bits as a float32.
 func Hamming(a, b []byte) float32 {
 	return float32(simd.Hamming(a, b))

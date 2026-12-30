@@ -8,7 +8,7 @@ TEXT ·squaredL2BoundedAvx2(SB), NOSPLIT, $0-48
 	MOVQ vec1+0(FP), DI
 	MOVQ vec2+8(FP), SI
 	MOVQ n+16(FP), DX
-	MOVSD bound+24(FP), X0
+	MOVSS bound+24(FP), X0
 	MOVQ result+32(FP), CX
 	MOVQ exceeded+40(FP), R8
 

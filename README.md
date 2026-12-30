@@ -4,7 +4,7 @@ An embedded vector database for Go. Store float32 embeddings alongside typed met
 
 [Quickstart](https://hupe1980.github.io/vecgo/getting-started/) · [Guides](https://hupe1980.github.io/vecgo/guides/) · [Examples](examples/) · [Benchmarks](benchmark_test/) · [API](https://pkg.go.dev/github.com/hupe1980/vecgo) · [Changelog](CHANGELOG.md)
 
-**Upgrading from v0.0.x?** Rebuild the index from your original records. See the [rebuild instructions](CHANGELOG.md#breaking-changes) before switching readers.
+**Storage format 5.** Rebuild indexes from v0.1.x or earlier in a fresh directory or bucket prefix using the original records. [Rebuild guide](CHANGELOG.md#breaking-changes).
 
 ## Try it
 
@@ -79,18 +79,22 @@ The example uses a temporary directory and prints `original=true score=0.00 payl
 | Restrict both vector and text matches | Add `vecgo.WithFilter(filter)` |
 | Combine semantic and keyword ranks | Configure `WithLexicalIndex(bm25.New(), "text")` and call [HybridSearch](examples/rag/) |
 | Return IDs and scores only | Add `vecgo.WithoutData()` |
+| Fetch a page of records | `db.GetMany(ctx, ids, vecgo.MetadataField)` keeps request order and leaves missing slots nil |
+| Apply a search filter to a scan | `db.Scan(ctx, vecgo.WithScanFilter(filter))` |
 | Fetch the vector as well | Add `vecgo.WithVector()` |
 | Inspect execution | Pass `vecgo.WithStats(&stats)` and call [stats.Explain()](examples/explain/) |
 
-`MetricL2` returns squared Euclidean distance. Lower scores rank first. `MetricDot` and `MetricCosine` return similarities. Higher scores rank first. Cosine vectors must be nonzero. Search returns metadata and payload by default. Callers own the returned data.
+`MetricL2` returns squared Euclidean distance. Lower scores rank first. `MetricDot` and `MetricCosine` return similarities. Higher scores rank first. Cosine vectors must be nonzero. Exact searches break ties by ascending ID before applying k. Search returns metadata and payload by default. Callers own the returned data.
 
 ## Store and reopen
 
-- Use one writer per directory or blob prefix. Insert and delete operations update its live view. A size-triggered flush can publish pending work. **Call Commit and check its error before acknowledging durability.** Close releases resources and discards unpublished changes. On `ErrPublicationUnknown`, reopen and check the published state before replaying writes.
-- A changed commit publishes a new version. Compaction may publish another. Use `db.Stats().ManifestID` to identify a published version. [Historical handles](examples/time_travel/) are read-only.
-- Versions are retained by default. Set `WithRetentionPolicy` and explicitly call `Vacuum` to remove expired versions. Coordinate cleanup with other readers. Retaining a version retains its records, including rows deleted later.
-- [Remote storage](examples/cloud_tiered/) accepts a BlobStore. The repository includes [S3](blobstore/s3/) and [MinIO](blobstore/minio/) adapters. Readers see the version selected when they open. Remote handles use disposable local cache directories.
-- For bulk imports, [BatchInsertDeferred](examples/bulk_load/) skips graph construction. Filtered searches and deferred active tables use exhaustive scoring. Unfiltered graph and partition searches can be approximate.
+Use one writer per directory or bucket prefix. Writes are immediately visible on that handle. A size-triggered flush can publish pending work. **Check the error from `Commit` before acknowledging durability.** Closing discards unpublished changes.
+
+- On `ErrPublicationUnknown`, let outstanding writes settle, then reopen and check published IDs before replaying writes.
+- Changed commits and compaction can publish versions. Read the current ID with `db.Stats().ManifestID`. [Historical handles](examples/time_travel/) are read-only.
+- Versions persist by default, including records deleted later. [Preview retention and coordinate vacuum with readers](https://hupe1980.github.io/vecgo/guides/deployment/).
+- [Remote storage](examples/cloud_tiered/) supports [S3](blobstore/s3/) and [MinIO](blobstore/minio/). Each handle uses a disposable local cache.
+- [BatchInsertDeferred](examples/bulk_load/) skips graph construction for imports. Searches scan deferred tables until flush.
 
 ## Develop
 
@@ -102,6 +106,8 @@ golangci-lint run
 go test ./benchmark_test -run '^$' -bench '^BenchmarkSearchPaths$' -benchmem
 ```
 
-Run `just site-serve` to preview the [documentation site](site/). The [observability example](examples/observability/) has its own Go module. See the [benchmark methodology](benchmark_test/README.md) for corpus, selectivity and recall checks.
+The [benchmark guide](benchmark_test/README.md) includes replayable filtered workloads and a scalar reference. After changing a [SIMD kernel](internal/simd/), regenerate with LLVM 18 and run `just simd-check`.
+
+Run `just site-serve` to preview the [documentation site](site/). The [observability example](examples/observability/) has its own Go module.
 
 [Apache License 2.0](LICENSE)

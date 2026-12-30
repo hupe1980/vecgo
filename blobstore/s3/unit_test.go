@@ -327,3 +327,17 @@ func TestExpressStore_Create(t *testing.T) {
 	err = wb.Close()
 	assert.NoError(t, err)
 }
+
+func TestListIncomplete(t *testing.T) {
+	for _, page := range []*s3.ListObjectsV2Output{
+		{IsTruncated: aws.Bool(true)},
+		{IsTruncated: aws.Bool(true), NextContinuationToken: aws.String("stuck")},
+		{Contents: []types.Object{{}}},
+	} {
+		client := new(MockS3Client)
+		client.On("ListObjectsV2", mock.Anything, mock.Anything).Return(page, nil).Twice()
+		keys, err := NewStore(client, "test", "prefix").List(t.Context(), "")
+		assert.ErrorContains(t, err, "incomplete listing")
+		assert.Nil(t, keys)
+	}
+}

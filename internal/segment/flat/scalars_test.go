@@ -81,3 +81,23 @@ func TestScalarConjunction(t *testing.T) {
 		}
 	}
 }
+
+func TestInterleavedBounds(t *testing.T) {
+	idx := make(scalarIndex)
+	for i := range 10000 {
+		idx.add(uint32(i), metadata.Document{"x": metadata.Int(int64(i)), "y": metadata.Bool(i%3 == 0)})
+	}
+	idx.seal()
+	f := []metadata.Filter{{Key: "x", Operator: metadata.OpGreaterEqual, Value: metadata.Int(4990)}, {Key: "y", Operator: metadata.OpEqual, Value: metadata.Bool(true)}, {Key: "x", Operator: metadata.OpLessThan, Value: metadata.Int(5010)}}
+	for i := range 3 {
+		for j := range 3 {
+			if i == j {
+				continue
+			}
+			span, indexed, complete := idx.narrowest([]metadata.Filter{f[i], f[j], f[3-i-j]})
+			require.True(t, indexed)
+			require.False(t, complete)
+			require.Equal(t, 20, span.count())
+		}
+	}
+}

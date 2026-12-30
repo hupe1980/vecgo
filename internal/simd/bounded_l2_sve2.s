@@ -8,13 +8,13 @@ TEXT ·squaredL2BoundedSve2(SB), NOSPLIT, $0-48
 	MOVD vec1+0(FP), R0
 	MOVD vec2+8(FP), R1
 	MOVD n+16(FP), R2
-	FMOVD bound+24(FP), F0
+	FMOVS bound+24(FP), F0
 	MOVD result+32(FP), R3
 	MOVD exceeded+40(FP), R4
 
+	WORD $0x2598e3e0 // ptrue	p0.s
 	WORD $0x04bf5028 // rdvl	x8, #0x1
 	WORD $0x25b8c001 // mov	z1.s, #0x0              // =0
-	WORD $0x2598e3e0 // ptrue	p0.s
 	WORD $0xd344fd09 // lsr	x9, x8, #4
 	WORD $0xf100113f // cmp	x9, #0x4
 	WORD $0x52800809 // mov	w9, #0x40               // =64
@@ -27,36 +27,38 @@ TEXT ·squaredL2BoundedSve2(SB), NOSPLIT, $0-48
 	WORD $0xaa0803e9 // mov	x9, x8
 	WORD $0x04b0e3e9 // incw	x9
 	WORD $0xeb02013f // cmp	x9, x2
-	WORD $0x5400068d // b.le	0x10c <squaredL2BoundedSve2+0x10c>
-	WORD $0x1400003d // b	0x134 <squaredL2BoundedSve2+0x134>
+	WORD $0x540006cd // b.le	0x114 <squaredL2BoundedSve2+0x114>
+	WORD $0x1400003f // b	0x13c <squaredL2BoundedSve2+0x13c>
 LBB0_2:
 	WORD $0x25b8c002 // mov	z2.s, #0x0              // =0
 	WORD $0xaa1f03e8 // mov	x8, xzr
-	WORD $0xaa1f03ec // mov	x12, xzr
-	WORD $0xaa0103ea // mov	x10, x1
-	WORD $0xaa0003eb // mov	x11, x0
+	WORD $0xaa1f03ea // mov	x10, xzr
+	WORD $0x0420506b // addvl	x11, x0, #0x3
+	WORD $0x0420504c // addvl	x12, x0, #0x2
+	WORD $0x0420502d // addvl	x13, x0, #0x1
+	WORD $0x0421506e // addvl	x14, x1, #0x3
+	WORD $0x0421504f // addvl	x15, x1, #0x2
+	WORD $0x04215030 // addvl	x16, x1, #0x1
 	WORD $0x04623043 // mov	z3.d, z2.d
 	WORD $0x04623044 // mov	z4.d, z2.d
 	WORD $0x04623045 // mov	z5.d, z2.d
-	WORD $0x14000007 // b	0x80 <squaredL2BoundedSve2+0x80>
+	WORD $0x14000005 // b	0x88 <squaredL2BoundedSve2+0x88>
 LBB0_3:
 	WORD $0x04285028 // addvl	x8, x8, #0x1
-	WORD $0x042b508b // addvl	x11, x11, #0x4
-	WORD $0x042a508a // addvl	x10, x10, #0x4
-	WORD $0x0428502d // addvl	x13, x8, #0x1
-	WORD $0xeb0201bf // cmp	x13, x2
-	WORD $0x5400038c // b.gt	0xec <squaredL2BoundedSve2+0xec>
+	WORD $0x04285031 // addvl	x17, x8, #0x1
+	WORD $0xeb02023f // cmp	x17, x2
+	WORD $0x5400038c // b.gt	0xf4 <squaredL2BoundedSve2+0xf4>
 LBB0_4:
-	WORD $0xa540a166 // ld1w	{ z6.s }, p0/z, [x11]
-	WORD $0xa541a167 // ld1w	{ z7.s }, p0/z, [x11, #0x1, mul vl]
-	WORD $0x042c502c // addvl	x12, x12, #0x1
-	WORD $0xa542a170 // ld1w	{ z16.s }, p0/z, [x11, #0x2, mul vl]
-	WORD $0xa540a151 // ld1w	{ z17.s }, p0/z, [x10]
-	WORD $0xeb09019f // cmp	x12, x9
-	WORD $0xa541a152 // ld1w	{ z18.s }, p0/z, [x10, #0x1, mul vl]
-	WORD $0xa543a173 // ld1w	{ z19.s }, p0/z, [x11, #0x3, mul vl]
-	WORD $0xa542a154 // ld1w	{ z20.s }, p0/z, [x10, #0x2, mul vl]
-	WORD $0xa543a155 // ld1w	{ z21.s }, p0/z, [x10, #0x3, mul vl]
+	WORD $0xa5484006 // ld1w	{ z6.s }, p0/z, [x0, x8, lsl #2]
+	WORD $0xa54841a7 // ld1w	{ z7.s }, p0/z, [x13, x8, lsl #2]
+	WORD $0x042a502a // addvl	x10, x10, #0x1
+	WORD $0xa5484190 // ld1w	{ z16.s }, p0/z, [x12, x8, lsl #2]
+	WORD $0xa5484031 // ld1w	{ z17.s }, p0/z, [x1, x8, lsl #2]
+	WORD $0xeb09015f // cmp	x10, x9
+	WORD $0xa5484212 // ld1w	{ z18.s }, p0/z, [x16, x8, lsl #2]
+	WORD $0xa5484173 // ld1w	{ z19.s }, p0/z, [x11, x8, lsl #2]
+	WORD $0xa54841f4 // ld1w	{ z20.s }, p0/z, [x15, x8, lsl #2]
+	WORD $0xa54841d5 // ld1w	{ z21.s }, p0/z, [x14, x8, lsl #2]
 	WORD $0x659104c6 // fsub	z6.s, z6.s, z17.s
 	WORD $0x659204e7 // fsub	z7.s, z7.s, z18.s
 	WORD $0x65940610 // fsub	z16.s, z16.s, z20.s
@@ -65,15 +67,15 @@ LBB0_4:
 	WORD $0x65a700e3 // fmla	z3.s, p0/m, z7.s, z7.s
 	WORD $0x65b00204 // fmla	z4.s, p0/m, z16.s, z16.s
 	WORD $0x65b10225 // fmla	z5.s, p0/m, z17.s, z17.s
-	WORD $0x54fffd0b // b.lt	0x68 <squaredL2BoundedSve2+0x68>
+	WORD $0x54fffd4b // b.lt	0x78 <squaredL2BoundedSve2+0x78>
 	WORD $0x65830046 // fadd	z6.s, z2.s, z3.s
 	WORD $0x65850087 // fadd	z7.s, z4.s, z5.s
 	WORD $0x658700c6 // fadd	z6.s, z6.s, z7.s
 	WORD $0x658020c6 // faddv	s6, p0, z6.s
 	WORD $0x1e2020c0 // fcmp	s6, s0
-	WORD $0x540004ac // b.gt	0x174 <squaredL2BoundedSve2+0x174>
-	WORD $0xaa1f03ec // mov	x12, xzr
-	WORD $0x17ffffe0 // b	0x68 <squaredL2BoundedSve2+0x68>
+	WORD $0x540004ac // b.gt	0x17c <squaredL2BoundedSve2+0x17c>
+	WORD $0xaa1f03ea // mov	x10, xzr
+	WORD $0x17ffffe2 // b	0x78 <squaredL2BoundedSve2+0x78>
 LBB0_7:
 	WORD $0x65820062 // fadd	z2.s, z3.s, z2.s
 	WORD $0x658400a3 // fadd	z3.s, z5.s, z4.s
@@ -82,24 +84,24 @@ LBB0_7:
 	WORD $0xaa0803e9 // mov	x9, x8
 	WORD $0x04b0e3e9 // incw	x9
 	WORD $0xeb02013f // cmp	x9, x2
-	WORD $0x5400016c // b.gt	0x134 <squaredL2BoundedSve2+0x134>
+	WORD $0x5400016c // b.gt	0x13c <squaredL2BoundedSve2+0x13c>
 LBB0_8:
 	WORD $0x25b8c001 // mov	z1.s, #0x0              // =0
 LBB0_9:
 	WORD $0xa5484003 // ld1w	{ z3.s }, p0/z, [x0, x8, lsl #2]
 	WORD $0xa5484024 // ld1w	{ z4.s }, p0/z, [x1, x8, lsl #2]
 	WORD $0x04b0e3e8 // incw	x8
-	WORD $0x65840463 // fsub	z3.s, z3.s, z4.s
 	WORD $0xaa0803e9 // mov	x9, x8
 	WORD $0x04b0e3e9 // incw	x9
-	WORD $0x65a30061 // fmla	z1.s, p0/m, z3.s, z3.s
+	WORD $0x65840463 // fsub	z3.s, z3.s, z4.s
 	WORD $0xeb02013f // cmp	x9, x2
-	WORD $0x54ffff0d // b.le	0x110 <squaredL2BoundedSve2+0x110>
+	WORD $0x65a30061 // fmla	z1.s, p0/m, z3.s, z3.s
+	WORD $0x54ffff0d // b.le	0x118 <squaredL2BoundedSve2+0x118>
 LBB0_10:
 	WORD $0x65802021 // faddv	s1, p0, z1.s
 	WORD $0xeb02011f // cmp	x8, x2
 	WORD $0x1e212841 // fadd	s1, s2, s1
-	WORD $0x5400010a // b.ge	0x160 <squaredL2BoundedSve2+0x160>
+	WORD $0x5400010a // b.ge	0x168 <squaredL2BoundedSve2+0x168>
 	WORD $0x25a21500 // whilelt	p0.s, x8, x2
 	WORD $0xa5484002 // ld1w	{ z2.s }, p0/z, [x0, x8, lsl #2]
 	WORD $0xa5484023 // ld1w	{ z3.s }, p0/z, [x1, x8, lsl #2]

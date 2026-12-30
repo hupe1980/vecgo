@@ -231,3 +231,18 @@ func TestFilteredSkipsUncompetitiveHits(t *testing.T) {
 		assert.Equal(t, model.ID(1), got[0].ID)
 	}
 }
+
+func TestTextPrecision(t *testing.T) {
+	idx := New()
+	defer idx.Close()
+	assert.NoError(t, idx.Add(1, strings.Repeat("moon ", 10000)))
+	assert.NoError(t, idx.Add(2, strings.Repeat("moon ", 10001)))
+	hits, err := idx.Search(t.Context(), "moon", 1)
+	assert.NoError(t, err)
+	if assert.Len(t, hits, 1) {
+		assert.Equal(t, model.ID(2), hits[0].ID)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	_, err = idx.SearchFiltered(ctx, "moon", 2, func(model.ID) (bool, error) { cancel(); return true, nil })
+	assert.ErrorIs(t, err, context.Canceled)
+}

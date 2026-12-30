@@ -36,8 +36,8 @@ func run(ctx context.Context) error {
 		text, collection string
 		vector           []float32
 	}{
-		{"Apollo 11 landed on the Moon in July 1969.", "history", []float32{1, 0}},
-		{"The first crewed orbit of Earth was in 1961.", "history", []float32{0.6, 0.4}},
+		{"Apollo 11 landed on the Moon in July 1969.", "history", []float32{0.6, 0.4}},
+		{"The first crewed orbit of Earth was in 1961.", "history", []float32{1, 0}},
 		{"Moon phases repeat about every 29.5 days.", "astronomy", []float32{1, 0.1}},
 	} {
 		fields := metadata.Document{"text": metadata.String(doc.text), "collection": metadata.String(doc.collection)}

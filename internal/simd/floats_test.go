@@ -495,7 +495,15 @@ func TestSq8uL2BatchPerDimension_EquivalenceBoundaries(t *testing.T) {
 			sq8uL2BatchPerDimensionGeneric(query, codes, mins, invScales, dim, want)
 
 			for i := 0; i < n; i++ {
-				assert.InDelta(t, want[i], got[i], 5e-2, "sq8uL2 mismatch for dim=%d n=%d i=%d", dim, n, i)
+				// Reduction order and fused dequantization differ across lane widths.
+				var ref float64
+				for j, v := range query {
+					diff := float64(v) - float64(mins[j]) - float64(codes[i*dim+j])*float64(invScales[j])
+					ref += diff * diff
+				}
+				for _, score := range []float32{want[i], got[i]} {
+					assert.InDelta(t, ref, score, max(1e-6, ref*1e-6), "sq8uL2 mismatch for dim=%d n=%d i=%d", dim, n, i)
+				}
 			}
 		}
 	}

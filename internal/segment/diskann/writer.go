@@ -10,11 +10,13 @@ import (
 	"io"
 	"math"
 	"math/rand/v2"
+	"slices"
 
 	"github.com/hupe1980/vecgo/distance"
 	"github.com/hupe1980/vecgo/internal/hash"
 	"github.com/hupe1980/vecgo/internal/quantization"
 	"github.com/hupe1980/vecgo/internal/resource"
+	"github.com/hupe1980/vecgo/internal/searcher"
 	"github.com/hupe1980/vecgo/metadata"
 	"github.com/hupe1980/vecgo/model"
 )
@@ -22,7 +24,7 @@ import (
 // Writer builds a DiskANN segment.
 type Writer struct {
 	reserved  int64
-	w         io.Writer
+	w         io.WriteSeeker
 	payloadW  io.Writer
 	segmentID uint64
 	dim       int
@@ -30,12 +32,11 @@ type Writer struct {
 	rc        *resource.Controller
 
 	// Configuration
-	r               int             // Max degree
-	l               int             // Search list size
-	alpha           float32         // Pruning factor
-	pqSubvectors    int             // PQ M
-	pqCentroids     int             // PQ K
-	compressionType CompressionType // LZ4 or None
+	r            int     // Max degree
+	l            int     // Search list size
+	alpha        float32 // Pruning factor
+	pqSubvectors int     // PQ M
+	pqCentroids  int     // PQ K
 
 	// Data
 	vectors  [][]float32
@@ -50,22 +51,17 @@ type Writer struct {
 	pq               *quantization.ProductQuantizer
 	iq               *quantization.Int4Quantizer
 
-	// BFS reordering permutation: addOrderRowID[i] = finalRowID
-	// After Write(), this maps the original insertion order to final row positions.
-	addOrderToFinalRow []uint32
-	compressedVectors  [][]byte // Stores PQ codes or RaBitQ codes or INT4
-	bqCodes            [][]uint64
-	distFunc           distance.Func
+	compressedVectors [][]byte // Stores PQ codes or SignNorm codes or INT4
+
+	distFunc distance.Func
 
 	// Scratch buffers to reduce allocations in hot paths
-	scratchVisited  map[uint32]bool // Reused in greedySearch
-	scratchExpanded map[uint32]bool // Reused in greedySearch
-	scratchPool     []distNode      // Reused in greedySearch
-	scratchUnique   map[uint32]bool // Reused in robustPrune
-	scratchCands    []distNode      // Reused in robustPrune
-	scratchSelected []uint32        // Reused in robustPrune
-	scratchResult   []uint32        // Reused for results
-	scratchBuf      [8]byte         // Reused for binary writes
+	visited       searcher.VisitedSet
+	expanded      searcher.VisitedSet
+	scratchPool   []distNode
+	scratchCands  []distNode
+	scratchResult []uint32
+	scratchBuf    [8]byte // Reused for binary writes
 }
 
 // Options for the DiskANN writer.
@@ -77,7 +73,6 @@ type Options struct {
 	PQSubvectors       int
 	PQCentroids        int
 	ResourceController *resource.Controller
-	CompressionType    CompressionType // LZ4 or None
 }
 
 func DefaultOptions() Options {
@@ -88,12 +83,11 @@ func DefaultOptions() Options {
 		QuantizationType: quantization.TypeNone,
 		PQSubvectors:     0, // Auto-detect or disable
 		PQCentroids:      256,
-		CompressionType:  CompressionLZ4, // LZ4 by default for best-in-class storage
 	}
 }
 
 // NewWriter creates a new DiskANN segment writer.
-func NewWriter(w io.Writer, payloadW io.Writer, segID uint64, dim int, metric distance.Metric, opts Options) *Writer {
+func NewWriter(w io.WriteSeeker, payloadW io.Writer, segID uint64, dim int, metric distance.Metric, opts Options) *Writer {
 	defaults := DefaultOptions()
 	if opts.R == 0 {
 		opts.R = defaults.R
@@ -121,17 +115,6 @@ func NewWriter(w io.Writer, payloadW io.Writer, segID uint64, dim int, metric di
 		quantizationType: opts.QuantizationType,
 		pqSubvectors:     opts.PQSubvectors,
 		pqCentroids:      opts.PQCentroids,
-		compressionType:  opts.CompressionType,
-		vectors:          make([][]float32, 0),
-		ids:              make([]model.ID, 0),
-		// Pre-allocate scratch buffers for graph building
-		scratchVisited:  make(map[uint32]bool, opts.L*2),
-		scratchExpanded: make(map[uint32]bool, opts.L),
-		scratchPool:     make([]distNode, 0, opts.L*2),
-		scratchUnique:   make(map[uint32]bool, opts.R*2),
-		scratchCands:    make([]distNode, 0, opts.R*2),
-		scratchSelected: make([]uint32, 0, opts.R),
-		scratchResult:   make([]uint32, 0, opts.L),
 	}
 }
 
@@ -161,53 +144,19 @@ func (w *Writer) Add(id model.ID, vec []float32, md metadata.Document, payload [
 	if len(vec) != w.dim {
 		return errors.New("dimension mismatch")
 	}
-	// Copy vector to ensure ownership
-	v := make([]float32, len(vec))
-	copy(v, vec)
-	w.vectors = append(w.vectors, v)
-	w.ids = append(w.ids, id)
-	w.payloads = append(w.payloads, payload)
-
-	// Serialize metadata
+	var doc []byte
 	if md != nil {
-		b, err := md.MarshalBinary()
+		var err error
+		doc, err = md.MarshalBinary()
 		if err != nil {
 			return err
 		}
-		w.metadata = append(w.metadata, b)
-	} else {
-		w.metadata = append(w.metadata, nil)
 	}
+	w.vectors = append(w.vectors, slices.Clone(vec))
+	w.ids = append(w.ids, id)
+	w.payloads = append(w.payloads, payload)
+	w.metadata = append(w.metadata, doc)
 	return nil
-}
-
-// GetIDMapping returns a map from ID to the final RowID in the segment.
-// This must be called after Write() completes to get the correct mapping
-// since BFS reordering changes vector positions.
-func (w *Writer) GetIDMapping() map[model.ID]uint32 {
-	result := make(map[model.ID]uint32, len(w.ids))
-
-	// If no reordering happened, addOrderToFinalRow is nil
-	// In that case, the order is preserved (index i -> row i)
-	if w.addOrderToFinalRow == nil {
-		for i, id := range w.ids {
-			result[id] = uint32(i)
-		}
-		return result
-	}
-
-	// After reordering, w.ids is already reordered (w.ids[newRow] = id).
-	// But we need to map original Add order to final row.
-	// addOrderToFinalRow[addOrderIndex] = finalRowID
-	// We also need the ID that was added at each addOrderIndex.
-	// But w.ids has been reordered, so w.ids[finalRowID] = id.
-	// So: result[w.ids[addOrderToFinalRow[i]]] = addOrderToFinalRow[i] for all i
-	// But that's circular. Let's just iterate the final state:
-	// After reordering, w.ids[row] = ID at that row.
-	for row, id := range w.ids {
-		result[id] = uint32(row)
-	}
-	return result
 }
 
 // Write builds the graph and writes the segment to the underlying writer.
@@ -229,9 +178,9 @@ func (w *Writer) Write(ctx context.Context) error {
 		if err := w.trainPQ(ctx); err != nil {
 			return fmt.Errorf("train PQ: %w", err)
 		}
-	} else if w.quantizationType == quantization.TypeRaBitQ {
-		if err := w.trainRaBitQ(ctx); err != nil {
-			return fmt.Errorf("train RaBitQ: %w", err)
+	} else if w.quantizationType == quantization.TypeSignNorm {
+		if err := w.trainSignNorm(ctx); err != nil {
+			return fmt.Errorf("train SignNorm: %w", err)
 		}
 	} else if w.quantizationType == quantization.TypeINT4 {
 		if err := w.trainInt4(ctx); err != nil {
@@ -298,8 +247,8 @@ func (w *Writer) trainPQ(ctx context.Context) error {
 	return nil
 }
 
-func (w *Writer) trainRaBitQ(ctx context.Context) error {
-	rq := quantization.NewRaBitQuantizer(w.dim)
+func (w *Writer) trainSignNorm(ctx context.Context) error {
+	rq := quantization.NewSignNormQuantizer(w.dim)
 
 	// Estimate memory: (Dim/64)*8 + 4 bytes per vector
 	bytesPerVec := ((w.dim+63)/64)*8 + 4
@@ -357,20 +306,27 @@ func (w *Writer) buildGraph(ctx context.Context) error {
 
 	n := len(w.vectors)
 
+	// Limit configuration-dependent allocations to what these rows can use.
+	w.r = min(w.r, max(1, n-1))
+	w.l = min(w.l, n)
+	if w.r < 1 || w.l < 1 {
+		return errors.New("graph degree and search breadth must be positive")
+	}
 	if w.rc != nil {
-		// Estimate memory: n * r * 4 bytes
-		estimatedBytes := int64(n) * int64(w.r+1) * 4
-		if err := w.reserve(estimatedBytes); err != nil {
+		estimated := int64(n) * (4*int64(w.r+1) + 2)
+		if err := w.reserve(estimated); err != nil {
 			return err
 		}
 	}
-
 	w.graph = make([][]uint32, n)
-
-	// Initialize random graph
-	for i := 0; i < n; i++ {
-		w.graph[i] = make([]uint32, 0, w.r)
+	for i := range w.graph {
+		w.graph[i] = make([]uint32, 0, w.r+1)
 	}
+	w.visited.EnsureCapacity(n)
+	w.expanded.EnsureCapacity(n)
+	w.scratchPool = make([]distNode, 0, w.l)
+	w.scratchResult = make([]uint32, 0, w.l)
+	w.scratchCands = make([]distNode, 0, w.l+w.r+1)
 
 	// Calculate centroid to find entry point
 	centroid := make([]float32, w.dim)
@@ -415,7 +371,7 @@ func (w *Writer) buildGraph(ctx context.Context) error {
 		}
 	}
 
-	// Two passes usually
+	// First establish local connections, then prune with the requested alpha.
 	for pass := 0; pass < 2; pass++ {
 		alpha := w.alpha
 		if pass == 0 {
@@ -448,8 +404,6 @@ func (w *Writer) buildGraph(ctx context.Context) error {
 
 func (w *Writer) dist(v1, v2 []float32) float32 {
 	if w.distFunc == nil {
-		// Fallback or panic. Should be set in buildGraph.
-		// For safety, set it if nil (though buildGraph sets it)
 		f, _ := distance.Provider(w.metric)
 		w.distFunc = f
 	}
@@ -457,158 +411,73 @@ func (w *Writer) dist(v1, v2 []float32) float32 {
 }
 
 func (w *Writer) greedySearch(query []float32, startNode uint32, l int) []uint32 {
-	// Simple greedy search implementation
-	// Reuse scratch buffers to avoid allocations
-	visited := w.scratchVisited
-	clear(visited)
-	visited[startNode] = true
-
-	// Use a heap for best candidates
-	// For construction, we just need a set of candidates.
-	// Standard greedy search:
-	// Maintain a set of L closest nodes found so far.
-	// Expand the closest unexpanded node.
-
-	// Simplified for brevity (and correctness):
-	// 1. Start with entry point
-	// 2. While we have unexpanded nodes in the top L:
-	//    a. Pick closest unexpanded
-	//    b. Add its neighbors
-	//    c. Update top L
-
-	// Using a simple slice and sorting for now (can be optimized with heaps)
-
-	// Initial set - reuse scratch pool
+	// Keep only the best L discovered rows. The cutoff can only improve,
+	// so an evicted vertex can never enter the expansion list again.
+	w.visited.Reset()
+	w.expanded.Reset()
+	w.visited.Visit(model.RowID(startNode))
 	pool := w.scratchPool[:0]
 	pool = append(pool, distNode{id: startNode, dist: w.dist(w.vectors[startNode], query)})
-
-	expanded := w.scratchExpanded
-	clear(expanded)
-
-	for {
-		// Linear Scan for best unexpanded
-		// Optimization: Don't sort everything every time. Just find best unexpanded.
-		// However, we need to know if it's within Top-L.
-		// Sorting is easiest but O(N log N).
-
-		sortDistNodes(pool)
-
-		// Find closest unexpanded
-		currIdx := -1
-		for i := range pool {
-			if !expanded[pool[i].id] {
-				currIdx = i
-				break
+	for next := 0; next < len(pool); {
+		current := pool[next].id
+		next++
+		if w.expanded.CheckAndVisit(model.RowID(current)) {
+			continue
+		}
+		for _, id := range w.graph[current] {
+			if w.visited.CheckAndVisit(model.RowID(id)) {
+				continue
 			}
-		}
-
-		if currIdx == -1 {
-			break // All top nodes expanded
-		}
-
-		if currIdx >= l {
-			// Best unexpanded is outside top L?
-			// Technically Vamana says explore if within L.
-			// But if we have > L nodes, pool[L] is the L-th best.
-			// If pool[currIdx].dist > pool[l-1].dist, we stop.
-			if len(pool) > l {
-				break
+			item := distNode{id: id, dist: w.dist(w.vectors[id], query)}
+			if len(pool) == l && cmpDistNodeByDist(item, pool[l-1]) >= 0 {
+				continue
 			}
-		}
-
-		current := pool[currIdx]
-		expanded[current.id] = true
-
-		if len(pool) > l+50 { // Prune if growing too large
-			pool = pool[:l+50]
-		}
-
-		// Add neighbors
-		neighbors := w.graph[current.id]
-		for _, neighbor := range neighbors {
-			if !visited[neighbor] {
-				visited[neighbor] = true
-				d := w.dist(w.vectors[neighbor], query)
-				pool = append(pool, distNode{id: neighbor, dist: d})
+			pos, _ := slices.BinarySearchFunc(pool, item, cmpDistNodeByDist)
+			if len(pool) < l {
+				pool = append(pool, distNode{})
 			}
+			copy(pool[pos+1:], pool[pos:])
+			pool[pos] = item
+			next = min(next, pos)
 		}
 	}
-
-	// Store pool back for potential reallocation
 	w.scratchPool = pool
-
-	sortDistNodes(pool)
-	if len(pool) > l {
-		pool = pool[:l]
+	w.scratchResult = w.scratchResult[:0]
+	for _, v := range pool {
+		w.scratchResult = append(w.scratchResult, v.id)
 	}
-
-	// Reuse scratch result buffer
-	res := w.scratchResult[:0]
-	for _, p := range pool {
-		res = append(res, p.id)
-	}
-	w.scratchResult = res
-
-	// Return a copy since caller may modify
-	result := make([]uint32, len(res))
-	copy(result, res)
-	return result
+	return w.scratchResult
 }
 
+// robustPrune owns the node's adjacency slice. Collect the union before
+// rewriting it, since inserting a back edge can pass that same slice.
 func (w *Writer) robustPrune(node uint32, candidates []uint32, r int, alpha float32) []uint32 {
-	// Add current neighbors to candidates
-	// (In Vamana, we prune the union of current neighbors and search results)
-	// The candidates passed here should already include them or we add them.
-	// In buildGraph, I passed search results. I should merge with existing neighbors.
-
-	// Reuse scratch unique map
-	unique := w.scratchUnique
-	clear(unique)
-	for _, c := range candidates {
-		unique[c] = true
-	}
-	for _, n := range w.graph[node] {
-		unique[n] = true
-	}
-	delete(unique, node) // Remove self
-
-	// Reuse scratch candidates slice
+	w.visited.Reset()
+	w.visited.Visit(model.RowID(node))
 	cands := w.scratchCands[:0]
-	nodeVec := w.vectors[node]
-	for id := range unique {
-		cands = append(cands, distNode{id: id, dist: w.dist(w.vectors[id], nodeVec)})
-	}
-	w.scratchCands = cands
-
-	sortDistNodes(cands)
-
-	// Reuse scratch selected slice
-	selected := w.scratchSelected[:0]
-	for _, c := range cands {
-		if len(selected) >= r {
-			break
-		}
-
-		// Check diversity
-		diverse := true
-		for _, s := range selected {
-			distCS := w.dist(w.vectors[c.id], w.vectors[s])
-			if alpha*distCS < c.dist {
-				diverse = false
-				break
+	for _, group := range [][]uint32{candidates, w.graph[node]} {
+		for _, id := range group {
+			if !w.visited.CheckAndVisit(model.RowID(id)) {
+				cands = append(cands, distNode{id: id, dist: w.dist(w.vectors[id], w.vectors[node])})
 			}
 		}
-
-		if diverse {
-			selected = append(selected, c.id)
+	}
+	w.scratchCands = cands
+	sortDistNodes(cands)
+	selected := w.graph[node][:0]
+outer:
+	for _, c := range cands {
+		for _, s := range selected {
+			if alpha*w.dist(w.vectors[c.id], w.vectors[s]) < c.dist {
+				continue outer
+			}
+		}
+		selected = append(selected, c.id)
+		if len(selected) == r {
+			break
 		}
 	}
-	w.scratchSelected = selected
-
-	// Return a copy since graph stores the result
-	result := make([]uint32, len(selected))
-	copy(result, selected)
-	return result
+	return selected
 }
 
 func (w *Writer) addBackEdge(src, dst uint32, r int, alpha float32) {
@@ -621,11 +490,7 @@ func (w *Writer) addBackEdge(src, dst uint32, r int, alpha float32) {
 
 	w.graph[src] = append(w.graph[src], dst)
 	if len(w.graph[src]) > r {
-		// Prune
-		// Note: robustPrune needs candidates. Here we just have the current graph.
-		// We treat the current graph as the candidate set.
-		// Pass the graph slice directly - robustPrune copies what it needs
-		w.graph[src] = w.robustPrune(src, w.graph[src], r, alpha)
+		w.graph[src] = w.robustPrune(src, nil, r, alpha)
 	}
 }
 
@@ -639,7 +504,7 @@ func (w *Writer) Flush() error {
 	// Fixed size: N * R * 4 bytes
 	graphSize := uint64(len(w.vectors) * w.r * 4)
 
-	// Compressed Vectors (PQ or RaBitQ)
+	// Compressed Vectors (PQ or SignNorm)
 	compressedVectorsSize := uint64(0)
 	if len(w.compressedVectors) > 0 {
 		compressedVectorsSize = uint64(len(w.vectors) * len(w.compressedVectors[0]))
@@ -660,7 +525,6 @@ func (w *Writer) Flush() error {
 		SearchListSize:   uint32(w.l),
 		Entrypoint:       w.entryPoint,
 		QuantizationType: uint8(w.quantizationType),
-		CompressionType:  uint8(w.compressionType),
 	}
 	if w.quantizationType == quantization.TypePQ {
 		h.PQSubvectors = uint16(w.pqSubvectors)
@@ -710,11 +574,11 @@ func (w *Writer) Flush() error {
 	}
 	bytesWritten += graphSize
 
-	// Write Compressed Vectors (PQ or RaBitQ or INT4)
+	// Write Compressed Vectors (PQ or SignNorm or INT4)
 	if len(w.compressedVectors) > 0 {
 		if w.quantizationType == quantization.TypePQ || w.quantizationType == quantization.TypeINT4 {
 			h.PQCodesOffset = bytesWritten
-		} else if w.quantizationType == quantization.TypeRaBitQ {
+		} else if w.quantizationType == quantization.TypeSignNorm {
 			h.BQCodesOffset = bytesWritten
 		}
 
@@ -811,20 +675,16 @@ func (w *Writer) Flush() error {
 		return err
 	}
 
-	// If the underlying writer supports Sync, call it.
-	if s, ok := w.w.(interface{ Sync() error }); ok {
-		if err := s.Sync(); err != nil {
-			return err
-		}
+	// Publish a complete header before syncing the file.
+	h.Checksum = crc.Sum32()
+	if _, err := w.w.Seek(0, io.SeekStart); err != nil {
+		return err
 	}
-
-	// Seek back and write header
-	if seeker, ok := w.w.(io.Seeker); ok {
-		h.Checksum = crc.Sum32()
-		if _, err := seeker.Seek(0, io.SeekStart); err != nil {
-			return err
-		}
-		if _, err := w.w.Write(h.Encode()); err != nil {
+	if _, err := w.w.Write(h.Encode()); err != nil {
+		return err
+	}
+	if syncer, ok := w.w.(interface{ Sync() error }); ok {
+		if err := syncer.Sync(); err != nil {
 			return err
 		}
 	}

@@ -2,7 +2,6 @@ package diskann
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/hupe1980/vecgo/model"
 )
@@ -15,74 +14,35 @@ func (w *Writer) reorderBFS(ctx context.Context) error {
 		return nil
 	}
 
-	// 1. Compute BFS Order
-	// perm[newID] = oldID
+	// The BFS queue is itself the new row order. Start a new traversal
+	// at each disconnected component so every original row is preserved.
 	perm := make([]uint32, 0, n)
-	// invPerm[oldID] = newID
 	invPerm := make([]uint32, n)
-	// Initialize invPerm with -1 to detect unvisited
 	for i := range invPerm {
-		invPerm[i] = ^uint32(0) // MaxUint32
+		invPerm[i] = ^uint32(0)
 	}
-
-	visited := make([]bool, n)
-	queue := make([]uint32, 0, 1024)
-
-	// Start BFS from entry point
-	queue = append(queue, w.entryPoint)
-	visited[w.entryPoint] = true
-
-	// Standard BFS
-	head := 0
-	for head < len(queue) {
-		curr := queue[head]
-		head++
-
-		// Record mapping
-		newID := uint32(len(perm))
-		perm = append(perm, curr)
-		invPerm[curr] = newID
-
-		// Add neighbors to queue
-		for _, neighbor := range w.graph[curr] {
-			if !visited[neighbor] {
-				visited[neighbor] = true
-				queue = append(queue, neighbor)
+	enqueue := func(id uint32) {
+		if invPerm[id] == ^uint32(0) {
+			invPerm[id] = uint32(len(perm))
+			perm = append(perm, id)
+		}
+	}
+	enqueue(w.entryPoint)
+	for head, seed := 0, 0; head < n; head++ {
+		if head&255 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if head == len(perm) {
+			for invPerm[seed] != ^uint32(0) {
+				seed++
 			}
+			enqueue(uint32(seed))
+		}
+		for _, id := range w.graph[perm[head]] {
+			enqueue(id)
 		}
 	}
 
-	// Handle disconnected components (if any)
-	// Iterate through all nodes to find unvisited ones
-	for i := 0; i < n; i++ {
-		if !visited[i] {
-			// Start BFS from this unvisited node
-			queue = append(queue, uint32(i))
-			visited[i] = true
-
-			for head < len(queue) {
-				curr := queue[head]
-				head++
-
-				newID := uint32(len(perm))
-				perm = append(perm, curr)
-				invPerm[curr] = newID
-
-				for _, neighbor := range w.graph[curr] {
-					if !visited[neighbor] {
-						visited[neighbor] = true
-						queue = append(queue, neighbor)
-					}
-				}
-			}
-		}
-	}
-
-	if len(perm) != n {
-		return fmt.Errorf("permutation length mismatch: expected %d, got %d", n, len(perm))
-	}
-
-	// 2. Apply Permutation to Data
 	newVectors := make([][]float32, n)
 	newIds := make([]model.ID, n)
 	newMetadata := make([][]byte, n)
@@ -94,48 +54,31 @@ func (w *Writer) reorderBFS(ctx context.Context) error {
 		newCompressedVectors = make([][]byte, n)
 	}
 
-	var newBQCodes [][]uint64
-	if len(w.bqCodes) > 0 {
-		newBQCodes = make([][]uint64, n)
-	}
-
 	for newID, oldID := range perm {
 		newVectors[newID] = w.vectors[oldID]
 		newIds[newID] = w.ids[oldID]
 		newMetadata[newID] = w.metadata[oldID]
 		newPayloads[newID] = w.payloads[oldID]
 
-		// Remap edges
-		oldEdges := w.graph[oldID]
-		newEdges := make([]uint32, len(oldEdges))
-		for i, neighborOldID := range oldEdges {
-			newEdges[i] = invPerm[neighborOldID]
+		edges := w.graph[oldID]
+		for i, neighbor := range edges {
+			edges[i] = invPerm[neighbor]
 		}
-		newGraph[newID] = newEdges
+		newGraph[newID] = edges
 
 		if newCompressedVectors != nil {
 			newCompressedVectors[newID] = w.compressedVectors[oldID]
 		}
-		if newBQCodes != nil {
-			newBQCodes[newID] = w.bqCodes[oldID]
-		}
 	}
 
-	// 3. Update Writer state
 	w.vectors = newVectors
 	w.ids = newIds
 	w.metadata = newMetadata
 	w.payloads = newPayloads
 	w.graph = newGraph
 	w.compressedVectors = newCompressedVectors
-	w.bqCodes = newBQCodes
 
-	// Remap Entry Point
 	w.entryPoint = invPerm[w.entryPoint]
-
-	// Store the permutation for callers to retrieve final RowID mapping.
-	// invPerm[oldAddOrderIndex] = finalRowID
-	w.addOrderToFinalRow = invPerm
 
 	return nil
 }

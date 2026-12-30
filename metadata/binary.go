@@ -51,6 +51,9 @@ func (m Metadata) AppendBinary(buf []byte) ([]byte, error) {
 		buf = append(buf, k...)
 
 		var err error
+		if err := v.validate(0); err != nil {
+			return nil, err
+		}
 		buf, err = appendValue(buf, v)
 		if err != nil {
 			return nil, err
@@ -61,13 +64,11 @@ func (m Metadata) AppendBinary(buf []byte) ([]byte, error) {
 
 // UnmarshalBinary implements encoding.BinaryUnmarshaler.
 func (m *Metadata) UnmarshalBinary(data []byte) error {
-	n, err := m.unmarshalBinaryN(data)
-	if err != nil {
+	var next Metadata
+	if err := next.UnmarshalBinaryInto(data); err != nil {
 		return err
 	}
-	if n != len(data) {
-		return errors.New("metadata: trailing data after unmarshal")
-	}
+	*m = next
 	return nil
 }
 
@@ -78,7 +79,7 @@ func (m *Metadata) UnmarshalBinary(data []byte) error {
 // This is the zero-allocation path for high-throughput batch operations.
 // Use with FetchArena.AcquireMetadata() for best performance.
 func (m *Metadata) UnmarshalBinaryInto(data []byte) error {
-	n, err := m.unmarshalBinaryIntoN(data)
+	n, err := m.unmarshalBinaryN(data)
 	if err != nil {
 		return err
 	}
@@ -88,10 +89,7 @@ func (m *Metadata) UnmarshalBinaryInto(data []byte) error {
 	return nil
 }
 
-// unmarshalBinaryIntoN decodes Metadata into an existing map.
-// Unlike unmarshalBinaryN, this does NOT allocate a new map.
-// The existing map is cleared first, preserving capacity.
-func (m *Metadata) unmarshalBinaryIntoN(data []byte) (int, error) {
+func (m *Metadata) unmarshalBinaryN(data []byte) (int, error) {
 	if len(data) == 0 {
 		return 0, errShortBuffer
 	}
@@ -103,7 +101,9 @@ func (m *Metadata) unmarshalBinaryIntoN(data []byte) (int, error) {
 	consumed := n
 	data = data[n:]
 
-	// Clear existing map but preserve capacity
+	if count > uint64(len(data)/2) {
+		return 0, errShortBuffer
+	}
 	if *m != nil {
 		clear(*m)
 	} else {
@@ -135,54 +135,9 @@ func (m *Metadata) unmarshalBinaryIntoN(data []byte) (int, error) {
 		consumed += bytesRead
 		data = data[bytesRead:]
 
-		(*m)[key] = val
-	}
-	return consumed, nil
-}
-
-// unmarshalBinaryN decodes Metadata from data and returns the number of bytes consumed.
-// This is the streaming path that allows reading from a larger buffer.
-func (m *Metadata) unmarshalBinaryN(data []byte) (int, error) {
-	if len(data) == 0 {
-		return 0, errShortBuffer
-	}
-
-	count, n := binary.Uvarint(data)
-	if n <= 0 {
-		return 0, errInvalidLength
-	}
-	consumed := n
-	data = data[n:]
-
-	if *m == nil {
-		*m = make(Metadata, count)
-	}
-
-	for range count {
-		// Read key length
-		kLen, n := binary.Uvarint(data)
-		if n <= 0 {
+		if _, exists := (*m)[key]; exists {
 			return 0, errInvalidLength
 		}
-		consumed += n
-		data = data[n:]
-
-		// Read key
-		if uint64(len(data)) < kLen {
-			return 0, errShortBuffer
-		}
-		key := string(data[:kLen])
-		consumed += int(kLen)
-		data = data[kLen:]
-
-		// Read value
-		val, bytesRead, err := parseValueN(data)
-		if err != nil {
-			return 0, err
-		}
-		consumed += bytesRead
-		data = data[bytesRead:]
-
 		(*m)[key] = val
 	}
 	return consumed, nil
@@ -222,6 +177,9 @@ func UnmarshalMetadataMap(data []byte) (map[uint64]Metadata, error) {
 	}
 	data = data[n:]
 
+	if count > uint64(len(data)/9) {
+		return nil, errShortBuffer
+	}
 	m := make(map[uint64]Metadata, count)
 
 	for range count {
@@ -240,7 +198,13 @@ func UnmarshalMetadataMap(data []byte) (map[uint64]Metadata, error) {
 		}
 		data = data[bytesRead:]
 
+		if _, exists := m[id]; exists {
+			return nil, errInvalidLength
+		}
 		m[id] = meta
+	}
+	if len(data) != 0 {
+		return nil, errInvalidLength
 	}
 	return m, nil
 }
@@ -281,7 +245,8 @@ func appendValue(buf []byte, v Value) ([]byte, error) {
 }
 
 // parseValueN parses a Value from data and returns the value and bytes consumed.
-func parseValueN(data []byte) (Value, int, error) {
+func parseValueN(data []byte) (Value, int, error) { return parseNested(data, 0) }
+func parseNested(data []byte, depth int) (Value, int, error) {
 	if len(data) == 0 {
 		return Value{}, 0, errShortBuffer
 	}
@@ -310,6 +275,9 @@ func parseValueN(data []byte) (Value, int, error) {
 			return v, 0, errShortBuffer
 		}
 		v.F64 = math.Float64frombits(binary.LittleEndian.Uint64(data))
+		if err := v.validate(0); err != nil {
+			return v, 0, err
+		}
 		consumed += 8
 
 	case KindString:
@@ -329,6 +297,9 @@ func parseValueN(data []byte) (Value, int, error) {
 		if len(data) == 0 {
 			return v, 0, errShortBuffer
 		}
+		if data[0] > 1 {
+			return v, 0, errInvalidLength
+		}
 		v.B = data[0] != 0
 		consumed++
 
@@ -340,9 +311,12 @@ func parseValueN(data []byte) (Value, int, error) {
 		consumed += n
 		data = data[n:]
 
+		if depth >= maxDepth || aLen > uint64(len(data)) {
+			return v, 0, errInvalidLength
+		}
 		v.A = make([]Value, aLen)
 		for i := uint64(0); i < aLen; i++ {
-			item, itemBytes, err := parseValueN(data)
+			item, itemBytes, err := parseNested(data, depth+1)
 			if err != nil {
 				return v, 0, err
 			}

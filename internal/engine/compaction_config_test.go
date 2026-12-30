@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/hupe1980/vecgo/distance"
+	"github.com/hupe1980/vecgo/internal/quantization"
 	"github.com/hupe1980/vecgo/internal/segment/flat"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -15,12 +16,8 @@ func TestCompactionConfig_Quantization(t *testing.T) {
 	dir := t.TempDir()
 
 	// Configure engine to use SQ8 for Flat segments
-	cfg := CompactionConfig{
-		FlatQuantizationType: flat.QuantizationSQ8,
-	}
-
 	e, err := OpenLocal(context.Background(), dir, WithDimension(4), WithMetric(distance.MetricL2),
-		WithCompactionConfig(cfg),
+		WithQuantization(quantization.TypeSQ8),
 		WithCompactionThreshold(2), // Trigger compaction after 2 segments
 	)
 	require.NoError(t, err)

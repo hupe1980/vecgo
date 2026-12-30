@@ -54,11 +54,6 @@ func TestMemTable_EdgeCases(t *testing.T) {
 }
 
 func TestMemTable_Growth(t *testing.T) {
-	// If we want to test growth, we can make a small initial capacity if New allowed it.
-	// New hardcodes capacity to 1024.
-	// We can try to insert 1025 items.
-	// That might be slow but let's try 1050 items.
-
 	m, err := New(context.Background(), 1, 2, distance.MetricL2, nil)
 	require.NoError(t, err)
 	defer m.DecRef()

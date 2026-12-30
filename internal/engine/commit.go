@@ -1,16 +1,11 @@
 package engine
 
 import (
-	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"slices"
-	"strconv"
-	"strings"
 	"time"
 
-	"github.com/hupe1980/vecgo/blobstore"
 	"github.com/hupe1980/vecgo/internal/manifest"
 	"github.com/hupe1980/vecgo/internal/segment"
 	"github.com/hupe1980/vecgo/internal/segment/memtable"
@@ -34,6 +29,10 @@ func (e *Engine) beginMaintenance(ctx context.Context) error {
 	if err := e.writable(ctx); err != nil {
 		return err
 	}
+	return e.lockMaintenance(ctx)
+}
+
+func (e *Engine) lockMaintenance(ctx context.Context) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -93,19 +92,20 @@ func (e *Engine) Commit(ctx context.Context) (err error) {
 	var out *stagedSegment
 	var fresh *memtable.MemTable
 	if count > 0 {
-		// Build before allocating the next table to avoid rotating on a failed write.
+		// Admit the replacement before creating any staging objects.
+		fresh, err = memtable.New(ctx, next.NextSegmentID, e.dim, e.metric, e.resourceController)
+		if err != nil {
+			return err
+		}
 		out, err = e.buildSegment(ctx, active.ID(), 0, []segment.Segment{active}, nil)
 		if err != nil {
+			fresh.DecRef()
 			return err
 		}
 		if out != nil {
 			defer out.release()
 			size = uint64(out.info.Size)
 			next.Segments = append(next.Segments, out.info)
-		}
-		fresh, err = memtable.New(ctx, next.NextSegmentID, e.dim, e.metric, e.resourceController)
-		if err != nil {
-			return err
 		}
 		next.NextSegmentID++
 	}
@@ -164,69 +164,4 @@ func (e *Engine) install(next *manifest.Manifest, out *stagedSegment, fresh *mem
 	e.manifest = next
 	e.current.Store(snap)
 	prev.DecRef()
-}
-
-// Vacuum is the only collector. The host coordinates it with external readers.
-// Remove expired manifests before deleting any of the objects they reference.
-func (e *Engine) Vacuum(ctx context.Context) error {
-	if err := e.beginMaintenance(ctx); err != nil {
-		return err
-	}
-	defer e.endMaintenance()
-	if err := e.writable(ctx); err != nil {
-		return err
-	}
-	p := e.retentionPolicy
-	if p == (RetentionPolicy{}) || e.manifest.ID == 0 {
-		return nil
-	}
-	store := manifest.NewStore(e.store)
-	versions, err := store.ListVersions(ctx)
-	if err != nil {
-		return err
-	}
-	slices.SortFunc(versions, func(a, b *manifest.Manifest) int { return cmp.Compare(b.ID, a.ID) })
-	if len(versions) == 0 || versions[0].ID != e.manifest.ID {
-		return fmt.Errorf("%w: current version changed", ErrCorrupt)
-	}
-	cutoff := time.Now().Add(-p.KeepDuration)
-	kept := make(map[model.SegmentID]bool)
-	for i, m := range versions {
-		if i == 0 || i < p.KeepVersions || (p.KeepDuration > 0 && !m.CreatedAt.Before(cutoff)) {
-			for _, seg := range m.Segments {
-				kept[seg.ID] = true
-			}
-			continue
-		}
-		if err := store.DeleteVersion(ctx, m.ID); err != nil {
-			return err
-		}
-	}
-	// A failed object deletion can outlive the expired manifest. Recompute
-	// reachability on retry. Only collect canonical names allocated by this index.
-	names, err := e.store.List(ctx, "segment_")
-	if err != nil {
-		return err
-	}
-	for _, name := range names {
-		body, ok := strings.CutPrefix(name, "segment_")
-		if !ok {
-			continue
-		}
-		digits, ext, ok := strings.Cut(body, ".")
-		if !ok || (ext != "bin" && ext != "payload") {
-			continue
-		}
-		n, err := strconv.ParseUint(digits, 10, 32)
-		if err != nil || n == 0 || n >= uint64(e.manifest.NextSegmentID) || strconv.FormatUint(n, 10) != digits || kept[model.SegmentID(n)] {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := e.store.Delete(ctx, name); err != nil && !errors.Is(err, blobstore.ErrNotFound) {
-			return err
-		}
-	}
-	return nil
 }

@@ -1819,7 +1819,7 @@ func (h *HNSW) searchExecute(s *searcher.Searcher, q []float32, k int, opts *Sea
 	s.Candidates.EnsureCapacity(ef)
 	s.ScratchCandidates.EnsureCapacity(ef * 2)
 
-	currID, currDist := h.greedySearch(g, model.RowID(epID), distFunc)
+	currID, currDist := h.greedySearch(s, g, model.RowID(epID), distFunc)
 
 	// 2. Search layer 0 with pre-filtering
 	var filter segment.Filter
@@ -1895,9 +1895,11 @@ func (h *HNSW) determineEF(k int, opts *SearchOptions, totalCount int64) int {
 	return ef
 }
 
-func (h *HNSW) greedySearch(g *graph, epID model.RowID, distFunc DistFunc) (model.RowID, float32) {
+func (h *HNSW) greedySearch(s *searcher.Searcher, g *graph, epID model.RowID, distFunc DistFunc) (model.RowID, float32) {
 	// 1. Greedy to layer 0
 	currID := epID
+	s.FilterGateStats.NodesVisited++
+	s.FilterGateStats.DistanceComputations++
 	currDist := distFunc(currID)
 	maxLevel := int(g.maxLevelAtomic.Load())
 
@@ -1920,6 +1922,8 @@ func (h *HNSW) greedySearch(g *graph, epID model.RowID, distFunc DistFunc) (mode
 				for i := 0; i < len(raw); i++ {
 					// Use plain load - raw slice already acquired
 					next := NeighborFromUint64(raw[i])
+					s.FilterGateStats.NodesVisited++
+					s.FilterGateStats.DistanceComputations++
 					nextDist := distFunc(next.ID)
 					if nextDist < currDist {
 						currID = next.ID
@@ -1981,7 +1985,7 @@ func (h *HNSW) KNNSearchStream(ctx context.Context, q []float32, k int, opts *Se
 
 		ef := h.determineEF(k, opts, g.countAtomic.Load())
 
-		currID, currDist := h.greedySearch(g, model.RowID(epID), distFunc)
+		currID, currDist := h.greedySearch(s, g, model.RowID(epID), distFunc)
 
 		// 2. Search layer 0 with pre-filtering
 		var filter segment.Filter

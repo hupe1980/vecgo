@@ -8,6 +8,17 @@ import (
 // FromAny converts a Go value into a typed Value.
 // Unsigned integers must fit in an int64. Arrays can mix supported types.
 func FromAny(v any) (Value, error) {
+	val, err := fromAny(v, 0)
+	if err == nil {
+		err = val.validate(0)
+	}
+	return val, err
+}
+
+func fromAny(v any, depth int) (Value, error) {
+	if depth > maxDepth {
+		return Value{}, errInvalidLength
+	}
 	switch x := v.(type) {
 	case nil:
 		return Null(), nil
@@ -46,11 +57,17 @@ func FromAny(v any) (Value, error) {
 	case []any:
 		arr := make([]Value, len(x))
 		for i := range x {
-			vv, err := FromAny(x[i])
+			vv, err := fromAny(x[i], depth+1)
 			if err != nil {
 				return Value{}, err
 			}
 			arr[i] = vv
+		}
+		return Array(arr), nil
+	case []bool:
+		arr := make([]Value, len(x))
+		for i, b := range x {
+			arr[i] = Bool(b)
 		}
 		return Array(arr), nil
 	case []string:

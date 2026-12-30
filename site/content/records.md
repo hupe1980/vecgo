@@ -19,9 +19,13 @@ group = "Start here"
 | Metadata | color, price, text | Typed fields for filtering or BM25 |
 | Payload | encoded product details | Bytes returned with a matching record |
 
-Use the same embedding model and dimension for indexed records and queries. Keep an application identifier in metadata if you must preserve identity across a rebuild. Callers own the data returned by Get and Search.
+Use the same embedding model and dimension for indexed records and queries. Keep an application identifier in metadata if you must preserve identity across a rebuild. Callers own the data returned by Get, GetMany, Scan and Search.
 
-Use `metadata.FromMap` to convert a `map[string]any` or `metadata.FromAny` for one value. Integers must fit in an `int64`. Keep large numeric IDs as integers to avoid rounding them through a float.
+Use `metadata.FromMap` to convert a `map[string]any` or `metadata.FromAny` for one value. Integers must fit in an `int64`. Keep large numeric IDs as integers to avoid rounding them through a float. A JSON number decoded into a `float64` remains a float, even for `42.0`. Use a typed Go field when your schema requires an integer.
+
+Use the metadata constructors. A zero-value `metadata.Value` is invalid. Use `metadata.Null()` for an explicit null. Metadata floats must be finite and arrays can nest up to 64 levels.
+
+`RecordBuilder.Build` and `WriteBatch.AddInsert` copy their inputs. Reuse buffers after those calls return. A missing or zero-length payload reads back as nil.
 
 ## Which direction is better?
 
@@ -31,8 +35,7 @@ Use `metadata.FromMap` to convert a `map[string]any` or `metadata.FromAny` for o
 | `MetricDot` | Inner product | Larger |
 | `MetricCosine` | Dot product after unit normalization | Larger |
 
-Cosine input must be nonzero. Retrieved cosine vectors are normalized. Ordinary search can be approximate. Use `WithExact()` for an exhaustive reference.
-
+All coordinates must be finite. For L2 and dot product, the squared vector norm must be at most `math.MaxFloat32 / 8` to leave room for score arithmetic. Cosine input must be nonzero. Retrieved cosine vectors are normalized. Ordinary search can be approximate. Use `WithExact()` for an exhaustive reference.
 
 For example, the squared L2 distance from `[1, 2]` to `[4, 6]` is `3² + 4² = 25`. A Euclidean radius of five therefore corresponds to a threshold of 25.
 

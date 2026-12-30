@@ -10,7 +10,7 @@ import (
 
 	"github.com/hupe1980/vecgo/blobstore"
 	"github.com/hupe1980/vecgo/distance"
-	"github.com/hupe1980/vecgo/internal/cache"
+
 	"github.com/hupe1980/vecgo/internal/hash"
 	"github.com/hupe1980/vecgo/internal/kmeans"
 	"github.com/hupe1980/vecgo/internal/quantization"
@@ -51,9 +51,7 @@ type Segment struct {
 	payloadCount   uint32
 
 	// Block Stats
-	blockStats []BlockStats
-
-	cache          cache.BlockCache
+	blockStats     []BlockStats
 	verifyChecksum bool
 	indexMetadata  bool // Build inverted index at open time
 }
@@ -68,13 +66,6 @@ func (s *Segment) GetID(_ context.Context, rowID uint32) (model.ID, bool) {
 
 // Option defines a configuration option for the Segment.
 type Option func(*Segment)
-
-// WithBlockCache sets the block cache for the segment.
-func WithBlockCache(c cache.BlockCache) Option {
-	return func(s *Segment) {
-		s.cache = c
-	}
-}
 
 // WithVerifyChecksum enables full checksum verification on open.
 func WithVerifyChecksum(verify bool) Option {
@@ -136,32 +127,11 @@ func Open(ctx context.Context, blob blobstore.Blob, opts ...Option) (*Segment, e
 	}
 
 	if s.payloadBlob != nil {
-		// Load payload offsets
-		// Format: [Count uint32][Offsets uint64...]
-		// Read header
-		header := make([]byte, 4)
-		if _, err := s.payloadBlob.ReadAt(ctx, header, 0); err != nil {
+		s.payloadCount = s.header.RowCount
+		s.payloadOffsets, err = segment.ReadPayloadOffsets(ctx, s.payloadBlob, s.payloadCount)
+		if err != nil {
 			blob.Close()
-			s.payloadBlob.Close()
-			return nil, fmt.Errorf("failed to read payload header: %w", err)
-		}
-		count := binary.LittleEndian.Uint32(header)
-		s.payloadCount = count
-
-		// Read offsets
-		offsetsSize := int(count+1) * 8
-		offsetsBytes := make([]byte, offsetsSize)
-		if _, err := s.payloadBlob.ReadAt(ctx, offsetsBytes, 4); err != nil {
-			blob.Close()
-			s.payloadBlob.Close()
-			return nil, fmt.Errorf("failed to read payload offsets: %w", err)
-		}
-		// Copy offsets to avoid unsafe pointer to stack/temp slice if we want to be safe,
-		// but here offsetsBytes is allocated on heap.
-		// However, we need []uint64.
-		s.payloadOffsets = make([]uint64, count+1)
-		for i := 0; i < int(count+1); i++ {
-			s.payloadOffsets[i] = binary.LittleEndian.Uint64(offsetsBytes[i*8:])
+			return nil, err
 		}
 	}
 
@@ -539,7 +509,10 @@ func (s *Segment) Search(ctx context.Context, q []float32, k int, filter segment
 				stats.DistanceComputations++
 				stats.CandidatesEvaluated++
 			}
-			h.TryPushBounded(searcher.InternalCandidate{SegmentID: uint32(s.ID()), RowID: uint32(row), Score: score(q, s.vectors[row*dim:(row+1)*dim])}, k)
+			d := score(q, s.vectors[row*dim:(row+1)*dim])
+			if h.Competitive(d, k) {
+				h.TryPushBounded(searcher.InternalCandidate{ID: s.ids[row], SegmentID: s.ID(), RowID: uint32(row), Score: d}, k)
+			}
 		}
 		return nil
 	}
@@ -582,7 +555,9 @@ func (s *Segment) Search(ctx context.Context, q []float32, k int, filter segment
 					return err
 				}
 				for j, d := range batchScores[:count] {
-					h.TryPushBounded(searcher.InternalCandidate{SegmentID: uint32(s.ID()), RowID: uint32(i + j), Score: d, Approx: true}, k)
+					if h.Competitive(d, k) {
+						h.TryPushBounded(searcher.InternalCandidate{ID: s.ids[i+j], SegmentID: s.ID(), RowID: uint32(i + j), Score: d, Approx: true}, k)
+					}
 				}
 				i = limit
 				continue
@@ -603,10 +578,14 @@ func (s *Segment) Search(ctx context.Context, q []float32, k int, filter segment
 			if err != nil {
 				return err
 			}
-			h.TryPushBounded(searcher.InternalCandidate{SegmentID: uint32(s.ID()), RowID: uint32(i), Score: d, Approx: s.sq != nil || s.pq != nil}, k)
+			if h.Competitive(d, k) {
+				h.TryPushBounded(searcher.InternalCandidate{ID: s.ids[i], SegmentID: s.ID(), RowID: uint32(i), Score: d, Approx: s.sq != nil || s.pq != nil}, k)
+			}
 			i++
 		}
 		if stats != nil {
+			stats.NodesVisited += end - start
+			stats.NodesPassedFilter += end - start
 			stats.DistanceComputations += end - start
 			stats.CandidatesEvaluated += end - start
 		}
@@ -745,7 +724,7 @@ func (s *Segment) Fetch(ctx context.Context, rows []uint32, cols []string) (segm
 			end := s.payloadOffsets[rowID+1]
 			size := end - start
 			// Offset in file is 4 (count) + (count+1)*8 (offsets) + start
-			dataOffset := 4 + uint64(s.payloadCount+1)*8 + start
+			dataOffset := 4 + (uint64(s.payloadCount)+1)*8 + start
 
 			p := make([]byte, size)
 			if _, err := s.payloadBlob.ReadAt(ctx, p, int64(dataOffset)); err != nil {
@@ -793,9 +772,7 @@ func (s *Segment) FetchInto(ctx context.Context, rows []uint32, cols []string, a
 	batchSize := len(rows)
 
 	// Ensure arena has capacity and reset for this batch
-	arena.EnsureCapacity(batchSize, dim)
-	arena.Reset(batchSize)
-	arena.SetDimension(dim)
+	arena.Prepare(batchSize, dim, fetchVectors)
 
 	// Pre-size slices
 	arena.IDs = arena.IDs[:batchSize]
@@ -848,7 +825,7 @@ func (s *Segment) FetchInto(ctx context.Context, rows []uint32, cols []string, a
 			end := s.payloadOffsets[rowID+1]
 			size := end - start
 			// Offset in file is 4 (count) + (count+1)*8 (offsets) + start
-			dataOffset := 4 + uint64(s.payloadCount+1)*8 + start
+			dataOffset := 4 + (uint64(s.payloadCount)+1)*8 + start
 
 			// Use arena's backing array instead of allocating
 			p := arena.AllocPayloadSlice(int(size))
@@ -946,7 +923,7 @@ func (s *Segment) Iterate(ctx context.Context, fn func(rowID uint32, id model.ID
 			start := s.payloadOffsets[i]
 			end := s.payloadOffsets[i+1]
 			size := end - start
-			dataOffset := 4 + uint64(s.payloadCount+1)*8 + start
+			dataOffset := 4 + (uint64(s.payloadCount)+1)*8 + start
 
 			payload = make([]byte, size)
 			if _, err := s.payloadBlob.ReadAt(ctx, payload, int64(dataOffset)); err != nil {

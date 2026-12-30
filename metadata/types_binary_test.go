@@ -17,11 +17,9 @@ func TestBinarySerialization(t *testing.T) {
 		{"Null", Null()},
 		{"Int", Int(math.MinInt64)},
 		{"IntMax", Int(math.MaxInt64)},
-		// {"Int0", Int(0)}, // Int(0) might be skipped in some encodings? No, we write it.
+		{"Int0", Int(0)},
 		{"Float", Float(3.14159)},
 		{"FloatNeg", Float(-1.23)},
-		// {"FloatNaN", Float(math.NaN())}, // NaN comparison is tricky
-		{"FloatInf", Float(math.Inf(1))},
 		{"String", String("hello world")},
 		{"StringEmpty", String("")},
 		{"StringNonAscii", String("こんにちは")},

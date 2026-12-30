@@ -8,7 +8,7 @@ TEXT ·squaredL2BoundedNeon(SB), NOSPLIT, $0-48
 	MOVD vec1+0(FP), R0
 	MOVD vec2+8(FP), R1
 	MOVD n+16(FP), R2
-	FMOVD bound+24(FP), F0
+	FMOVS bound+24(FP), F0
 	MOVD result+32(FP), R3
 	MOVD exceeded+40(FP), R4
 

@@ -172,8 +172,8 @@ func TestExactEligibility(t *testing.T) {
 	docs := []metadata.Document{{"x": metadata.Int(0)}, {"x": metadata.Float(math.Copysign(0, -1))}, {"x": metadata.Float(0)}, {"x": metadata.Int(1)}, {"x": metadata.Ints([]int{1})}, nil, {"x": metadata.Float(1)}, {"x": metadata.String("red")}}
 	docs[0]["large"] = metadata.Int(1 << 53)
 	docs[1]["large"] = metadata.Int(1<<53 + 1)
-	docs[2]["nan"] = metadata.Float(math.NaN())
-	docs[3]["nan"] = metadata.Float(3)
+	docs[2]["optional"] = metadata.Float(-math.SmallestNonzeroFloat64)
+	docs[3]["optional"] = metadata.Float(3)
 	vectors := make([][]float32, len(docs))
 	for i := range docs {
 		vectors[i] = []float32{float32(i + 1), 0}
@@ -197,7 +197,7 @@ func TestExactEligibility(t *testing.T) {
 			{Key: "x", Operator: metadata.OpGreaterThan, Value: metadata.Float(0)},
 			{Key: "large", Operator: metadata.OpGreaterThan, Value: metadata.Int(1 << 53)},
 			{Key: "large", Operator: metadata.OpLessThan, Value: metadata.Int(1<<53 + 1)},
-			{Key: "nan", Operator: metadata.OpGreaterThan, Value: metadata.Int(0)},
+			{Key: "optional", Operator: metadata.OpGreaterThan, Value: metadata.Int(0)},
 			{Key: "x", Operator: metadata.OpContains, Value: metadata.String("ed")},
 			{Key: "x", Operator: metadata.OpEqual, Value: metadata.Ints([]int{1})},
 		} {

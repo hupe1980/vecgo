@@ -23,8 +23,8 @@ func TestMain(m *testing.M) {
 		fmt.Printf("  ASIMD (NEON): %v\n", HasASIMD())
 		fmt.Printf("  SVE2: %v\n", HasSVE2())
 	case "amd64":
-		fmt.Printf("  AVX2+FMA: %v\n", HasAVX2())
-		fmt.Printf("  AVX-512 (F+BW): %v\n", HasAVX512())
+		fmt.Printf("  AVX2 kernels: %v\n", HasAVX2())
+		fmt.Printf("  AVX-512 kernels: %v\n", HasAVX512())
 	}
 
 	fmt.Printf("============================\n\n")

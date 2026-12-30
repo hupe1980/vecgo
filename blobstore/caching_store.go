@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 
 	"github.com/hupe1980/vecgo/internal/cache"
 	"golang.org/x/sync/errgroup"
@@ -34,7 +35,8 @@ func (s *CachingStore) Open(ctx context.Context, name string) (Blob, error) {
 	if err != nil {
 		return nil, err
 	}
-	if name == "CURRENT" {
+	// Publication metadata must reflect storage even on a warm handle.
+	if name == "CURRENT" || strings.HasPrefix(name, "MANIFEST-") {
 		return b, nil
 	}
 	return &CachingBlob{
@@ -109,8 +111,10 @@ func (b *CachingBlob) ReadAt(ctx context.Context, p []byte, off int64) (int, err
 	totalRead := 0
 	endBlock := (off + int64(len(p)) - 1) / b.blockSize
 	startBlock := off / b.blockSize
-	if err := b.fillCache(ctx, startBlock, endBlock); err != nil {
-		return 0, err
+	if startBlock != endBlock {
+		if err := b.fillCache(ctx, startBlock, endBlock); err != nil {
+			return 0, err
+		}
 	}
 	for blk := startBlock; blk <= endBlock; blk++ {
 		data, err := b.dofetchBlock(ctx, blk)
@@ -252,8 +256,8 @@ func (b *CachingBlob) dofetchBlock(ctx context.Context, blkIdx int64) ([]byte, e
 
 	// 2. Read from Inner
 	// Allocate full block
-	buf := make([]byte, b.blockSize)
 	offset := blkIdx * b.blockSize
+	buf := make([]byte, min(b.blockSize, b.Size()-offset))
 
 	// ReadAt might return fewer bytes if EOF is reached
 	n, err := b.inner.ReadAt(ctx, buf, offset)

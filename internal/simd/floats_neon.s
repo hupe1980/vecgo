@@ -17,36 +17,47 @@ TEXT ·dotProductNeon(SB), NOSPLIT, $0-32
 	WORD $0xf100405f // cmp	x2, #0x10
 	WORD $0x927ced28 // and	x8, x9, #0xfffffffffffffff0
 	WORD $0xcb080048 // sub	x8, x2, x8
-	WORD $0x5400046b // b.lt	0xa8 <dotProductNeon+0xa8>
+	WORD $0x5400032b // b.lt	0x80 <dotProductNeon+0x80>
+	WORD $0x9344fd2a // asr	x10, x9, #4
 	WORD $0x6f00e401 // movi	v1.2d, #0000000000000000
 	WORD $0x6f00e403 // movi	v3.2d, #0000000000000000
-	WORD $0x9344fd29 // asr	x9, x9, #4
 	WORD $0x6f00e402 // movi	v2.2d, #0000000000000000
+	WORD $0xaa0103ec // mov	x12, x1
+	WORD $0xd37ae54b // lsl	x11, x10, #6
+	WORD $0x8b0b0009 // add	x9, x0, x11
 LBB0_2:
-	WORD $0xf9808000 // prfm	pldl1keep, [x0, #0x100]
-	WORD $0xf9808020 // prfm	pldl1keep, [x1, #0x100]
-	WORD $0xf1000529 // subs	x9, x9, #0x1
 	WORD $0xad401404 // ldp	q4, q5, [x0]
-	WORD $0xad401c26 // ldp	q6, q7, [x1]
+	WORD $0xf100054a // subs	x10, x10, #0x1
+	WORD $0xad401d86 // ldp	q6, q7, [x12]
 	WORD $0xad414410 // ldp	q16, q17, [x0, #0x20]
 	WORD $0x91010000 // add	x0, x0, #0x40
-	WORD $0xad414c32 // ldp	q18, q19, [x1, #0x20]
-	WORD $0x91010021 // add	x1, x1, #0x40
+	WORD $0xad414d92 // ldp	q18, q19, [x12, #0x20]
+	WORD $0x9101018c // add	x12, x12, #0x40
 	WORD $0x4e24ccc1 // fmla	v1.4s, v6.4s, v4.4s
 	WORD $0x4e25cce3 // fmla	v3.4s, v7.4s, v5.4s
 	WORD $0x4e30ce42 // fmla	v2.4s, v18.4s, v16.4s
 	WORD $0x4e31ce60 // fmla	v0.4s, v19.4s, v17.4s
-	WORD $0x54fffe61 // b.ne	0x30 <dotProductNeon+0x30>
+	WORD $0x54fffea1 // b.ne	0x3c <dotProductNeon+0x3c>
+	WORD $0x8b0b0021 // add	x1, x1, x11
 	WORD $0x2f00e404 // movi	d4, #0000000000000000
 	WORD $0xf100051f // cmp	x8, #0x1
-	WORD $0x540000cb // b.lt	0x88 <dotProductNeon+0x88>
+	WORD $0x5400012a // b.ge	0x9c <dotProductNeon+0x9c>
+	WORD $0x1400000d // b	0xb0 <dotProductNeon+0xb0>
 LBB0_4:
-	WORD $0xbc404405 // ldr	s5, [x0], #0x4
+	WORD $0x6f00e402 // movi	v2.2d, #0000000000000000
+	WORD $0x6f00e403 // movi	v3.2d, #0000000000000000
+	WORD $0xaa0003e9 // mov	x9, x0
+	WORD $0x6f00e401 // movi	v1.2d, #0000000000000000
+	WORD $0x2f00e404 // movi	d4, #0000000000000000
+	WORD $0xf100051f // cmp	x8, #0x1
+	WORD $0x540000cb // b.lt	0xb0 <dotProductNeon+0xb0>
+LBB0_5:
+	WORD $0xbc404525 // ldr	s5, [x9], #0x4
 	WORD $0xf1000508 // subs	x8, x8, #0x1
 	WORD $0xbc404426 // ldr	s6, [x1], #0x4
 	WORD $0x1f0610a4 // fmadd	s4, s5, s6, s4
-	WORD $0x54ffff81 // b.ne	0x74 <dotProductNeon+0x74>
-LBB0_5:
+	WORD $0x54ffff81 // b.ne	0x9c <dotProductNeon+0x9c>
+LBB0_6:
 	WORD $0x4e21d461 // fadd	v1.4s, v3.4s, v1.4s
 	WORD $0x4e22d400 // fadd	v0.4s, v0.4s, v2.4s
 	WORD $0x4e21d400 // fadd	v0.4s, v0.4s, v1.4s
@@ -55,14 +66,6 @@ LBB0_5:
 	WORD $0x1e202880 // fadd	s0, s4, s0
 	WORD $0xbd000060 // str	s0, [x3]
 	RET
-LBB0_6:
-	WORD $0x6f00e402 // movi	v2.2d, #0000000000000000
-	WORD $0x6f00e403 // movi	v3.2d, #0000000000000000
-	WORD $0x6f00e401 // movi	v1.2d, #0000000000000000
-	WORD $0x2f00e404 // movi	d4, #0000000000000000
-	WORD $0xf100051f // cmp	x8, #0x1
-	WORD $0x54fffdca // b.ge	0x74 <dotProductNeon+0x74>
-	WORD $0x17fffff2 // b	0x88 <dotProductNeon+0x88>
 
 TEXT ·pqAdcLookupNeon(SB), NOSPLIT, $0-32
 	MOVD table+0(FP), R0
@@ -71,12 +74,12 @@ TEXT ·pqAdcLookupNeon(SB), NOSPLIT, $0-32
 	MOVD result+24(FP), R3
 
 	WORD $0xf1001048 // subs	x8, x2, #0x4
-	WORD $0x540000ca // b.ge	0xe0 <pqAdcLookupNeon+0x1c>
+	WORD $0x540000ca // b.ge	0xec <pqAdcLookupNeon+0x1c>
 	WORD $0x2f00e400 // movi	d0, #0000000000000000
 	WORD $0xaa1f03e9 // mov	x9, xzr
 	WORD $0xeb1f0048 // subs	x8, x2, xzr
-	WORD $0x5400042c // b.gt	0x15c <pqAdcLookupNeon+0x98>
-	WORD $0x14000027 // b	0x178 <pqAdcLookupNeon+0xb4>
+	WORD $0x5400042c // b.gt	0x168 <pqAdcLookupNeon+0x98>
+	WORD $0x14000027 // b	0x184 <pqAdcLookupNeon+0xb4>
 LBB1_2:
 	WORD $0x2f00e400 // movi	d0, #0000000000000000
 	WORD $0xd376d50a // lsl	x10, x8, #10
@@ -104,12 +107,12 @@ LBB1_3:
 	WORD $0x1e212800 // fadd	s0, s0, s1
 	WORD $0xbd4c01a1 // ldr	s1, [x13, #0xc00]
 	WORD $0x1e212800 // fadd	s0, s0, s1
-	WORD $0x54fffdad // b.le	0xf8 <pqAdcLookupNeon+0x34>
+	WORD $0x54fffdad // b.le	0x104 <pqAdcLookupNeon+0x34>
 	WORD $0x8b0b0008 // add	x8, x0, x11
 	WORD $0x91001149 // add	x9, x10, #0x4
 	WORD $0x91400500 // add	x0, x8, #0x1, lsl #12   // =0x1000
 	WORD $0xeb090048 // subs	x8, x2, x9
-	WORD $0x5400010d // b.le	0x178 <pqAdcLookupNeon+0xb4>
+	WORD $0x5400010d // b.le	0x184 <pqAdcLookupNeon+0xb4>
 LBB1_5:
 	WORD $0x8b090029 // add	x9, x1, x9
 LBB1_6:
@@ -118,7 +121,7 @@ LBB1_6:
 	WORD $0xbc6a7801 // ldr	s1, [x0, x10, lsl #2]
 	WORD $0x91100000 // add	x0, x0, #0x400
 	WORD $0x1e212800 // fadd	s0, s0, s1
-	WORD $0x54ffff61 // b.ne	0x160 <pqAdcLookupNeon+0x9c>
+	WORD $0x54ffff61 // b.ne	0x16c <pqAdcLookupNeon+0x9c>
 LBB1_7:
 	WORD $0xbd000060 // str	s0, [x3]
 	RET
@@ -129,17 +132,16 @@ TEXT ·scaleNeon(SB), NOSPLIT, $0-24
 	MOVD scalar+16(FP), R2
 
 	WORD $0xf100043f // cmp	x1, #0x1
-	WORD $0x5400030b // b.lt	0x298 <scaleNeon+0x64>
+	WORD $0x540002eb // b.lt	0x2c0 <scaleNeon+0x60>
 	WORD $0xbd400040 // ldr	s0, [x2]
 	WORD $0xf100403f // cmp	x1, #0x10
 	WORD $0x92400c28 // and	x8, x1, #0xf
-	WORD $0x540001c3 // b.lo	0x280 <scaleNeon+0x4c>
+	WORD $0x540001a3 // b.lo	0x2a8 <scaleNeon+0x48>
 	WORD $0xd344fc29 // lsr	x9, x1, #4
 LBB3_3:
-	WORD $0xf9808000 // prfm	pldl1keep, [x0, #0x100]
 	WORD $0xad400801 // ldp	q1, q2, [x0]
-	WORD $0xad411003 // ldp	q3, q4, [x0, #0x20]
 	WORD $0xf1000529 // subs	x9, x9, #0x1
+	WORD $0xad411003 // ldp	q3, q4, [x0, #0x20]
 	WORD $0x4f809021 // fmul	v1.4s, v1.4s, v0.s[0]
 	WORD $0x4f809042 // fmul	v2.4s, v2.4s, v0.s[0]
 	WORD $0x4f809063 // fmul	v3.4s, v3.4s, v0.s[0]
@@ -147,15 +149,15 @@ LBB3_3:
 	WORD $0xad000801 // stp	q1, q2, [x0]
 	WORD $0xad011003 // stp	q3, q4, [x0, #0x20]
 	WORD $0x91010000 // add	x0, x0, #0x40
-	WORD $0x54fffea1 // b.ne	0x250 <scaleNeon+0x1c>
+	WORD $0x54fffec1 // b.ne	0x27c <scaleNeon+0x1c>
 LBB3_4:
-	WORD $0xb40000c8 // cbz	x8, 0x298 <scaleNeon+0x64>
+	WORD $0xb40000c8 // cbz	x8, 0x2c0 <scaleNeon+0x60>
 LBB3_5:
 	WORD $0xbd400001 // ldr	s1, [x0]
 	WORD $0xf1000508 // subs	x8, x8, #0x1
 	WORD $0x1e210801 // fmul	s1, s0, s1
 	WORD $0xbc004401 // str	s1, [x0], #0x4
-	WORD $0x54ffff81 // b.ne	0x284 <scaleNeon+0x50>
+	WORD $0x54ffff81 // b.ne	0x2ac <scaleNeon+0x4c>
 LBB3_6:
 	RET
 
@@ -172,21 +174,22 @@ TEXT ·squaredL2Neon(SB), NOSPLIT, $0-32
 	WORD $0xf100405f // cmp	x2, #0x10
 	WORD $0x927ced28 // and	x8, x9, #0xfffffffffffffff0
 	WORD $0xcb080048 // sub	x8, x2, x8
-	WORD $0x5400034b // b.lt	0x204 <squaredL2Neon+0x84>
+	WORD $0x5400042b // b.lt	0x22c <squaredL2Neon+0xa0>
+	WORD $0x9344fd2a // asr	x10, x9, #4
 	WORD $0x6f00e401 // movi	v1.2d, #0000000000000000
 	WORD $0x6f00e402 // movi	v2.2d, #0000000000000000
-	WORD $0x9344fd29 // asr	x9, x9, #4
 	WORD $0x6f00e403 // movi	v3.2d, #0000000000000000
+	WORD $0xaa0103ec // mov	x12, x1
+	WORD $0xd37ae54b // lsl	x11, x10, #6
+	WORD $0x8b0b0009 // add	x9, x0, x11
 LBB2_2:
-	WORD $0xf9808000 // prfm	pldl1keep, [x0, #0x100]
-	WORD $0xf9808020 // prfm	pldl1keep, [x1, #0x100]
-	WORD $0xf1000529 // subs	x9, x9, #0x1
 	WORD $0xad401404 // ldp	q4, q5, [x0]
-	WORD $0xad401c26 // ldp	q6, q7, [x1]
+	WORD $0xf100054a // subs	x10, x10, #0x1
+	WORD $0xad401d86 // ldp	q6, q7, [x12]
 	WORD $0xad414410 // ldp	q16, q17, [x0, #0x20]
 	WORD $0x91010000 // add	x0, x0, #0x40
-	WORD $0xad414c32 // ldp	q18, q19, [x1, #0x20]
-	WORD $0x91010021 // add	x1, x1, #0x40
+	WORD $0xad414d92 // ldp	q18, q19, [x12, #0x20]
+	WORD $0x9101018c // add	x12, x12, #0x40
 	WORD $0x4ea6d484 // fsub	v4.4s, v4.4s, v6.4s
 	WORD $0x4ea7d4a5 // fsub	v5.4s, v5.4s, v7.4s
 	WORD $0x4eb2d606 // fsub	v6.4s, v16.4s, v18.4s
@@ -195,22 +198,29 @@ LBB2_2:
 	WORD $0x4e25cca1 // fmla	v1.4s, v5.4s, v5.4s
 	WORD $0x4e26ccc2 // fmla	v2.4s, v6.4s, v6.4s
 	WORD $0x4e27cce3 // fmla	v3.4s, v7.4s, v7.4s
-	WORD $0x54fffde1 // b.ne	0x1b0 <squaredL2Neon+0x30>
+	WORD $0x54fffe21 // b.ne	0x1c8 <squaredL2Neon+0x3c>
 	WORD $0x4e20d420 // fadd	v0.4s, v1.4s, v0.4s
 	WORD $0x4e22d461 // fadd	v1.4s, v3.4s, v2.4s
+	WORD $0x8b0b0021 // add	x1, x1, x11
 	WORD $0x4e20d420 // fadd	v0.4s, v1.4s, v0.4s
-LBB2_4:
 	WORD $0x6e20d400 // faddp	v0.4s, v0.4s, v0.4s
 	WORD $0xf100051f // cmp	x8, #0x1
 	WORD $0x7e30d800 // faddp	s0, v0.2s
-	WORD $0x540000eb // b.lt	0x22c <squaredL2Neon+0xac>
+	WORD $0x540000ea // b.ge	0x240 <squaredL2Neon+0xb4>
+	WORD $0x1400000c // b	0x258 <squaredL2Neon+0xcc>
+LBB2_4:
+	WORD $0xaa0003e9 // mov	x9, x0
+	WORD $0x6e20d400 // faddp	v0.4s, v0.4s, v0.4s
+	WORD $0xf100051f // cmp	x8, #0x1
+	WORD $0x7e30d800 // faddp	s0, v0.2s
+	WORD $0x540000eb // b.lt	0x258 <squaredL2Neon+0xcc>
 LBB2_5:
-	WORD $0xbc404401 // ldr	s1, [x0], #0x4
+	WORD $0xbc404521 // ldr	s1, [x9], #0x4
 	WORD $0xf1000508 // subs	x8, x8, #0x1
 	WORD $0xbc404422 // ldr	s2, [x1], #0x4
 	WORD $0x1e223821 // fsub	s1, s1, s2
 	WORD $0x1f010020 // fmadd	s0, s1, s1, s0
-	WORD $0x54ffff61 // b.ne	0x214 <squaredL2Neon+0x94>
+	WORD $0x54ffff61 // b.ne	0x240 <squaredL2Neon+0xb4>
 LBB2_6:
 	WORD $0xbd000060 // str	s0, [x3]
 	RET

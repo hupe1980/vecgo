@@ -10,7 +10,7 @@
 void squaredL2BatchNeon(float *__restrict__ query, float *__restrict__ targets, int64_t dim, int64_t n, float *__restrict__ out) {
     for (int64_t i = 0; i < n; i++) {
         float *target = targets + i * dim;
-        
+
         float32x4_t sum1 = vdupq_n_f32(0.0f);
         float32x4_t sum2 = vdupq_n_f32(0.0f);
         float32x4_t sum3 = vdupq_n_f32(0.0f);
@@ -19,9 +19,6 @@ void squaredL2BatchNeon(float *__restrict__ query, float *__restrict__ targets, 
         int64_t j = 0;
         // Unrolled loop (16 floats per step)
         for (; j <= dim - 16; j += 16) {
-            // Prefetch
-            __builtin_prefetch(query + j + 64);
-            __builtin_prefetch(target + j + 64);
 
             float32x4_t q1 = vld1q_f32(query + j);
             float32x4_t q2 = vld1q_f32(query + j + 4);
@@ -74,7 +71,7 @@ void squaredL2BatchNeon(float *__restrict__ query, float *__restrict__ targets, 
 void dotBatchNeon(float *__restrict__ query, float *__restrict__ targets, int64_t dim, int64_t n, float *__restrict__ out) {
     for (int64_t i = 0; i < n; i++) {
         float *target = targets + i * dim;
-        
+
         float32x4_t sum1 = vdupq_n_f32(0.0f);
         float32x4_t sum2 = vdupq_n_f32(0.0f);
         float32x4_t sum3 = vdupq_n_f32(0.0f);
@@ -83,9 +80,6 @@ void dotBatchNeon(float *__restrict__ query, float *__restrict__ targets, int64_
         int64_t j = 0;
         // Unrolled loop (16 floats per step)
         for (; j <= dim - 16; j += 16) {
-            // Prefetch
-            __builtin_prefetch(query + j + 64);
-            __builtin_prefetch(target + j + 64);
 
             float32x4_t q1 = vld1q_f32(query + j);
             float32x4_t q2 = vld1q_f32(query + j + 4);

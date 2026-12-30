@@ -22,14 +22,25 @@ import (
 
 func searchOptions(k int, opts []func(*model.SearchOptions)) (model.SearchOptions, error) {
 	o := model.SearchOptions{K: k, RefineFactor: 1, IncludeMetadata: true, IncludePayload: true}
+	invalid := false
 	for _, opt := range opts {
+		if opt == nil {
+			invalid = true
+			continue
+		}
 		opt(&o)
 	}
 	if o.Stats != nil {
 		*o.Stats = model.QueryStats{}
 	}
+	if invalid {
+		return o, ErrInvalidArgument
+	}
 	if k <= 0 || o.NProbes < 0 || o.RefineFactor < 1 || math.IsNaN(float64(o.RefineFactor)) || math.IsInf(float64(o.RefineFactor), 0) {
 		return o, fmt.Errorf("%w: expected positive k, nonnegative probes and a finite refine factor >= 1", ErrInvalidArgument)
+	}
+	if err := o.Filter.Validate(); err != nil {
+		return o, fmt.Errorf("%w: %w", ErrInvalidArgument, err)
 	}
 	o.K = k
 	if o.Filter != nil && len(o.Filter.Filters) == 0 {
@@ -44,17 +55,17 @@ func (e *Engine) Search(ctx context.Context, q []float32, k int, opts ...func(*m
 	if err != nil {
 		return nil, err
 	}
-	return e.search(ctx, q, o)
+	return e.search(ctx, q, o, nil)
 }
 
-func (e *Engine) search(ctx context.Context, q []float32, o model.SearchOptions) (out []model.Candidate, err error) {
+func (e *Engine) search(ctx context.Context, q []float32, o model.SearchOptions, threshold *float32) (out []model.Candidate, err error) {
 	start := time.Now()
+	strategy := ""
 	defer func() {
-		strategy := "mixed"
 		if o.Stats != nil {
 			o.Stats.TotalDurationMicros = time.Since(start).Microseconds()
 			o.Stats.CandidatesReturned = len(out)
-			strategy = o.Stats.Strategy
+			o.Stats.Strategy = strategy
 		}
 		e.metrics.OnSearch(time.Since(start), strategy, o.K, len(out), err)
 	}()
@@ -66,7 +77,7 @@ func (e *Engine) search(ctx context.Context, q []float32, o model.SearchOptions)
 	if e.closed.Load() {
 		return nil, ErrClosed
 	}
-	return e.searchLocked(ctx, q, o)
+	return e.searchLocked(ctx, q, o, threshold, &strategy)
 }
 
 // SearchIter releases the engine read lock before invoking caller code.
@@ -90,7 +101,7 @@ func (e *Engine) SearchIter(ctx context.Context, q []float32, k int, opts ...fun
 }
 
 // searchLocked uses one visibility boundary and one bounded heap across segments.
-func (e *Engine) searchLocked(ctx context.Context, q []float32, o model.SearchOptions) ([]model.Candidate, error) {
+func (e *Engine) searchLocked(ctx context.Context, q []float32, o model.SearchOptions, threshold *float32, strategy *string) ([]model.Candidate, error) {
 	if err := e.validateVector(q); err != nil {
 		return nil, err
 	}
@@ -100,9 +111,7 @@ func (e *Engine) searchLocked(ctx context.Context, q []float32, o model.SearchOp
 	live := e.pkIndex.Count()
 	k := min(live, o.K)
 	if k == 0 {
-		if o.Stats != nil {
-			o.Stats.Strategy = "empty"
-		}
+		*strategy = "empty"
 		return nil, nil
 	}
 	if e.metric == distance.MetricCosine {
@@ -165,24 +174,28 @@ func (e *Engine) searchLocked(ctx context.Context, q []float32, o model.SearchOp
 		if local.Exact {
 			kind = "exact"
 		}
-		if o.Stats == nil {
-			return seg.Search(ctx, q, pool, filter, local, s)
+		before := s.FilterGateStats
+		var t time.Time
+		if o.Stats != nil {
+			t = time.Now()
+		}
+		err := seg.Search(ctx, q, pool, filter, local, s)
+		if kind == "diskann" && s.FilterGateStats.BruteForceSegments > before.BruteForceSegments {
+			kind, reason = "exact", "graph returned too few candidates"
+		}
+		if *strategy == "" {
+			*strategy = kind
+		} else if *strategy != kind {
+			*strategy = "mixed"
+		}
+		if err != nil || o.Stats == nil {
+			return err
 		}
 		encoding := "None"
 		if enc, ok := seg.(interface{ Encoding() string }); ok {
 			encoding = enc.Encoding()
 		}
-		before := s.FilterGateStats
-		t := time.Now()
-		if err := seg.Search(ctx, q, pool, filter, local, s); err != nil {
-			return err
-		}
 		stats := o.Stats
-		if stats.Strategy == "" {
-			stats.Strategy = kind
-		} else if stats.Strategy != kind {
-			stats.Strategy = "mixed"
-		}
 		stats.SegmentsSearched++
 		stats.SegmentStats = append(stats.SegmentStats, model.SegmentQueryStats{
 			SegmentID: seg.ID(), IndexType: kind, Reason: reason, Encoding: encoding, DurationMicros: time.Since(t).Microseconds(),
@@ -208,6 +221,19 @@ func (e *Engine) searchLocked(ctx context.Context, q []float32, o model.SearchOp
 	merge := time.Now()
 	if err := rerank(ctx, snap, q, k, s); err != nil {
 		return nil, err
+	}
+	for _, r := range s.Results {
+		if math.IsInf(float64(r.Score), 0) || math.IsNaN(float64(r.Score)) {
+			return nil, fmt.Errorf("%w: nonfinite score", ErrCorrupt)
+		}
+	}
+	if threshold != nil {
+		s.Results = slices.DeleteFunc(s.Results, func(r model.Candidate) bool {
+			if descending {
+				return r.Score < *threshold
+			}
+			return r.Score > *threshold
+		})
 	}
 	if err := e.materialize(ctx, snap, s.Results, o, s); err != nil {
 		return nil, err
@@ -304,6 +330,9 @@ func (e *Engine) materialize(ctx context.Context, snap *Snapshot, results []mode
 	if o.IncludePayload {
 		cols = append(cols, "payload")
 	}
+	if len(cols) == 0 {
+		return e.checkLocations(results)
+	}
 	slices.SortFunc(results, bySegment)
 	for len(results) > 0 {
 		id := results[0].Loc.SegmentID
@@ -318,46 +347,41 @@ func (e *Engine) materialize(ctx context.Context, snap *Snapshot, results []mode
 		for _, row := range rows {
 			s.ScratchIDs = append(s.ScratchIDs, uint32(row.Loc.RowID))
 		}
-		if len(cols) == 0 {
-			if cap(s.ScratchForeignIDs) < n {
-				s.ScratchForeignIDs = make([]model.ID, n)
-			}
-			ids := s.ScratchForeignIDs[:n]
-			if err := seg.FetchIDs(ctx, s.ScratchIDs, ids); err != nil {
-				return err
-			}
-			for i := range rows {
-				rows[i].ID = ids[i]
-			}
-		} else {
-			arena := segment.GetFetchArena()
-			arena.Reset(n)
-			arena.EnsureCapacity(n, e.dim)
-			arena.SetDimension(e.dim)
-			batch, err := seg.FetchInto(ctx, s.ScratchIDs, cols, arena)
-			if err != nil {
-				segment.PutFetchArena(arena)
-				return err
-			}
-			for i := range rows {
-				rows[i].ID = batch.ID(i)
-				if o.IncludeVector {
-					rows[i].Vector = slices.Clone(batch.Vector(i))
-				}
-				if o.IncludeMetadata {
-					rows[i].Metadata = batch.Metadata(i).Clone()
-				}
-				if o.IncludePayload {
-					rows[i].Payload = slices.Clone(batch.Payload(i))
-				}
-			}
+		arena := segment.GetFetchArena()
+		batch, err := seg.FetchInto(ctx, s.ScratchIDs, cols, arena)
+		if err != nil {
 			segment.PutFetchArena(arena)
+			return err
 		}
-		for _, row := range rows {
-			loc, ok := e.pkIndex.Get(row.ID, e.lsn.Load())
-			if !ok || loc != row.Loc {
-				return fmt.Errorf("%w: inconsistent record %d", ErrCorrupt, row.ID)
+		for i := range rows {
+			if rows[i].ID != batch.ID(i) {
+				segment.PutFetchArena(arena)
+				return fmt.Errorf("%w: inconsistent row key", ErrCorrupt)
 			}
+			if o.IncludeVector {
+				rows[i].Vector = slices.Clone(batch.Vector(i))
+			}
+			if o.IncludeMetadata {
+				rows[i].Metadata = batch.Metadata(i).Clone()
+			}
+			if o.IncludePayload {
+				rows[i].Payload = copyPayload(batch.Payload(i))
+			}
+		}
+		segment.PutFetchArena(arena)
+		if err := e.checkLocations(rows); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *Engine) checkLocations(rows []model.Candidate) error {
+	lsn := e.lsn.Load()
+	for _, row := range rows {
+		loc, ok := e.pkIndex.Get(row.ID, lsn)
+		if !ok || loc != row.Loc {
+			return fmt.Errorf("%w: inconsistent record %d", ErrCorrupt, row.ID)
 		}
 	}
 	return nil
@@ -392,7 +416,7 @@ func (e *Engine) BatchSearch(ctx context.Context, queries [][]float32, k int, op
 				if o.Stats != nil {
 					*o.Stats = model.QueryStats{}
 				}
-				rows, err := e.search(workerCtx, queries[i], o)
+				rows, err := e.search(workerCtx, queries[i], o, nil)
 				if err != nil {
 					return fmt.Errorf("query %d: %w", i, err)
 				}
@@ -408,17 +432,12 @@ func (e *Engine) BatchSearch(ctx context.Context, queries [][]float32, k int, op
 
 // SearchThreshold includes scores at the cutoff. L2 uses a maximum squared distance.
 func (e *Engine) SearchThreshold(ctx context.Context, q []float32, threshold float32, maxResults int, opts ...func(*model.SearchOptions)) ([]model.Candidate, error) {
-	if math.IsNaN(float64(threshold)) {
-		return nil, fmt.Errorf("%w: NaN threshold", ErrInvalidArgument)
-	}
-	rows, err := e.Search(ctx, q, maxResults, opts...)
+	o, err := searchOptions(maxResults, opts)
 	if err != nil {
 		return nil, err
 	}
-	for i, row := range rows {
-		if (e.metric == distance.MetricL2 && row.Score > threshold) || (e.metric != distance.MetricL2 && row.Score < threshold) {
-			return rows[:i], nil
-		}
+	if math.IsNaN(float64(threshold)) {
+		return nil, fmt.Errorf("%w: NaN threshold", ErrInvalidArgument)
 	}
-	return rows, nil
+	return e.search(ctx, q, o, &threshold)
 }

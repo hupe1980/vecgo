@@ -72,6 +72,15 @@ func (m *MemTable) Close() error {
 }
 
 func New(ctx context.Context, id model.SegmentID, dim int, metric distance.Metric, acquirer arena.MemoryAcquirer) (*MemTable, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if dim <= 0 {
+		return nil, fmt.Errorf("invalid dimension %d", dim)
+	}
+	if _, err := distance.Provider(metric); err != nil {
+		return nil, err
+	}
 	shards := make([]*shard, shardCount)
 	for i := range shardCount {
 		s, err := newShard(ctx, id, uint8(i), dim, metric, acquirer)
@@ -187,8 +196,8 @@ func (m *MemTable) InsertBatch(ctx context.Context, ids []model.ID, vectors [][]
 			s := m.shards[shardIdx]
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			if s.idx == nil {
-				return fmt.Errorf("memtable shard %d is closed", shardIdx)
+			if err := s.ensureGraph(); err != nil {
+				return err
 			}
 			for _, i := range batch {
 				if err := ctx.Err(); err != nil {
@@ -454,9 +463,7 @@ func (m *MemTable) FetchInto(ctx context.Context, rows []uint32, cols []string, 
 	dim := m.shards[0].dim
 
 	// Ensure arena has capacity and reset
-	arena.EnsureCapacity(total, dim)
-	arena.Reset(total)
-	arena.SetDimension(dim)
+	arena.Prepare(total, dim, fetchVectors)
 
 	// Pre-size slices
 	arena.IDs = arena.IDs[:total]

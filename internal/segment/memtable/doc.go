@@ -1,6 +1,6 @@
 // Package memtable implements the active, in-memory segment.
 //
-// Each of 16 shards owns a vector store and an HNSW graph. The high four
+// Each of 16 shards allocates its HNSW graph on first use. The high four
 // bits of a physical row identify the shard. The remaining bits address
 // the vector, external ID, interned metadata and payload within that shard.
 //

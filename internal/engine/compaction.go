@@ -3,13 +3,14 @@ package engine
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"time"
 
 	"github.com/hupe1980/vecgo/blobstore"
 	"github.com/hupe1980/vecgo/distance"
-	"github.com/hupe1980/vecgo/internal/cache"
 	"github.com/hupe1980/vecgo/internal/manifest"
 	"github.com/hupe1980/vecgo/internal/quantization"
 	"github.com/hupe1980/vecgo/internal/segment"
@@ -25,7 +26,7 @@ type storedSegment interface {
 	Dimension() int
 }
 
-func openSegment(ctx context.Context, st blobstore.BlobStore, name string, c cache.BlockCache, payloadBlob blobstore.Blob) (storedSegment, error) {
+func openSegment(ctx context.Context, st blobstore.BlobStore, name string, payloadBlob blobstore.Blob) (storedSegment, error) {
 	blob, err := st.Open(ctx, name)
 	if err != nil {
 		return nil, err
@@ -41,16 +42,13 @@ func openSegment(ctx context.Context, st blobstore.BlobStore, name string, c cac
 
 	switch magic {
 	case flat.MagicNumber:
-		opts := []flat.Option{
-			flat.WithBlockCache(c),
-			flat.WithMetadataIndex(true), // Enable inverted index for fast filtered search
-		}
+		opts := []flat.Option{flat.WithMetadataIndex(true)}
 		if payloadBlob != nil {
 			opts = append(opts, flat.WithPayloadBlob(payloadBlob))
 		}
 		return flat.Open(ctx, blob, opts...)
 	case diskann.MagicNumber:
-		opts := []diskann.Option{diskann.WithBlockCache(c)}
+		var opts []diskann.Option
 		if payloadBlob != nil {
 			opts = append(opts, diskann.WithPayloadBlob(payloadBlob))
 		}
@@ -77,7 +75,7 @@ func (e *Engine) CompactWithContext(ctx context.Context, ids []model.SegmentID, 
 	if err = e.writable(ctx); err != nil {
 		return err
 	}
-	if len(ids) == 0 || level < 0 {
+	if len(ids) == 0 || level < 0 || uint64(level) > math.MaxUint32 {
 		return ErrInvalidArgument
 	}
 	snap := e.current.Load()
@@ -163,21 +161,28 @@ func walkIDs(ctx context.Context, seg segment.Segment, visit func(uint32, model.
 	return nil
 }
 
+func storedError(name string, err error) error {
+	if errors.Is(err, blobstore.ErrNotFound) || errors.Is(err, segment.ErrInvalidPayload) {
+		return fmt.Errorf("%w: %s: %w", ErrCorrupt, name, err)
+	}
+	return fmt.Errorf("%s: %w", name, err)
+}
+
 func (e *Engine) openStored(ctx context.Context, info manifest.SegmentInfo) (segment.Segment, error) {
 	var payload blobstore.Blob
 	if info.HasPayload {
 		b, err := e.store.Open(ctx, fmt.Sprintf("segment_%d.payload", info.ID))
 		if err != nil {
-			return nil, fmt.Errorf("open payload: %w", err)
+			return nil, storedError("payload", err)
 		}
 		payload = b
 	}
-	seg, err := openSegment(ctx, e.store, info.Path, e.blockCache, payload)
+	seg, err := openSegment(ctx, e.store, info.Path, payload)
 	if err != nil {
 		if payload != nil {
 			_ = payload.Close()
 		}
-		return nil, err
+		return nil, storedError(info.Path, err)
 	}
 	if seg.Dimension() != e.dim || seg.ID() != info.ID || seg.Metric() != e.metric || seg.RowCount() != info.RowCount {
 		_ = seg.Close()
@@ -204,27 +209,20 @@ func (e *Engine) buildSegment(ctx context.Context, id model.SegmentID, level int
 	var add func(model.ID, []float32, metadata.Document, []byte) error
 	var finish func(context.Context) error
 	if deleted != nil && rows >= threshold && e.metric == distance.MetricL2 && e.quantizationType != quantization.TypeSQ8 {
-		opts := e.compactionConfig.DiskANNOptions
-		if opts == (diskann.Options{}) {
-			opts = diskann.DefaultOptions()
-		}
-		if e.quantizationType != quantization.TypeNone {
-			opts.QuantizationType = e.quantizationType
-		}
+		g := e.compactionConfig.DiskANNOptions
+		opts := diskann.Options{R: g.R, L: g.L, Alpha: g.Alpha, PQSubvectors: g.PQSubvectors, PQCentroids: g.PQCentroids, QuantizationType: e.quantizationType, ResourceController: e.resourceController}
 		if opts.QuantizationType == quantization.TypePQ && opts.PQSubvectors == 0 {
-			opts.PQSubvectors = max(1, e.dim/8)
+			opts.PQSubvectors = min(math.MaxUint16, max(1, e.dim/8))
 			for e.dim%opts.PQSubvectors != 0 {
 				opts.PQSubvectors--
 			}
 		}
-		opts.ResourceController = e.resourceController
 		w := diskann.NewWriter(&data, &payload, uint64(id), e.dim, e.metric, opts)
 		add, finish = w.Add, w.Write
 	} else {
 		partitions, quant := 0, flat.QuantizationNone
 		if deleted != nil {
 			partitions = rows / 8192
-			quant = e.compactionConfig.FlatQuantizationType
 			if e.quantizationType == quantization.TypeSQ8 {
 				quant = flat.QuantizationSQ8
 			}
@@ -233,7 +231,6 @@ func (e *Engine) buildSegment(ctx context.Context, id model.SegmentID, level int
 		add, finish = w.Add, w.Flush
 	}
 	info := manifest.SegmentInfo{ID: id, Level: level, Path: fmt.Sprintf("segment_%d.bin", id)}
-	stats := manifest.NewStatsCollector(e.dim, e.dim <= 256)
 	for _, seg := range inputs {
 		skip := deleted[seg.ID()]
 		err := seg.Iterate(ctx, func(row uint32, key model.ID, v []float32, md metadata.Document, p []byte) error {
@@ -253,7 +250,6 @@ func (e *Engine) buildSegment(ctx context.Context, id model.SegmentID, level int
 			}
 			info.MaxID = max(info.MaxID, key)
 			info.RowCount++
-			stats.Add(v, md)
 			return nil
 		})
 		if err != nil {
@@ -266,14 +262,13 @@ func (e *Engine) buildSegment(ctx context.Context, id model.SegmentID, level int
 	if err := finish(ctx); err != nil {
 		return nil, err
 	}
-	info.Stats = stats.Finalize()
 	info.Size = int64(len(data.Bytes()) + len(payload.Bytes()))
 	info.HasPayload = len(payload.Bytes()) > 0
-	if err := e.store.Put(ctx, info.Path, data.Bytes()); err != nil {
+	if err := e.putSegment(ctx, info.Path, data.Bytes()); err != nil {
 		return nil, fmt.Errorf("store segment: %w", err)
 	}
 	if info.HasPayload {
-		if err := e.store.Put(ctx, fmt.Sprintf("segment_%d.payload", id), payload.Bytes()); err != nil {
+		if err := e.putSegment(ctx, fmt.Sprintf("segment_%d.payload", id), payload.Bytes()); err != nil {
 			return nil, fmt.Errorf("store payload: %w", err)
 		}
 	}
@@ -288,4 +283,14 @@ func (e *Engine) buildSegment(ctx context.Context, id model.SegmentID, level int
 		return nil, err
 	}
 	return out, nil
+}
+
+// A late remote write could overwrite a later attempt at the same staging key.
+func (e *Engine) putSegment(ctx context.Context, key string, data []byte) error {
+	err := e.store.Put(ctx, key, data)
+	if manifest.WriteUncertain(err) {
+		e.publicationUnknown.Store(true)
+		return errors.Join(ErrPublicationUnknown, err)
+	}
+	return err
 }

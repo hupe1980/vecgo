@@ -139,7 +139,10 @@ func TestWriter_ResourceLimits(t *testing.T) {
 		ResourceController: rc,
 	}
 
-	w := NewWriter(io.Discard, nil, 1, 4, distance.MetricL2, opts)
+	out, openErr := os.CreateTemp(t.TempDir(), "graph")
+	require.NoError(t, openErr)
+	defer out.Close()
+	w := NewWriter(out, nil, 1, 4, distance.MetricL2, opts)
 
 	// Add vectors
 	for i := 0; i < 10; i++ {
@@ -329,4 +332,33 @@ func TestFilteredSearch(t *testing.T) {
 	assert.Contains(t, ids, uint64(0), "ID=0 (type=a) should be in results")
 	assert.Contains(t, ids, uint64(2), "ID=2 (type=a) should be in results")
 	assert.NotContains(t, ids, uint64(1), "ID=1 (type=b) should not be in results")
+}
+
+func TestGraphFrontier(t *testing.T) {
+	w := NewWriter(nil, nil, 7, 1, distance.MetricL2, Options{R: 2, L: 3})
+	w.vectors = [][]float32{{1}, {1}, {1}, {7}, {3}, {0}}
+	w.graph = [][]uint32{{1, 2}, {2, 0}, {1, 0}, {4, 2}, {1, 5}, {2, 0}}
+	// Both 4 and 2 expand. Visiting 4 discovers a new best vertex.
+	require.Equal(t, []uint32{5, 0, 1}, w.greedySearch([]float32{0}, 3, 4)[:3])
+	// Cutoff ties use the smaller row even if it is visited last.
+	require.Equal(t, []uint32{0, 1}, w.greedySearch([]float32{1}, 2, 2))
+}
+
+func BenchmarkGraphBuild(b *testing.B) {
+	vectors := make([][]float32, 512)
+	for i := range vectors {
+		v := make([]float32, 64)
+		for j := range v {
+			v[j] = float32(((i + 13) * (j + 17)) % 997)
+		}
+		vectors[i] = v
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		w := NewWriter(nil, nil, 7, 64, distance.MetricL2, Options{R: 16, L: 48})
+		w.vectors = vectors
+		if err := w.buildGraph(b.Context()); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

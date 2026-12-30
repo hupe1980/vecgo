@@ -1,31 +1,27 @@
 package benchmark_test
 
 import (
-	"testing"
-
 	"github.com/hupe1980/vecgo/internal/quantization"
 	"github.com/hupe1980/vecgo/testutil"
+	"testing"
 )
 
-func BenchmarkBinaryQuantizer_Distance(b *testing.B) {
-	dim := 1536
-	bq := quantization.NewBinaryQuantizer(dim)
-
-	// Generate random vectors
-	rng := testutil.NewRNG(1)
-	vec1 := make([]float32, dim)
-	vec2 := make([]float32, dim)
-	rng.FillUniformRange(vec1, -0.5, 0.5)
-	rng.FillUniformRange(vec2, -0.5, 0.5)
-
-	// Encode
-	code1 := make([]uint64, (dim+63)/64)
-	code2 := make([]uint64, (dim+63)/64)
-	bq.EncodeUint64Into(code1, vec1)
-	bq.EncodeUint64Into(code2, vec2)
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		quantization.HammingDistance(code1, code2)
+func BenchmarkSignNormDistance(b *testing.B) {
+	const dim = 1536
+	q := quantization.NewSignNormQuantizer(dim)
+	vectors := testutil.NewRNG(1).UnitVectors(2, dim)
+	a, err := q.Encode(vectors[0])
+	if err != nil {
+		b.Fatal(err)
+	}
+	c, err := q.Encode(vectors[1])
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := q.CodeDistance(a, c); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

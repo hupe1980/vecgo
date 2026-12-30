@@ -115,6 +115,17 @@ func (a *FetchArena) Reset(batchSize int) {
 	}
 }
 
+// Prepare clears the previous result. A projection without vectors needs
+// no batchSize * dimension scratch space.
+func (a *FetchArena) Prepare(batchSize, dim int, vectors bool) {
+	if !vectors {
+		dim = 0
+	}
+	a.EnsureCapacity(batchSize, dim)
+	a.Reset(batchSize)
+	a.SetDimension(dim)
+}
+
 // EnsureCapacity grows the arena if needed to handle batchSize rows.
 // Returns true if reallocation occurred.
 func (a *FetchArena) EnsureCapacity(batchSize, dim int) bool {

@@ -17,4 +17,3 @@ func orWordsNEONAsm(dst unsafe.Pointer, src unsafe.Pointer, n int64)
 
 //go:noescape
 func xorWordsNEONAsm(dst unsafe.Pointer, src unsafe.Pointer, n int64)
-

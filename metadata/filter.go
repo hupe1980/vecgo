@@ -23,11 +23,13 @@ func (f *Filter) MatchesValue(value Value) bool {
 	case OpGreaterThan:
 		return compareGreater(value, f.Value)
 	case OpGreaterEqual:
-		return compareGreater(value, f.Value) || compareEqual(value, f.Value)
+		c, ok := numericOrder(value, f.Value)
+		return ok && c >= 0
 	case OpLessThan:
 		return compareLess(value, f.Value)
 	case OpLessEqual:
-		return compareLess(value, f.Value) || compareEqual(value, f.Value)
+		c, ok := numericOrder(value, f.Value)
+		return ok && c <= 0
 	case OpIn:
 		return compareIn(value, f.Value)
 	case OpContains:

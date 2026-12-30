@@ -1,6 +1,9 @@
 package diskann
 
-import "slices"
+import (
+	"cmp"
+	"slices"
+)
 
 type distNode struct {
 	id   uint32
@@ -16,7 +19,7 @@ func cmpDistNodeByDist(a, b distNode) int {
 	if a.dist > b.dist {
 		return 1
 	}
-	return 0
+	return cmp.Compare(a.id, b.id)
 }
 
 func sortDistNodes(nodes []distNode) {

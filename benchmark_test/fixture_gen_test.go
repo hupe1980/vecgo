@@ -4,7 +4,7 @@
 //
 //	go test -tags=genfixtures -run=TestGenerateFixtures -v ./benchmark_test/...
 //
-// Fixtures are stored in testdata/fixtures-v4/ and reused across benchmark runs.
+// Fixtures are stored in testdata/fixtures-v5/ and reused across benchmark runs.
 package benchmark_test
 
 import (

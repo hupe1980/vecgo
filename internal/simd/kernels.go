@@ -5,7 +5,7 @@ import (
 	"math/bits"
 )
 
-// Kernel function pointers - set once at init, zero runtime overhead.
+// Kernel function pointers - selected once at init.
 // Generic implementations are the default; platform-specific init()
 // functions override with SIMD versions when available.
 var (
@@ -30,13 +30,16 @@ var (
 )
 
 // ============================================================================
-// Public API - Zero-overhead dispatch through function pointers
+// Public API - Dispatch through function pointers
 // ============================================================================
 
 // Dot calculates the dot product of two vectors.
 //
 // SAFETY: Assumes len(a) == len(b). Caller MUST ensure lengths match.
 func Dot(a, b []float32) float32 {
+	if len(a) != len(b) {
+		panic("vecgo: unequal vector lengths")
+	}
 	return kernelDot(a, b)
 }
 
@@ -44,6 +47,9 @@ func Dot(a, b []float32) float32 {
 //
 // SAFETY: Assumes len(a) == len(b). Caller MUST ensure lengths match.
 func SquaredL2(a, b []float32) float32 {
+	if len(a) != len(b) {
+		panic("vecgo: unequal vector lengths")
+	}
 	return kernelSquaredL2(a, b)
 }
 
@@ -54,36 +60,57 @@ func ScaleInPlace(a []float32, scalar float32) {
 
 // PqAdcLookup computes the sum of distances from a precomputed PQ table.
 func PqAdcLookup(table []float32, codes []byte, m int) float32 {
+	if m < 0 || m > len(codes) || m > len(table)/256 {
+		panic("vecgo: invalid PQ input")
+	}
 	return kernelPqAdc(table, codes, m)
 }
 
 // DotBatch calculates dot products for a batch of vectors.
 func DotBatch(query []float32, targets []float32, dim int, out []float32) {
+	if dim <= 0 || len(query) < dim || len(out) > len(targets)/dim {
+		panic("vecgo: invalid batch shape")
+	}
 	kernelDotBatch(query, targets, dim, out)
 }
 
 // SquaredL2Batch calculates squared L2 distance for a batch.
 func SquaredL2Batch(query []float32, targets []float32, dim int, out []float32) {
+	if dim <= 0 || len(query) < dim || len(out) > len(targets)/dim {
+		panic("vecgo: invalid batch shape")
+	}
 	kernelSquaredL2Batch(query, targets, dim, out)
 }
 
 // Hamming computes the Hamming distance between two byte slices.
 func Hamming(a, b []byte) int {
+	if len(a) != len(b) {
+		panic("vecgo: unequal vector lengths")
+	}
 	return kernelHamming(a, b)
 }
 
 // Sq8uL2BatchPerDimension computes SQ8 L2 with per-dimension scaling.
 func Sq8uL2BatchPerDimension(query []float32, codes []byte, mins, invScales []float32, dim int, out []float32) {
+	if dim <= 0 || len(query) < dim || len(mins) < dim || len(invScales) < dim || len(out) > len(codes)/dim {
+		panic("vecgo: invalid SQ8 shape")
+	}
 	kernelSQ8uL2BatchPerDim(query, codes, mins, invScales, dim, out)
 }
 
 // Int4L2Distance computes squared L2 between query and INT4 code.
 func Int4L2Distance(query []float32, code []byte, minVal, diff []float32) float32 {
+	if len(query) > len(code)*2 || len(query) > len(minVal) || len(query) > len(diff) {
+		panic("vecgo: invalid INT4 shape")
+	}
 	return kernelInt4L2Distance(query, code, minVal, diff)
 }
 
 // Int4L2DistancePrecomputed uses precomputed lookup table.
 func Int4L2DistancePrecomputed(query []float32, code []byte, lookupTable []float32) float32 {
+	if len(query) > len(code)*2 || len(query) > len(lookupTable)/16 {
+		panic("vecgo: invalid INT4 shape")
+	}
 	return kernelInt4L2DistancePrecomputed(query, code, lookupTable)
 }
 
@@ -104,6 +131,9 @@ func BuildInt4LookupTable(minVal, diff []float32) []float32 {
 
 // Int4L2DistanceBatch computes INT4 L2 for multiple codes.
 func Int4L2DistanceBatch(query []float32, codes []byte, dim, n int, minVal, diff []float32, out []float32) {
+	if n < 0 || n > len(out) || dim <= 0 || dim != len(query) || dim > len(minVal) || dim > len(diff) || n > len(codes)/((dim+1)/2) {
+		panic("vecgo: invalid INT4 batch shape")
+	}
 	kernelInt4L2DistanceBatch(query, codes, dim, n, minVal, diff, out)
 }
 
@@ -171,6 +201,9 @@ func GatherU32(src []uint32, indices []int32, dst []uint32) []uint32 {
 //
 // For d=768, this gives ~12 check points, each after 64 dims (~8% of total work).
 func SquaredL2Bounded(a, b []float32, bound float32) (float32, bool) {
+	if len(a) != len(b) {
+		panic("vecgo: unequal vector lengths")
+	}
 	return kernelSquaredL2Bounded(a, b, bound)
 }
 
@@ -259,7 +292,7 @@ func dotBatchGeneric(query []float32, targets []float32, dim int, out []float32)
 	n := min(len(out), len(targets)/dim)
 	for i := 0; i < n; i++ {
 		offset := i * dim
-		out[i] = dotGeneric(q, targets[offset:offset+dim])
+		out[i] = kernelDot(q, targets[offset:offset+dim])
 	}
 }
 
@@ -271,7 +304,7 @@ func squaredL2BatchGeneric(query []float32, targets []float32, dim int, out []fl
 	n := min(len(out), len(targets)/dim)
 	for i := 0; i < n; i++ {
 		offset := i * dim
-		out[i] = squaredL2Generic(q, targets[offset:offset+dim])
+		out[i] = kernelSquaredL2(q, targets[offset:offset+dim])
 	}
 }
 
@@ -347,7 +380,7 @@ func int4L2DistanceBatchGeneric(query []float32, codes []byte, dim, n int, minVa
 	codeSize := (dim + 1) / 2
 	for j := 0; j < n; j++ {
 		code := codes[j*codeSize : (j+1)*codeSize]
-		out[j] = int4L2DistanceGeneric(query, code, minVal, diff)
+		out[j] = kernelInt4L2Distance(query, code, minVal, diff)
 	}
 }
 

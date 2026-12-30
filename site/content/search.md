@@ -11,7 +11,7 @@ group = "Search"
 
 ## Filter a catalog
 
-A FilterSet combines all conditions with AND. Missing fields fail a condition, including inequality. Numeric comparisons accept integers and floats. Multiple bounds on the same field apply together.
+A FilterSet combines all conditions with AND. Missing fields fail a condition, including inequality. Range bounds require integers or floats. Flat segments combine bounds on the same key before choosing the smallest indexed range, regardless of filter order.
 
 ```go
 price := metadata.NewFilterSet(
@@ -33,7 +33,7 @@ This returns IDs and scores. To include only payloads with them, add `vecgo.With
 | `OpIn` | Check membership in the supplied array |
 | `OpContains` | Search for a substring in a string |
 
-A missing key fails every predicate. Use `metadata.Null()` for an explicit null. The filter above includes 20 and excludes 50. Both conditions apply even though they share a key.
+A missing key fails every predicate. Use `metadata.Null()` for an explicit null. The filter above includes 20 and excludes 50. Both conditions apply even though they share a key. Repeated `WithFilter` options also combine with AND. Pass the same filter set to `db.Scan(ctx, vecgo.WithScanFilter(filter))` to inspect matching records. A scan copies its predicates when iteration begins.
 
 ## Apply a score threshold
 

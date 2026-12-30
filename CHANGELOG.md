@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.2.0](https://github.com/hupe1980/vecgo/compare/v0.1.0...v0.2.0) · 2026-12-30
+
+### Breaking changes
+
+- **Manifest format 5 removes unused field statistics. Rebuild older indexes from original records in a fresh directory or bucket prefix.** Verify record counts, payloads and representative searches before switching readers.
+- Select encodings with `WithQuantization`. Use `QuantizationTypeSignNorm` for the sign-and-norm encoding previously labeled RaBitQ. Removed duplicate graph options, `SegmentInfo.Stats` and `VacuumStats`.
+- `DB` exposes its methods directly. Use public aliases such as `vecgo.SegmentID` and `vecgo.CompactionTask` for policies.
+- `WithScanFilter` takes a `*metadata.FilterSet`. Repeated filters combine with AND. Range filters require numbers and substring filters require strings.
+- Writes reject invalid metadata, nonfinite floats, arrays nested beyond 64 levels and unsafe L2 or dot magnitudes. Empty payloads read back as nil.
+- Custom lexical indexes must accept deletion of absent IDs, including cleanup after a failed addition.
+
+### Added
+
+- `GetMany` reads records from one view in request order with optional vector, metadata and payload projections.
+- `PreviewVacuum` shows version decisions, retained files and active scan pins.
+- A replayable filtered-search workload measures recall, latency, allocations and backend reads. `just simd-check` verifies assembly and Go declarations against their C sources.
+
+### Performance
+
+- Active shards allocate graph and vector capacity on demand. The flush estimate includes payload bytes.
+- Graph construction reuses a bounded candidate list. Remote traversal reuses read buffers and PQ lookup tables. Text index recovery reads live metadata without requesting payloads.
+
+### Fixed
+
+- A small memory budget could admit an insert but prevent every subsequent commit. Close cancels stalled automatic flushes on context-aware stores.
+- Hybrid search freezes predicates across both rankings. BM25 and rank fusion select winners before rounding. Exact top-k ties use ascending IDs.
+- PQ scoring handles fewer than 256 centroids. Short graph traversals retry the segment exactly. SQ8 preserves narrow ranges through reopen.
+- Flat search intersects numeric bounds in any order. Array keys are length-prefixed. Decoding clears stale metadata keys. Batches, records and scan predicates own their inputs.
+- Vacuum validates listings and the current publication before deletion and respects local scan pins. Missing pointers prevent implicit reinitialization. Uncertain publication blocks further writes.
+- Large documents survive commit and reopen. Open rejects inconsistent payload tables and distinguishes a missing version from a broken head. Failed compaction cannot redirect a deletion through a stale cached ID.
+- Threshold statistics count returned hits. Hybrid search reports strategy independently of detailed statistics. SIMD dispatch checks instruction requirements and argument widths.
+
 ## [0.1.0](https://github.com/hupe1980/vecgo/compare/v0.0.15...v0.1.0) · 2026-12-30
 
 ### Breaking changes

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -41,7 +42,7 @@ func (e *Engine) indexText(id model.ID, doc metadata.Document) error {
 	if e.lexicalIndex != nil {
 		if text := doc[e.lexicalField].StringValue(); text != "" {
 			if err := e.lexicalIndex.Add(id, text); err != nil {
-				return fmt.Errorf("index text for %d: %w", id, err)
+				return fmt.Errorf("index text for %d: %w", id, errors.Join(err, e.lexicalIndex.Delete(id)))
 			}
 		}
 	}
@@ -132,8 +133,10 @@ func (e *Engine) insertMany(ctx context.Context, vectors [][]float32, mds []meta
 	if err == nil && e.lexicalIndex != nil && mds != nil {
 		for i, doc := range mds {
 			if err = e.indexText(ids[i], doc); err != nil {
-				for _, id := range ids[:i+1] {
-					_ = e.lexicalIndex.Delete(id)
+				for _, id := range ids[:i] {
+					if undo := e.lexicalIndex.Delete(id); undo != nil {
+						err = errors.Join(err, undo)
+					}
 				}
 				break
 			}

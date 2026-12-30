@@ -72,6 +72,9 @@ func (v Value) StringValue() string {
 
 // MarshalJSON implements json.Marshaler.
 func (v Value) MarshalJSON() ([]byte, error) {
+	if err := v.validate(0); err != nil {
+		return nil, err
+	}
 	type Alias Value
 	aux := &struct {
 		S string `json:"s,omitempty"`
@@ -92,21 +95,27 @@ func (v *Value) UnmarshalJSON(data []byte) error {
 		S string `json:"s,omitempty"`
 		*Alias
 	}{
-		Alias: (*Alias)(v),
+		Alias: new(Alias),
 	}
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
-	if v.Kind == KindString {
-		v.s = unique.Make(aux.S)
+	if aux == nil {
+		*v = Null()
+		return nil
 	}
+	next := Value(*aux.Alias)
+	if next.Kind == KindString {
+		next.s = unique.Make(aux.S)
+	}
+	if err := next.validate(0); err != nil {
+		return err
+	}
+	*v = next
 	return nil
 }
 
-// Key returns a stable string representation for use in maps.
-//
-// It is intended for internal indexing (inverted indexes) and must remain stable
-// across versions for persisted metadata usage.
+// Key returns a type-tagged representation for exact lookups.
 func (v Value) Key() string {
 	switch v.Kind {
 	case KindNull:
@@ -123,14 +132,15 @@ func (v Value) Key() string {
 		}
 		return "b:0"
 	case KindArray:
-		if len(v.A) == 0 {
-			return "a:"
+		var b strings.Builder
+		b.WriteString("a:")
+		for _, item := range v.A {
+			key := item.Key()
+			b.WriteString(strconv.Itoa(len(key)))
+			b.WriteByte(':')
+			b.WriteString(key)
 		}
-		parts := make([]string, len(v.A))
-		for i := range v.A {
-			parts[i] = v.A[i].Key()
-		}
-		return "a:" + strings.Join(parts, "\x1f")
+		return b.String()
 	default:
 		return "invalid"
 	}
@@ -311,27 +321,34 @@ func (d Document) Clone() Document {
 	return clone
 }
 
-// clone creates a deep copy of a Value, including nested arrays.
-func (v Value) clone() Value {
+func (v Value) clone() Value { return v.copyAt(0) }
+func (v Value) copyAt(depth int) Value {
 	if v.Kind != KindArray || v.A == nil {
-		// Simple values are copied by value semantics
 		return v
 	}
-
-	// Deep copy array
-	arrayCopy := make([]Value, len(v.A))
-	for i := range v.A {
-		arrayCopy[i] = v.A[i].clone()
+	// Builders can receive unvalidated input. Preserve an invalid value for admission.
+	if depth >= maxDepth {
+		return Value{}
 	}
-
-	return Value{
-		Kind: v.Kind,
-		I64:  v.I64,
-		F64:  v.F64,
-		s:    v.s,
-		B:    v.B,
-		A:    arrayCopy,
+	a := make([]Value, len(v.A))
+	for i, x := range v.A {
+		a[i] = x.copyAt(depth + 1)
 	}
+	v.A = a
+	return v
+}
+
+// Clone returns an independent copy of the predicates and nested operands.
+func (fs *FilterSet) Clone() *FilterSet {
+	if fs == nil {
+		return nil
+	}
+	out := make([]Filter, len(fs.Filters))
+	for i, f := range fs.Filters {
+		out[i] = f
+		out[i].Value = f.Value.clone()
+	}
+	return NewFilterSet(out...)
 }
 
 // CloneIfNeeded clones metadata only if it's non-nil and non-empty.

@@ -40,6 +40,8 @@ type DiskBlockCache struct {
 	lruHead *lruEntry
 	lruTail *lruEntry
 	wg      sync.WaitGroup
+	closed  bool
+	pending map[CacheKey]*bool
 
 	// Stats
 	hits   atomic.Int64
@@ -54,7 +56,7 @@ type lruEntry struct {
 }
 
 // NewDiskBlockCache creates a new disk-backed block cache.
-// It scans the directory to rebuild the index on startup (async).
+// It scans the directory to rebuild the index on startup before returning.
 func NewDiskBlockCache(config DiskCacheConfig) (*DiskBlockCache, error) {
 	if err := os.MkdirAll(config.RootDir, 0755); err != nil {
 		return nil, err
@@ -69,26 +71,16 @@ func NewDiskBlockCache(config DiskCacheConfig) (*DiskBlockCache, error) {
 		rootDir:  config.RootDir,
 		maxSize:  config.MaxSizeBytes,
 		items:    make(map[CacheKey]*lruEntry),
+		pending:  make(map[CacheKey]*bool),
 		writeSem: semaphore.NewWeighted(maxWrites),
 	}
 
-	// Synchronous scan for now to ensure consistency,
-	// or we can make it async but then Get() might miss existing files until scan done.
-	// For "Best in class", we want fast startup.
-	// Let's reload state in background, but Get() checks disk if misses memory?
-	// No, if we don't know it's there, we might overwrite or double usage.
-	// Let's fast scan.
 	c.scanExistingFiles()
 
 	return c, nil
 }
 
 func (c *DiskBlockCache) scanExistingFiles() {
-	// Walk the directory
-	// Expect structure: root/<Path>/<encoded_key>.blk
-	// Or simplistic: just flatten everything if Path isn't directory-friendly?
-	// But BlobStore uses actual file paths.
-
 	_ = filepath.Walk(c.rootDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return nil //nolint:nilerr // intentionally ignore walk errors to continue scanning
@@ -174,7 +166,9 @@ func (c *DiskBlockCache) Get(ctx context.Context, key CacheKey) ([]byte, bool) {
 	if err != nil {
 		// File missing? Remove from index
 		c.mu.Lock()
-		c.removeEntry(ent)
+		if c.items[key] == ent {
+			c.removeEntry(ent)
+		}
 		c.mu.Unlock()
 		c.misses.Add(1)
 		return nil, false
@@ -186,46 +180,33 @@ func (c *DiskBlockCache) Get(ctx context.Context, key CacheKey) ([]byte, bool) {
 func (c *DiskBlockCache) Set(ctx context.Context, key CacheKey, b []byte) {
 	c.mu.Lock()
 
-	// 1. Check if exists
-	if ent, ok := c.items[key]; ok {
-		c.moveToFront(ent)
-		c.mu.Unlock()
-		// Assuming immutable blocks, we don't rewrite.
-		// But if size changed (corruption fix?), we might.
-		// For now, ignore overwrite.
+	defer c.mu.Unlock()
+	size := int64(len(b))
+	if c.closed || size > c.maxSize || c.pending[key] != nil {
 		return
 	}
-
-	// 2. Prepare write
-	size := int64(len(b))
-	relPath := c.encodeKeyToRelPath(key)
-	absPath := filepath.Join(c.rootDir, relPath)
-
-	// 3. Evict if needed (Reserve space)
-	for c.currentSize+size > c.maxSize {
-		if c.lruTail == nil {
-			// Cache full but empty? Only happens if single item > max size
-			break
-		}
-		c.evictOne()
+	if ent := c.items[key]; ent != nil {
+		c.moveToFront(ent)
+		return
 	}
-
-	c.mu.Unlock()
-
-	// 4. Try to acquire semaphore non-blocking
-	// This limits concurrent background writes to prevent goroutine explosion.
-	// If we can't acquire, skip caching this block - it's a cache, not critical.
 	if !c.writeSem.TryAcquire(1) {
 		return
 	}
-
-	// 5. Write to disk in background
-	// Note: We don't update index until write completes to ensure consistency.
-	// Parallel Gets will miss cache and hit backend again during write - acceptable for warm-up.
+	// Invalidation can cancel an in-flight write before the final rename.
+	var cancelled bool
+	c.pending[key] = &cancelled
+	absPath := filepath.Join(c.rootDir, c.encodeKeyToRelPath(key))
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
 		defer c.writeSem.Release(1)
+		defer func() {
+			c.mu.Lock()
+			if !cancelled {
+				delete(c.pending, key)
+			}
+			c.mu.Unlock()
+		}()
 
 		// Create dir if needed
 		if err := os.MkdirAll(filepath.Dir(absPath), 0755); err != nil {
@@ -238,12 +219,7 @@ func (c *DiskBlockCache) Set(ctx context.Context, key CacheKey, b []byte) {
 		}
 		tmpName := tmpFile.Name()
 
-		defer func() {
-			if _, err := os.Stat(tmpName); err == nil {
-				_ = os.Remove(tmpName)
-			}
-		}()
-
+		defer func() { _ = os.Remove(tmpName) }()
 		if _, err := tmpFile.Write(b); err != nil {
 			_ = tmpFile.Close() // Intentionally ignore: cleanup path
 			return
@@ -252,22 +228,14 @@ func (c *DiskBlockCache) Set(ctx context.Context, key CacheKey, b []byte) {
 			return
 		}
 
-		if err := os.Rename(tmpName, absPath); err != nil {
-			return
-		}
-
-		// 6. Update Index (Need lock)
 		c.mu.Lock()
 		defer c.mu.Unlock()
-
-		// Recheck capacity in case other writes happened
-		for c.currentSize+size > c.maxSize {
-			if c.lruTail == nil {
-				break
-			}
+		if cancelled || os.Rename(tmpName, absPath) != nil {
+			return
+		}
+		for c.currentSize+size > c.maxSize && c.lruTail != nil {
 			c.evictOne()
 		}
-
 		c.addToLRU(key, absPath, size)
 	}()
 }
@@ -276,24 +244,25 @@ func (c *DiskBlockCache) Invalidate(predicate func(key CacheKey) bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	var toRemove []*lruEntry
-	for k, ent := range c.items {
+	for k, cancelled := range c.pending {
 		if predicate(k) {
-			toRemove = append(toRemove, ent)
+			*cancelled = true
+			delete(c.pending, k)
 		}
 	}
-
-	for _, ent := range toRemove {
-		_ = os.Remove(ent.filePath) // Delete file
-		c.removeEntry(ent)          // Update index/size
+	for k, ent := range c.items {
+		if predicate(k) {
+			_ = os.Remove(ent.filePath)
+			c.removeEntry(ent)
+		}
 	}
-
-	// Optimization: If predicate matches a Path, we could RemoveAll the directory.
-	// But predicate is a function.
 }
 
 // Close waits for all background writes to complete.
 func (c *DiskBlockCache) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
 	c.wg.Wait()
 	return nil
 }

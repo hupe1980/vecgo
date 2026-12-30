@@ -8,4 +8,3 @@ import "unsafe"
 
 //go:noescape
 func squaredL2BoundedNeon(vec1 unsafe.Pointer, vec2 unsafe.Pointer, n int64, bound float32, result unsafe.Pointer, exceeded unsafe.Pointer)
-

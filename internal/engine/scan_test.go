@@ -57,7 +57,7 @@ func TestScan(t *testing.T) {
 	}
 
 	countA := 0
-	for rec, err := range e.Scan(context.Background(), WithScanFilter(filter)) {
+	for rec, err := range e.Scan(context.Background(), WithScanFilter(metadata.NewFilterSet(*filter))) {
 		require.NoError(t, err)
 		require.Equal(t, "A", rec.Metadata["cat"].StringValue())
 		countA++
@@ -73,7 +73,7 @@ func TestScan(t *testing.T) {
 	}
 
 	countB := 0
-	for _, err := range e.Scan(context.Background(), WithScanFilter(filterB)) {
+	for _, err := range e.Scan(context.Background(), WithScanFilter(metadata.NewFilterSet(*filterB))) {
 		require.NoError(t, err)
 		countB++
 	}

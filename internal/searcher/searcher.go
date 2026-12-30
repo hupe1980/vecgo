@@ -15,12 +15,10 @@ type Searcher struct {
 	// Visited tracks visited nodes during graph traversal.
 	Visited *VisitedSet
 
-	// Candidates is a min-heap for tracking the best candidates found so far.
-	// Used for the result set (keeping top K).
+	// Candidates keeps the worst retained graph distance at the root.
 	Candidates *PriorityQueue
 
-	// ScratchCandidates is a max-heap for tracking candidates to explore.
-	// Used for the exploration set (ef).
+	// ScratchCandidates visits the closest pending vertex first.
 	ScratchCandidates *PriorityQueue
 
 	// ScratchVec is a reusable buffer for vector operations (e.g. decompression).
@@ -35,7 +33,7 @@ type Searcher struct {
 	// CandidateHeap is a reusable heap for model.Candidate (used by flat search).
 	Heap *CandidateHeap
 
-	// Scores is a reusable buffer for batch distance calculations.
+	// Scores holds an SQ8 batch or a PQ distance table.
 	Scores []float32
 
 	// Results is a reusable buffer for collecting final results before returning.
@@ -44,11 +42,8 @@ type Searcher struct {
 	// ModelScratch is a reusable buffer for converting InternalCandidates to model.Candidates (e.g. for Rerank).
 	ModelScratch []model.Candidate
 
-	// ScratchIDs is a reusable buffer for RowIDs.
+	// ScratchIDs holds graph neighbors during traversal and row IDs during fetch.
 	ScratchIDs []uint32
-
-	// ScratchForeignIDs is a reusable buffer for PrimaryKeys.
-	ScratchForeignIDs []model.ID
 
 	// ScratchCols is a reusable buffer for column names during fetch (max 3: vector, metadata, payload).
 	ScratchCols [3]string
@@ -56,8 +51,7 @@ type Searcher struct {
 	// OpsPerformed tracks the number of distance calculations or node visits.
 	OpsPerformed int
 
-	// FilterGateStats tracks filter effectiveness during graph traversal.
-	// Updated atomically during search for query feedback.
+	// FilterGateStats tracks work on this searcher.
 	FilterGateStats FilterGateStats
 }
 
@@ -161,13 +155,12 @@ func NewSearcher(visitedCap, queueCap int) *Searcher {
 		ScratchResults:    make([]PriorityQueueItem, 0, queueCap),
 		Heap:              NewCandidateHeap(queueCap, false),
 		Scores:            make([]float32, 256),
-		// IOBuffer for DiskANN PQ/INT4/RaBitQ code reads (256 bytes covers most quantization formats)
+		// IOBuffer for DiskANN PQ/INT4/SignNorm code reads (256 bytes covers most quantization formats)
 		IOBuffer: make([]byte, 256),
 		// Pre-allocate result/scratch buffers to reduce allocations
-		Results:           make([]model.Candidate, 0, queueCap),
-		ModelScratch:      make([]model.Candidate, 0, queueCap),
-		ScratchIDs:        make([]uint32, 0, 1024), // Larger default for filtered search
-		ScratchForeignIDs: make([]model.ID, 0, queueCap),
+		Results:      make([]model.Candidate, 0, queueCap),
+		ModelScratch: make([]model.Candidate, 0, queueCap),
+		ScratchIDs:   make([]uint32, 0, 1024), // Larger default for filtered search
 	}
 }
 
@@ -196,7 +189,6 @@ func (s *Searcher) Reset() {
 	clear(s.ModelScratch)
 	s.ModelScratch = s.ModelScratch[:0]
 	s.ScratchIDs = s.ScratchIDs[:0]
-	s.ScratchForeignIDs = s.ScratchForeignIDs[:0]
 
 	s.OpsPerformed = 0
 	s.FilterGateStats.Reset()

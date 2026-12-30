@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"unique"
 
 	"github.com/hupe1980/vecgo/distance"
@@ -20,17 +19,18 @@ import (
 
 // shard is a mutable in-memory segment partition backed by HNSW.
 type shard struct {
-	mu       sync.RWMutex
-	refs     int64
-	id       model.SegmentID // Virtual ID (same as MemTable ID)? Or derived?
-	shardIdx uint8           // Index of this shard (0-15)
-	dim      int
-	metric   distance.Metric
-	idx      *idxhnsw.HNSW
-	vectors  vectorstore.VectorStore
-	ids      *PagedIDStore
-	metadata *PagedMetaStore
-	payloads *PagedPayloadStore
+	mu           sync.RWMutex
+	acquirer     arena.MemoryAcquirer
+	payloadBytes int64
+	id           model.SegmentID
+	shardIdx     uint8 // Index of this shard (0-15)
+	dim          int
+	metric       distance.Metric
+	idx          *idxhnsw.HNSW
+	vectors      vectorstore.VectorStore
+	ids          *PagedIDStore
+	metadata     *PagedMetaStore
+	payloads     *PagedPayloadStore
 }
 
 // Close releases resources held by the shard.
@@ -67,56 +67,35 @@ func newShard(_ context.Context, id model.SegmentID, shardIdx uint8, dim int, me
 		return nil, err
 	}
 
-	// Preallocate memory (fail-fast if limit exceeded)
-	if err := store.Preallocate(); err != nil {
-		return nil, err
+	return &shard{
+		id: id, shardIdx: shardIdx, dim: dim, metric: metric, acquirer: acquirer, vectors: store,
+		ids: NewPagedIDStore(), metadata: NewPagedMetaStore(), payloads: NewPagedPayloadStore(),
+	}, nil
+}
+
+// ensureGraph runs under the shard write lock. Empty tables, including the
+// replacement needed during commit, hold no graph pages or vector capacity.
+func (s *shard) ensureGraph() error {
+	if s.idx != nil {
+		return nil
 	}
-
-	// Configure HNSW for L0:
-	// - M=32, EF=300 (tuned for higher recall)
-	// - Use the shared vector store
-	opts := idxhnsw.DefaultOptions
-	opts.M = 32
-	opts.EF = 300
-	opts.Dimension = dim
-	opts.DistanceType = metric
-	opts.Vectors = store
-	opts.MemoryAcquirer = acquirer
-	opts.InitialArenaSize = 256 * 1024 // 256KB initial chunk size (16 shards = 4MB total)
-
+	if s.vectors == nil {
+		return fmt.Errorf("memtable is closed")
+	}
 	h, err := idxhnsw.New(func(o *idxhnsw.Options) {
-		*o = opts
+		o.M = 32
+		o.EF = 300
+		o.Dimension = s.dim
+		o.DistanceType = s.metric
+		o.Vectors = s.vectors
+		o.MemoryAcquirer = s.acquirer
+		o.InitialArenaSize = 256 << 10
 	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to create memtable hnsw: %w", err)
+		return fmt.Errorf("create active graph: %w", err)
 	}
-
-	m := &shard{
-		refs:     1,
-		id:       id,
-		shardIdx: shardIdx,
-		dim:      dim,
-		metric:   metric,
-		idx:      h,
-		vectors:  store,
-		ids:      NewPagedIDStore(),
-		metadata: NewPagedMetaStore(),
-		payloads: NewPagedPayloadStore(),
-	}
-
-	return m, nil
-}
-
-// IncRef increments the reference count.
-func (s *shard) IncRef() {
-	atomic.AddInt64(&s.refs, 1)
-}
-
-// DecRef decrements the reference count and closes the memtable if it reaches zero.
-func (s *shard) DecRef() {
-	if atomic.AddInt64(&s.refs, -1) == 0 {
-		s.Close()
-	}
+	s.idx = h
+	return nil
 }
 
 // Insert adds a vector to the memtable.
@@ -128,7 +107,6 @@ func (s *shard) Insert(ctx context.Context, id model.ID, vec []float32) (model.R
 // InsertDeferred adds a vector without building the HNSW graph (Bulk Load).
 // NOTE: Context is checked at shard boundary only. HNSW operations are context-free.
 func (s *shard) InsertDeferred(ctx context.Context, id model.ID, vec []float32, md metadata.Document, payload []byte) (model.RowID, error) {
-	// Check context BEFORE acquiring lock - stratified cancellation principle
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -136,8 +114,8 @@ func (s *shard) InsertDeferred(ctx context.Context, id model.ID, vec []float32, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.idx == nil {
-		return 0, fmt.Errorf("memtable is closed")
+	if err := s.ensureGraph(); err != nil {
+		return 0, err
 	}
 
 	// Insert into HNSW (Deferred Mode) - context-free, must complete once started
@@ -153,7 +131,6 @@ func (s *shard) InsertDeferred(ctx context.Context, id model.ID, vec []float32, 
 // InsertWithPayload adds a vector and metadata to the memtable.
 // NOTE: Context is checked at shard boundary only. HNSW operations are context-free.
 func (s *shard) InsertWithPayload(ctx context.Context, id model.ID, vec []float32, md metadata.Document, payload []byte) (model.RowID, error) {
-	// Check context BEFORE acquiring lock - stratified cancellation principle
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -161,8 +138,8 @@ func (s *shard) InsertWithPayload(ctx context.Context, id model.ID, vec []float3
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.idx == nil {
-		return 0, fmt.Errorf("memtable is closed")
+	if err := s.ensureGraph(); err != nil {
+		return 0, err
 	}
 
 	// Insert into HNSW - context-free, must complete once started
@@ -209,6 +186,7 @@ func (s *shard) commitInsert(rowID model.RowID, id model.ID, md metadata.Documen
 	s.ids.Append(id)
 	s.metadata.Append(interned)
 	s.payloads.Append(slices.Clone(payload))
+	s.payloadBytes += int64(len(payload))
 
 	return rowID, nil
 }
@@ -253,7 +231,6 @@ func (s *shard) Metric() distance.Metric {
 }
 
 func (s *shard) search(ctx context.Context, q []float32, k int, filter segment.Filter, opts model.SearchOptions, keys []unique.Handle[string], searcherCtx *searcher.Searcher) error {
-	// Check context BEFORE acquiring lock - stratified cancellation principle
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -261,8 +238,11 @@ func (s *shard) search(ctx context.Context, q []float32, k int, filter segment.F
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if s.idx == nil {
+	if s.vectors == nil {
 		return fmt.Errorf("memtable is closed")
+	}
+	if s.idx == nil {
+		return nil
 	}
 
 	// The HNSW filter receives shard-local row numbers. Exact scans apply
@@ -278,7 +258,8 @@ func (s *shard) search(ctx context.Context, q []float32, k int, filter segment.F
 				return ctx.Err()
 			}
 			global := uint32(s.shardIdx)<<28 | row
-			if id, ok := s.ids.Get(row); !ok || id == 0 || !s.idx.ContainsID(uint64(row)) {
+			id, ok := s.ids.Get(row)
+			if !ok || id == 0 || !s.idx.ContainsID(uint64(row)) {
 				continue
 			}
 			srStats := &searcherCtx.FilterGateStats
@@ -301,7 +282,10 @@ func (s *shard) search(ctx context.Context, q []float32, k int, filter segment.F
 			srStats.NodesPassedFilter++
 			srStats.CandidatesEvaluated++
 			srStats.DistanceComputations++
-			searcherCtx.Heap.TryPushBounded(searcher.InternalCandidate{SegmentID: uint32(s.id), RowID: global, Score: score(q, vec)}, k)
+			d := score(q, vec)
+			if searcherCtx.Heap.Competitive(d, k) {
+				searcherCtx.Heap.TryPushBounded(searcher.InternalCandidate{ID: id, SegmentID: s.id, RowID: global, Score: d}, k)
+			}
 		}
 		return nil
 	}
@@ -327,19 +311,10 @@ func (s *shard) search(ctx context.Context, q []float32, k int, filter segment.F
 		return err
 	}
 
-	// Extract results from s.Candidates (HNSW results) and push to s.Heap (Global results)
-	// s.Candidates is a MaxHeap (worst at top) of size EF.
-	// We want to take the best K from it and push to s.Heap.
-	// Actually, s.Candidates contains the best EF candidates found.
-	// We should push ALL of them (or at least the best K) to s.Heap.
-	// s.Heap will handle the global top-K logic.
-
+	// Merge local candidates into the global heap using packed row IDs.
 	results := sr.Candidates
-	// Pop everything from results
 	for results.Len() > 0 {
 		item, _ := results.PopItem()
-		// Encode Local RowID to Global RowID
-		// RowID = (ShardIdx << 28) | LocalRowID
 		globalRowID := (uint32(s.shardIdx) << 28) | uint32(item.Node)
 
 		// Track candidates evaluated
@@ -352,8 +327,12 @@ func (s *shard) search(ctx context.Context, q []float32, k int, filter segment.F
 		case distance.MetricCosine:
 			score = 1 - score
 		}
-		sr.Heap.TryPushBounded(searcher.InternalCandidate{
-			SegmentID: uint32(s.id),
+		id, ok := s.ids.Get(uint32(item.Node))
+		if !ok {
+			return fmt.Errorf("missing key for graph row %d", item.Node)
+		}
+		sr.Heap.TryPushBounded(searcher.InternalCandidate{ID: id,
+			SegmentID: s.id,
 			RowID:     globalRowID,
 			Score:     score,
 			Approx:    true,
@@ -638,8 +617,11 @@ func (s *shard) Iterate(ctx context.Context, fn func(rowID uint32, id model.ID, 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if s.idx == nil {
+	if s.vectors == nil {
 		return fmt.Errorf("memtable is closed")
+	}
+	if s.idx == nil {
+		return nil
 	}
 
 	total := uint32(s.ids.Count())
@@ -702,22 +684,11 @@ func (s *shard) Size() int64 {
 		return 0
 	}
 
-	size := int64(0)
-	// HNSW size
-	size += s.idx.Size()
-
-	// Vectors size
+	// Estimate row headers separately from the retained payload data.
+	size := s.idx.Size() + s.payloadBytes + int64(s.ids.Count())*40
 	if v, ok := s.vectors.(interface{ Size() int64 }); ok {
 		size += v.Size()
 	}
-
-	// IDs size (approx)
-	size += int64(uint32(s.ids.Count())) * 8
-	// Metadata pointers size? (approx)
-	size += int64(s.metadata.Count()) * 8 // Pointers
-	// Payloads pointers (slice headers)
-	size += int64(s.payloads.Count()) * 24
-
 	return size
 }
 

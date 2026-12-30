@@ -6,10 +6,10 @@ type Type int
 const (
 	TypeNone Type = iota
 	TypePQ
-	TypeOPQ
+	_ // Retired OPQ slot.
 	TypeSQ8
-	TypeBQ
-	TypeRaBitQ
+	_ // Retired BQ slot.
+	TypeSignNorm
 	TypeINT4
 )
 
@@ -20,14 +20,10 @@ func (t Type) String() string {
 		return "None"
 	case TypePQ:
 		return "PQ"
-	case TypeOPQ:
-		return "OPQ"
 	case TypeSQ8:
 		return "SQ8"
-	case TypeBQ:
-		return "BQ"
-	case TypeRaBitQ:
-		return "RaBitQ"
+	case TypeSignNorm:
+		return "SignNorm"
 	case TypeINT4:
 		return "INT4"
 	default:

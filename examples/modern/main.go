@@ -41,7 +41,7 @@ func run(ctx context.Context) error {
 	}
 
 	affordable := metadata.Filter{Key: "price", Operator: metadata.OpLessThan, Value: metadata.Float(20)}
-	for record, err := range db.Scan(ctx, vecgo.WithScanFilter(&affordable)) {
+	for record, err := range db.Scan(ctx, vecgo.WithScanFilter(metadata.NewFilterSet(affordable))) {
 		if err != nil {
 			return err
 		}

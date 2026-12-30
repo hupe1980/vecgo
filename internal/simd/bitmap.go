@@ -24,24 +24,36 @@ var (
 // AndWords performs dst[i] &= src[i] for all words.
 // SIMD-accelerated on supported platforms.
 func AndWords(dst, src []uint64) {
+	if len(src) < len(dst) {
+		panic("vecgo: short bitmap source")
+	}
 	kernelAndWords(dst, src)
 }
 
 // AndNotWords performs dst[i] &= ^src[i] for all words.
 // SIMD-accelerated on supported platforms.
 func AndNotWords(dst, src []uint64) {
+	if len(src) < len(dst) {
+		panic("vecgo: short bitmap source")
+	}
 	kernelAndNotWords(dst, src)
 }
 
 // OrWords performs dst[i] |= src[i] for all words.
 // SIMD-accelerated on supported platforms.
 func OrWords(dst, src []uint64) {
+	if len(src) < len(dst) {
+		panic("vecgo: short bitmap source")
+	}
 	kernelOrWords(dst, src)
 }
 
 // XorWords performs dst[i] ^= src[i] for all words.
 // SIMD-accelerated on supported platforms.
 func XorWords(dst, src []uint64) {
+	if len(src) < len(dst) {
+		panic("vecgo: short bitmap source")
+	}
 	kernelXorWords(dst, src)
 }
 

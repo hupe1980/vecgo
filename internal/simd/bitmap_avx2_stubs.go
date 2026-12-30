@@ -17,4 +17,3 @@ func orWordsAVX2Asm(dst unsafe.Pointer, src unsafe.Pointer, n int64)
 
 //go:noescape
 func xorWordsAVX2Asm(dst unsafe.Pointer, src unsafe.Pointer, n int64)
-

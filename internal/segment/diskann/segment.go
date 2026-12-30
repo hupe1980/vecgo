@@ -11,7 +11,7 @@ import (
 
 	"github.com/hupe1980/vecgo/blobstore"
 	"github.com/hupe1980/vecgo/distance"
-	"github.com/hupe1980/vecgo/internal/cache"
+
 	"github.com/hupe1980/vecgo/internal/hash"
 	"github.com/hupe1980/vecgo/internal/quantization"
 	"github.com/hupe1980/vecgo/internal/searcher"
@@ -26,7 +26,6 @@ type Segment struct {
 	blob           blobstore.Blob
 	payloadBlob    blobstore.Blob
 	data           []byte
-	cache          cache.BlockCache
 	verifyChecksum bool
 
 	// Data pointers
@@ -44,31 +43,19 @@ type Segment struct {
 
 	// Helpers
 	pq       *quantization.ProductQuantizer
-	rq       *quantization.RaBitQuantizer
+	rq       *quantization.SignNormQuantizer
 	iq       *quantization.Int4Quantizer
 	distFunc distance.Func
 }
 
 // GetID returns the external ID for a given internal row ID.
 func (s *Segment) GetID(ctx context.Context, rowID uint32) (model.ID, bool) {
-	if int(rowID) >= int(s.header.RowCount) {
-		return 0, false
-	}
-	if s.ids != nil {
-		return s.ids[rowID], true
-	}
-	return s.readID(ctx, rowID)
+	id, err := s.readID(ctx, rowID, nil)
+	return id, err == nil
 }
 
 // Option configures a Segment.
 type Option func(*Segment)
-
-// WithBlockCache sets the block cache for the segment.
-func WithBlockCache(c cache.BlockCache) Option {
-	return func(s *Segment) {
-		s.cache = c
-	}
-}
 
 // WithVerifyChecksum enables full checksum verification on open.
 func WithVerifyChecksum(verify bool) Option {
@@ -133,26 +120,10 @@ func (s *Segment) load(ctx context.Context) error {
 	}
 
 	if s.payloadBlob != nil {
-		// Load payload offsets
-		// Format: [Count uint32][Offsets uint64...]
-		// Read header
-		header := make([]byte, 4)
-		if _, err := s.payloadBlob.ReadAt(ctx, header, 0); err != nil {
-			return fmt.Errorf("failed to read payload header: %w", err)
-		}
-		count := binary.LittleEndian.Uint32(header)
-		s.payloadCount = count
-
-		// Read offsets
-		offsetsSize := int(count+1) * 8
-		offsetsBytes := make([]byte, offsetsSize)
-		if _, err := s.payloadBlob.ReadAt(ctx, offsetsBytes, 4); err != nil {
-			return fmt.Errorf("failed to read payload offsets: %w", err)
-		}
-
-		s.payloadOffsets = make([]uint64, count+1)
-		for i := 0; i < int(count+1); i++ {
-			s.payloadOffsets[i] = binary.LittleEndian.Uint64(offsetsBytes[i*8:])
+		s.payloadCount = s.header.RowCount
+		s.payloadOffsets, err = segment.ReadPayloadOffsets(ctx, s.payloadBlob, s.payloadCount)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -202,8 +173,6 @@ func (s *Segment) load(ctx context.Context) error {
 		// Note: This assumes little-endian architecture matching file format
 		vectorBytes := s.data[s.header.VectorOffset : s.header.VectorOffset+uint64(s.header.RowCount)*uint64(s.header.Dim)*4]
 		if len(vectorBytes) > 0 {
-			// s.vectors = unsafe.Slice((*float32)(unsafe.Pointer(&vectorBytes[0])), int(s.header.RowCount)*int(s.header.Dim))
-			// Use reflect-less unsafe cast for older Go versions compatibility if needed, but unsafe.Slice is best
 			s.vectors = unsafe.Slice((*float32)(unsafe.Pointer(&vectorBytes[0])), int(s.header.RowCount)*int(s.header.Dim))
 		} else {
 			s.vectors = make([]float32, 0)
@@ -257,8 +226,8 @@ func (s *Segment) load(ctx context.Context) error {
 		if err := s.loadPQ(ctx); err != nil {
 			return err
 		}
-	case quantization.TypeRaBitQ:
-		if err := s.loadRaBitQ(ctx); err != nil {
+	case quantization.TypeSignNorm:
+		if err := s.loadSignNorm(ctx); err != nil {
 			return err
 		}
 	case quantization.TypeINT4:
@@ -280,6 +249,9 @@ func (s *Segment) load(ctx context.Context) error {
 func (s *Segment) loadPQ(ctx context.Context) error {
 	m := int(s.header.PQSubvectors)
 	k := int(s.header.PQCentroids)
+	if m <= 0 || k <= 0 || k > 256 || int(s.header.Dim)%m != 0 {
+		return errors.New("invalid PQ shape")
+	}
 	subDim := int(s.header.Dim) / m
 
 	// PQ Codes
@@ -401,23 +373,6 @@ func (s *Segment) loadINT4(ctx context.Context) error {
 	return nil
 }
 
-func (s *Segment) readINT4Code(ctx context.Context, rowID uint32, out []byte) error {
-	dim := uint64(s.header.Dim)
-	codeSize := (dim + 1) / 2
-	if uint64(len(out)) != codeSize {
-		return errors.New("buffer size mismatch for INT4 code")
-	}
-	offset := int64(s.header.PQCodesOffset) + int64(rowID)*int64(codeSize)
-
-	buf, err := s.readBlock(ctx, offset, int(codeSize), cache.CacheKindColumnBlocks)
-	if err != nil {
-		return err
-	}
-	copy(out, buf)
-	return nil
-}
-
-// ID returns the segment ID.
 func (s *Segment) ID() model.SegmentID {
 	return model.SegmentID(s.header.SegmentID)
 }
@@ -427,7 +382,6 @@ func (s *Segment) RowCount() uint32 {
 	return s.header.RowCount
 }
 
-// Metric returns the distance metric.
 func (s *Segment) Dimension() int { return int(s.header.Dim) }
 
 func (s *Segment) Encoding() string { return quantization.Type(s.header.QuantizationType).String() }
@@ -477,6 +431,27 @@ func (s *Segment) Search(ctx context.Context, q []float32, k int, filter segment
 		if err != nil {
 			return err
 		}
+		var ids, offsets, documents readWindow
+		if s.data == nil {
+			// Adjacent rows share reads. Keep scratch bounded even for long text.
+			const page = 4096
+			size := page
+			if opts.Filter != nil {
+				size = 10 * page
+			}
+			if cap(searcherCtx.IOBuffer) < size {
+				searcherCtx.IOBuffer = make([]byte, size)
+			}
+			buf := searcherCtx.IOBuffer[:size]
+			ids.data = buf[:0:page]
+			if opts.Filter != nil {
+				offsets.data = buf[page : page : 2*page]
+				documents.data = buf[2*page : 2*page : size]
+			}
+			if cap(searcherCtx.ScratchVec) < s.Dimension() {
+				searcherCtx.ScratchVec = make([]float32, s.Dimension())
+			}
+		}
 		for row := range s.RowCount() {
 			if row&255 == 0 && ctx.Err() != nil {
 				return ctx.Err()
@@ -486,7 +461,7 @@ func (s *Segment) Search(ctx context.Context, q []float32, k int, filter segment
 				continue
 			}
 			if opts.Filter != nil {
-				match, err := s.MatchesMetadata(ctx, row, opts.Filter)
+				match, err := s.matchesMetadata(ctx, row, opts.Filter, &offsets, &documents)
 				if err != nil {
 					return err
 				}
@@ -494,14 +469,26 @@ func (s *Segment) Search(ctx context.Context, q []float32, k int, filter segment
 					continue
 				}
 			}
-			vec, err := s.Get(ctx, row)
-			if err != nil {
-				return err
+			vec := s.FetchVectorDirect(row)
+			if vec == nil {
+				vec = searcherCtx.ScratchVec[:s.Dimension()]
+				if err := s.readVector(ctx, row, vec); err != nil {
+					return err
+				}
 			}
 			stats.NodesPassedFilter++
 			stats.DistanceComputations++
 			stats.CandidatesEvaluated++
-			searcherCtx.Heap.TryPushBounded(searcher.InternalCandidate{SegmentID: uint32(s.ID()), RowID: row, Score: score(q, vec)}, k)
+			d := score(q, vec)
+			// Fetch remote IDs only when the score could enter the L2 heap.
+			if !searcherCtx.Heap.Competitive(d, k) {
+				continue
+			}
+			id, err := s.readID(ctx, row, &ids)
+			if err != nil {
+				return err
+			}
+			searcherCtx.Heap.TryPushBounded(searcher.InternalCandidate{ID: id, SegmentID: s.ID(), RowID: row, Score: d}, k)
 		}
 		return nil
 	}
@@ -509,94 +496,87 @@ func (s *Segment) Search(ctx context.Context, q []float32, k int, filter segment
 }
 
 func (s *Segment) searchInternal(ctx context.Context, query []float32, k, l int, searcherCtx *searcher.Searcher) error {
-	// Distance function wrapper
-	// For lazy-load paths (not mmap), use IOBuffer from searcherCtx to avoid allocations.
-	var distFn func(id uint32) (float32, error)
-	if s.rq != nil {
-		bytesPerVec := int(((s.header.Dim+63)/64)*8 + 4)
-		if s.pqCodes != nil {
-			distFn = func(id uint32) (float32, error) {
-				start := int(id) * bytesPerVec
-				code := s.pqCodes[start : start+bytesPerVec]
-				return s.rq.Distance(query, code)
-			}
-		} else {
-			// Lazy load path - use IOBuffer if available
-			var code []byte
-			if searcherCtx != nil && cap(searcherCtx.IOBuffer) >= bytesPerVec {
-				code = searcherCtx.IOBuffer[:bytesPerVec]
-			} else {
-				code = make([]byte, bytesPerVec)
-			}
-			distFn = func(id uint32) (float32, error) {
-				if err := s.readRaBitQCode(ctx, id, code); err != nil {
+	sc := searcherCtx
+	if sc == nil {
+		sc = searcher.Get()
+		defer searcher.Put(sc)
+		sc.Heap.Reset(false)
+	}
+	if s.RowCount() == 0 {
+		return nil
+	}
+	if s.header.Entrypoint >= s.RowCount() {
+		return errors.New("invalid graph entry point")
+	}
+
+	// Mapped and remote traversal share scoring. One query owns its code,
+	// neighbor and vector buffers for the duration of the search.
+	width := 0
+	codeOffset := s.header.PQCodesOffset
+	var queryCode []byte
+	var table []float32
+	var err error
+	switch {
+	case s.rq != nil:
+		queryCode, err = s.rq.Encode(query)
+		width = len(queryCode)
+		codeOffset = s.header.BQCodesOffset
+	case s.pq != nil:
+		width = s.pq.NumSubvectors()
+		// Precomputation pays for itself when the search breadth covers at
+		// least one distance computation per centroid.
+		if min(l, int(s.RowCount())) >= s.pq.NumCentroids() {
+			table, err = s.pq.DistanceTableInto(query, sc.Scores)
+			sc.Scores = table
+		}
+	case s.iq != nil:
+		width = (s.Dimension() + 1) / 2
+	}
+	if err != nil {
+		return err
+	}
+	if s.data == nil {
+		if cap(sc.IOBuffer) < max(8, width) {
+			sc.IOBuffer = make([]byte, max(8, width))
+		}
+		if width == 0 && cap(sc.ScratchVec) < s.Dimension() {
+			sc.ScratchVec = make([]float32, s.Dimension())
+		}
+		if cap(sc.ScratchIDs) < int(s.header.MaxDegree) {
+			sc.ScratchIDs = make([]uint32, s.header.MaxDegree)
+		}
+	}
+	distFn := func(row uint32) (float32, error) {
+		if width == 0 {
+			vec := s.FetchVectorDirect(row)
+			if vec == nil {
+				vec = sc.ScratchVec[:s.Dimension()]
+				if err := s.readVector(ctx, row, vec); err != nil {
 					return 0, err
 				}
-				return s.rq.Distance(query, code)
-			}
-		}
-	} else if s.pq != nil {
-		m := int(s.header.PQSubvectors)
-		if s.pqCodes != nil {
-			distFn = func(id uint32) (float32, error) {
-				code := s.pqCodes[int(id)*m : int(id+1)*m]
-				return s.pq.ComputeAsymmetricDistance(query, code)
-			}
-		} else {
-			// Lazy load path - use IOBuffer if available
-			var code []byte
-			if searcherCtx != nil && cap(searcherCtx.IOBuffer) >= m {
-				code = searcherCtx.IOBuffer[:m]
-			} else {
-				code = make([]byte, m)
-			}
-			distFn = func(id uint32) (float32, error) {
-				if err := s.readPQCode(ctx, id, code); err != nil {
-					return 0, err
-				}
-				return s.pq.ComputeAsymmetricDistance(query, code)
-			}
-		}
-	} else if s.iq != nil {
-		bytesPerVec := (int(s.header.Dim) + 1) / 2
-		if s.pqCodes != nil {
-			distFn = func(id uint32) (float32, error) {
-				start := int(id) * bytesPerVec
-				code := s.pqCodes[start : start+bytesPerVec]
-				return s.iq.L2Distance(query, code)
-			}
-		} else {
-			// Lazy load path - use IOBuffer if available
-			var code []byte
-			if searcherCtx != nil && cap(searcherCtx.IOBuffer) >= bytesPerVec {
-				code = searcherCtx.IOBuffer[:bytesPerVec]
-			} else {
-				code = make([]byte, bytesPerVec)
-			}
-			distFn = func(id uint32) (float32, error) {
-				if err := s.readINT4Code(ctx, id, code); err != nil {
-					return 0, err
-				}
-				return s.iq.L2Distance(query, code)
-			}
-		}
-	} else {
-		distFn = func(id uint32) (float32, error) {
-			vec, err := s.Get(ctx, id)
-			if err != nil {
-				return 0, err
 			}
 			return s.distFunc(query, vec), nil
 		}
-	}
-
-	var sc *searcher.Searcher
-	if searcherCtx != nil {
-		sc = searcherCtx
-	} else {
-		sc = searcher.Get()
-		defer searcher.Put(sc)
-		sc.Heap.Reset(s.Metric() != distance.MetricL2)
+		var code []byte
+		pos := int(row) * width
+		if s.pqCodes != nil {
+			code = s.pqCodes[pos : pos+width]
+		} else {
+			code = sc.IOBuffer[:width]
+			if err := readInto(ctx, s.blob, code, int64(codeOffset)+int64(pos)); err != nil {
+				return 0, err
+			}
+		}
+		switch {
+		case s.rq != nil:
+			return s.rq.CodeDistance(queryCode, code)
+		case s.iq != nil:
+			return s.iq.L2Distance(query, code)
+		case table != nil:
+			return s.pq.AdcDistance(table, code)
+		default:
+			return s.pq.ComputeAsymmetricDistance(query, code)
+		}
 	}
 
 	sc.Visited.Reset()
@@ -640,7 +620,7 @@ func (s *Segment) searchInternal(ctx context.Context, query []float32, k, l int,
 			neighbors = s.graph[start : start+r]
 		} else {
 			var err error
-			neighbors, err = s.readGraphNode(ctx, uint32(curr.Node))
+			neighbors, err = s.readGraphNode(ctx, uint32(curr.Node), sc.ScratchIDs[:s.header.MaxDegree])
 			if err != nil {
 				return err
 			}
@@ -651,6 +631,9 @@ func (s *Segment) searchInternal(ctx context.Context, query []float32, k, l int,
 				continue
 			}
 
+			if neighbor >= s.RowCount() {
+				return fmt.Errorf("invalid graph neighbor %d", neighbor)
+			}
 			neighborID := model.RowID(neighbor)
 			if !sc.Visited.Visited(neighborID) {
 				sc.Visited.Visit(neighborID)
@@ -668,18 +651,34 @@ func (s *Segment) searchInternal(ctx context.Context, query []float32, k, l int,
 			}
 		}
 	}
+	// Do not merge a short list from a disconnected graph. Retry this
+	// segment exactly before any of its candidates enter the shared heap.
+	if sc.Candidates.Len() < min(k, int(s.RowCount())) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return s.Search(ctx, query, k, nil, model.SearchOptions{Exact: true}, sc)
+	}
+	var ids readWindow
+	if s.ids == nil {
+		ids.data = sc.IOBuffer[:0:8]
+	}
 	for sc.Candidates.Len() > k {
 		sc.Candidates.PopItem()
 	}
 	for sc.Candidates.Len() > 0 {
 		item, _ := sc.Candidates.PopItem()
 		sc.FilterGateStats.CandidatesEvaluated++
-		sc.Heap.TryPushBounded(searcher.InternalCandidate{SegmentID: uint32(s.ID()), RowID: uint32(item.Node), Score: item.Distance, Approx: s.rq != nil || s.pq != nil || s.iq != nil}, k)
+		id, err := s.readID(ctx, uint32(item.Node), &ids)
+		if err != nil {
+			return err
+		}
+		sc.Heap.TryPushBounded(searcher.InternalCandidate{ID: id, SegmentID: s.ID(), RowID: uint32(item.Node), Score: item.Distance, Approx: s.rq != nil || s.pq != nil || s.iq != nil}, k)
 	}
 	return nil
 }
 
-func (s *Segment) metadataBytes(ctx context.Context, rowID uint32) ([]byte, error) {
+func (s *Segment) metadataBytes(ctx context.Context, rowID uint32, offsets, documents *readWindow) ([]byte, error) {
 	if s.header.MetadataOffset == 0 {
 		return nil, nil
 	}
@@ -694,8 +693,8 @@ func (s *Segment) metadataBytes(ctx context.Context, rowID uint32) ([]byte, erro
 	} else {
 		// Read offsets from blob
 		offsetPos := int64(s.header.MetadataOffset) + int64(rowID)*8
-		buf := make([]byte, 16)
-		if _, err := s.blob.ReadAt(ctx, buf, offsetPos); err != nil {
+		buf, err := offsets.read(ctx, s.blob, offsetPos, 16)
+		if err != nil {
 			return nil, err
 		}
 		start = binary.LittleEndian.Uint64(buf[0:8])
@@ -716,13 +715,14 @@ func (s *Segment) metadataBytes(ctx context.Context, rowID uint32) ([]byte, erro
 	if s.data != nil {
 		return s.data[dataStart+start : dataStart+end], nil
 	}
-	blob := make([]byte, end-start)
-	_, err := s.blob.ReadAt(ctx, blob, int64(dataStart+start))
-	return blob, err
+	return documents.read(ctx, s.blob, int64(dataStart+start), int(end-start))
 }
 
 func (s *Segment) MatchesMetadata(ctx context.Context, row uint32, filter *metadata.FilterSet) (bool, error) {
-	blob, err := s.metadataBytes(ctx, row)
+	return s.matchesMetadata(ctx, row, filter, nil, nil)
+}
+func (s *Segment) matchesMetadata(ctx context.Context, row uint32, filter *metadata.FilterSet, offsets, documents *readWindow) (bool, error) {
+	blob, err := s.metadataBytes(ctx, row, offsets, documents)
 	if err != nil || len(blob) == 0 {
 		return len(filter.Filters) == 0, err
 	}
@@ -730,7 +730,7 @@ func (s *Segment) MatchesMetadata(ctx context.Context, row uint32, filter *metad
 }
 
 func (s *Segment) readMetadata(ctx context.Context, rowID uint32) (metadata.Document, error) {
-	blob, err := s.metadataBytes(ctx, rowID)
+	blob, err := s.metadataBytes(ctx, rowID, nil, nil)
 	if err != nil || len(blob) == 0 {
 		return nil, err
 	}
@@ -796,11 +796,11 @@ func (s *Segment) Fetch(ctx context.Context, rows []uint32, cols []string) (segm
 		}
 
 		// Fetch ID
-		if id, ok := s.GetID(ctx, rowID); ok {
-			batch.IDs[i] = id
-		} else {
-			return nil, fmt.Errorf("failed to get ID for row %d", rowID)
+		id, err := s.readID(ctx, rowID, nil)
+		if err != nil {
+			return nil, err
 		}
+		batch.IDs[i] = id
 
 		// Fetch Vector
 		if fetchVectors {
@@ -829,7 +829,7 @@ func (s *Segment) Fetch(ctx context.Context, rows []uint32, cols []string) (segm
 			end := s.payloadOffsets[rowID+1]
 			size := end - start
 			// Offset in file is 4 (count) + (count+1)*8 (offsets) + start
-			dataOffset := 4 + uint64(s.payloadCount+1)*8 + start
+			dataOffset := 4 + (uint64(s.payloadCount)+1)*8 + start
 
 			p := make([]byte, size)
 			if _, err := s.payloadBlob.ReadAt(ctx, p, int64(dataOffset)); err != nil {
@@ -843,7 +843,7 @@ func (s *Segment) Fetch(ctx context.Context, rows []uint32, cols []string) (segm
 }
 
 // FetchInto resolves RowIDs to payload columns using a pre-allocated arena.
-// This is the zero-allocation hot path for batch fetch operations.
+// Vector and metadata storage can be reused between batches.
 func (s *Segment) FetchInto(ctx context.Context, rows []uint32, cols []string, arena *segment.FetchArena) (*segment.SimpleRecordBatch, error) {
 	fetchVectors := cols == nil
 	fetchMetadata := cols == nil
@@ -867,9 +867,7 @@ func (s *Segment) FetchInto(ctx context.Context, rows []uint32, cols []string, a
 	batchSize := len(rows)
 
 	// Ensure arena has capacity and reset for this batch
-	arena.EnsureCapacity(batchSize, dim)
-	arena.Reset(batchSize)
-	arena.SetDimension(dim)
+	arena.Prepare(batchSize, dim, fetchVectors)
 
 	// Pre-size slices
 	arena.IDs = arena.IDs[:batchSize]
@@ -898,37 +896,32 @@ func (s *Segment) FetchInto(ctx context.Context, rows []uint32, cols []string, a
 		}
 
 		// Fetch ID
-		if id, ok := s.GetID(ctx, rowID); ok {
-			arena.IDs[i] = id
-		} else {
-			return nil, fmt.Errorf("failed to get ID for row %d", rowID)
+		id, err := s.readID(ctx, rowID, nil)
+		if err != nil {
+			return nil, err
 		}
+		arena.IDs[i] = id
 
-		// Fetch Vector
 		if fetchVectors {
-			vec, err := s.Get(ctx, rowID)
-			if err != nil {
+			dst := arena.AllocVectorSlice(i)
+			if src := s.FetchVectorDirect(rowID); src != nil {
+				copy(dst, src)
+			} else if err := s.readVector(ctx, rowID, dst); err != nil {
 				return nil, err
 			}
-			// Use arena's backing array
-			dst := arena.AllocVectorSlice(i)
-			copy(dst, vec)
 			arena.Vectors[i] = dst
 		}
-
-		// Fetch Metadata (zero-alloc via pooled map)
 		if fetchMetadata {
-			md, err := s.readMetadata(ctx, rowID)
+			raw, err := s.metadataBytes(ctx, rowID, nil, nil)
 			if err != nil {
 				return nil, err
 			}
-			// Copy into arena's pooled metadata map
-			if md != nil {
-				pooledMd := arena.AcquireMetadata(i)
-				for k, v := range md {
-					(*pooledMd)[k] = v
+			if len(raw) > 0 {
+				md := arena.AcquireMetadata(i)
+				if err := md.UnmarshalBinaryInto(raw); err != nil {
+					return nil, err
 				}
-				arena.Metadatas[i] = *pooledMd
+				arena.Metadatas[i] = *md
 			}
 		}
 
@@ -937,11 +930,13 @@ func (s *Segment) FetchInto(ctx context.Context, rows []uint32, cols []string, a
 			start := s.payloadOffsets[rowID]
 			end := s.payloadOffsets[rowID+1]
 			size := end - start
-			dataOffset := 4 + uint64(s.payloadCount+1)*8 + start
+			dataOffset := 4 + (uint64(s.payloadCount)+1)*8 + start
 
-			p := make([]byte, size)
-			if _, err := s.payloadBlob.ReadAt(ctx, p, int64(dataOffset)); err != nil {
-				return nil, err
+			p := arena.AllocPayloadSlice(int(size))
+			if size > 0 {
+				if err := readInto(ctx, s.payloadBlob, p, int64(dataOffset)); err != nil {
+					return nil, err
+				}
 			}
 			arena.Payloads[i] = p
 		}
@@ -967,11 +962,11 @@ func (s *Segment) FetchIDs(ctx context.Context, rows []uint32, dst []model.ID) e
 		if rowID >= s.header.RowCount {
 			return fmt.Errorf("rowID %d out of bounds", rowID)
 		}
-		if id, ok := s.GetID(ctx, rowID); ok {
-			dst[i] = id
-		} else {
-			return fmt.Errorf("failed to get ID for row %d", rowID)
+		id, err := s.readID(ctx, rowID, nil)
+		if err != nil {
+			return err
 		}
+		dst[i] = id
 	}
 	return nil
 }
@@ -1001,22 +996,20 @@ func (s *Segment) FetchVectorsInto(ctx context.Context, rows []uint32, dim int, 
 			return nil, fmt.Errorf("rowID %d out of bounds", rowID)
 		}
 
-		src := s.vectors[int(rowID)*dim : int(rowID+1)*dim]
-		dstSlice := dst[i*dim : (i+1)*dim]
-		copy(dstSlice, src)
+		target := dst[i*dim : (i+1)*dim]
+		if src := s.FetchVectorDirect(rowID); src != nil {
+			copy(target, src)
+		} else if err := s.readVector(ctx, rowID, target); err != nil {
+			return nil, err
+		}
 	}
 
 	return nil, nil // All valid
 }
 
-// FetchVectorDirect returns a slice pointing directly to the mmap'd vector data.
-// This is zero-copy and very fast, but:
-// - The returned slice must NOT be modified
-// - The slice is only valid while the segment is open
-// - The slice points to mmap'd memory
-// Returns nil if the rowID is out of bounds.
+// FetchVectorDirect borrows a read-only vector until Close. Remote rows return nil.
 func (s *Segment) FetchVectorDirect(rowID uint32) []float32 {
-	if rowID >= s.header.RowCount {
+	if s.vectors == nil || rowID >= s.header.RowCount {
 		return nil
 	}
 	dim := int(s.header.Dim)
@@ -1036,9 +1029,9 @@ func (s *Segment) Iterate(ctx context.Context, fn func(rowID uint32, id model.ID
 			}
 		}
 
-		id, ok := s.GetID(ctx, uint32(i))
-		if !ok {
-			return fmt.Errorf("failed to get ID for row %d", i)
+		id, err := s.readID(ctx, uint32(i), nil)
+		if err != nil {
+			return err
 		}
 		vec, err := s.Get(ctx, uint32(i))
 		if err != nil {
@@ -1055,7 +1048,7 @@ func (s *Segment) Iterate(ctx context.Context, fn func(rowID uint32, id model.ID
 				// Offset is relative to start of payload data (after header + offsets)
 				// Header: 4 bytes
 				// Offsets: (count + 1) * 8 bytes
-				dataStart := 4 + int64(s.payloadCount+1)*8
+				dataStart := 4 + (int64(s.payloadCount)+1)*8
 				if _, err := s.payloadBlob.ReadAt(ctx, payload, dataStart+int64(start)); err != nil {
 					return err
 				}
@@ -1128,90 +1121,56 @@ func (s *Segment) Advise(pattern segment.AccessPattern) error {
 	return nil
 }
 
-// readBlock reads a aligned block-based chunk from the blob using the cache.
-func (s *Segment) readBlock(ctx context.Context, offset int64, size int, kind cache.CacheKind) ([]byte, error) {
-	if s.cache == nil {
-		buf := make([]byte, size)
-		if _, err := s.blob.ReadAt(ctx, buf, offset); err != nil {
-			return nil, err
-		}
-		return buf, nil
-	}
-
-	const pageSize = 4096
-	startPage := offset / pageSize
-	endPage := (offset + int64(size) - 1) / pageSize
-
-	totalBuf := make([]byte, size)
-
-	for page := startPage; page <= endPage; page++ {
-		key := cache.CacheKey{
-			Kind:      kind,
-			SegmentID: s.ID(),
-			Offset:    uint64(page),
-		}
-
-		var pageData []byte
-		var ok bool
-
-		pageData, ok = s.cache.Get(ctx, key)
-		if !ok {
-			// Read aligned page
-			pageStart := page * pageSize
-			readBuf := make([]byte, pageSize)
-			n, err := s.blob.ReadAt(ctx, readBuf, pageStart)
-			if err != nil && !errors.Is(err, io.EOF) {
-				return nil, err
-			}
-			if n == 0 {
-				return nil, io.EOF
-			}
-			if n < pageSize {
-				readBuf = readBuf[:n]
-			}
-			pageData = readBuf
-			s.cache.Set(ctx, key, pageData)
-		}
-
-		// Calculate overlap
-		pageStart := page * pageSize
-
-		// Intersection of [offset, offset+size) and [pageStart, pageStart+len(pageData))
-
-		// Start index in pageData
-		srcStart := offset - pageStart
-		if srcStart < 0 {
-			srcStart = 0
-		}
-
-		// End index in pageData
-		srcEnd := (offset + int64(size)) - pageStart
-		if srcEnd > int64(len(pageData)) {
-			srcEnd = int64(len(pageData))
-		}
-
-		if srcStart < srcEnd {
-			// Start index in totalBuf
-			dstStart := (pageStart + srcStart) - offset
-			copy(totalBuf[dstStart:], pageData[srcStart:srcEnd])
-		}
-	}
-
-	return totalBuf, nil
+// A readWindow belongs to a single sequential scan. Its borrowed bytes are
+// valid until the next read. A nil window issues an exact-sized point read.
+type readWindow struct {
+	offset int64
+	data   []byte
 }
 
-// readID reads the ID for the given row from the blob.
-func (s *Segment) readID(ctx context.Context, rowID uint32) (model.ID, bool) {
-	if s.header.PKOffset == 0 {
-		return 0, false
+func (w *readWindow) read(ctx context.Context, b blobstore.Blob, off int64, size int) ([]byte, error) {
+	if off < 0 || size < 0 || int64(size) > b.Size()-off {
+		return nil, io.ErrUnexpectedEOF
 	}
-	offset := int64(s.header.PKOffset) + int64(rowID)*8
+	if w == nil || size > cap(w.data) {
+		buf := make([]byte, size)
+		return buf, readInto(ctx, b, buf, off)
+	}
+	start := off - w.offset
+	if start < 0 || start > int64(len(w.data)-size) {
+		w.data = w.data[:min(int64(cap(w.data)), b.Size()-off)]
+		w.offset = off
+		if err := readInto(ctx, b, w.data, off); err != nil {
+			return nil, err
+		}
+		start = 0
+	}
+	return w.data[start : start+int64(size)], nil
+}
 
-	buf, err := s.readBlock(ctx, offset, 8, cache.CacheKindColumnBlocks)
-	if err != nil {
-		return 0, false
+func readInto(ctx context.Context, b blobstore.Blob, buf []byte, off int64) error {
+	n, err := b.ReadAt(ctx, buf, off)
+	if err == nil && n != len(buf) {
+		return io.ErrUnexpectedEOF
 	}
-	return model.ID(binary.LittleEndian.Uint64(buf)), true
+	return err
+}
+
+func (s *Segment) readID(ctx context.Context, row uint32, w *readWindow) (model.ID, error) {
+	if row >= s.RowCount() {
+		return 0, fmt.Errorf("row %d out of bounds", row)
+	}
+	if s.ids != nil {
+		return s.ids[row], nil
+	}
+	if s.header.PKOffset == 0 {
+		return 0, errors.New("missing graph key table")
+	}
+	buf, err := w.read(ctx, s.blob, int64(s.header.PKOffset)+int64(row)*8, 8)
+	if err != nil {
+		return 0, fmt.Errorf("read graph key at row %d: %w", row, err)
+	}
+	return model.ID(binary.LittleEndian.Uint64(buf)), nil
 }
 
 // readVector reads the vector for the given row from the blob.
@@ -1222,54 +1181,25 @@ func (s *Segment) readVector(ctx context.Context, rowID uint32, out []float32) e
 	}
 	offset := int64(s.header.VectorOffset) + int64(rowID)*int64(dim)*4
 
-	buf, err := s.readBlock(ctx, offset, dim*4, cache.CacheKindColumnBlocks)
-	if err != nil {
-		return err
-	}
-
-	// Zero-copy conversion: readBlock returns a properly aligned buffer.
-	// Go's allocator aligns to 8 bytes, float32 needs 4-byte alignment.
-	src := unsafe.Slice((*float32)(unsafe.Pointer(&buf[0])), dim)
-	copy(out, src)
-	return nil
-}
-
-// readPQCode reads the PQ code for the given row.
-func (s *Segment) readPQCode(ctx context.Context, rowID uint32, out []byte) error {
-	m := int(s.header.PQSubvectors)
-	if len(out) != m {
-		return errors.New("output buffer size mismatch")
-	}
-	offset := int64(s.header.PQCodesOffset) + int64(rowID)*int64(m)
-
-	buf, err := s.readBlock(ctx, offset, m, cache.CacheKindColumnBlocks)
-	if err != nil {
-		return err
-	}
-	copy(out, buf)
-	return nil
+	// The on-disk vectors use the same little-endian layout as mapped vectors.
+	buf := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(out))), len(out)*4)
+	return readInto(ctx, s.blob, buf, offset)
 }
 
 // readGraphNode reads the neighbors for the given row.
-func (s *Segment) readGraphNode(ctx context.Context, rowID uint32) ([]uint32, error) {
+func (s *Segment) readGraphNode(ctx context.Context, rowID uint32, neighbors []uint32) ([]uint32, error) {
 	maxDegree := int(s.header.MaxDegree)
 	offset := int64(s.header.GraphOffset) + int64(rowID)*int64(maxDegree)*4
 
-	buf, err := s.readBlock(ctx, offset, maxDegree*4, cache.CacheKindGraph)
-	if err != nil {
-		return nil, err
+	if len(neighbors) != maxDegree {
+		return nil, errors.New("invalid graph buffer size")
 	}
-
-	// Zero-copy conversion: readBlock returns a properly aligned buffer.
-	// Go's allocator aligns to 8 bytes, uint32 needs 4-byte alignment.
-	neighbors := make([]uint32, maxDegree)
-	src := unsafe.Slice((*uint32)(unsafe.Pointer(&buf[0])), maxDegree)
-	copy(neighbors, src)
-	return neighbors, nil
+	buf := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(neighbors))), maxDegree*4)
+	return neighbors, readInto(ctx, s.blob, buf, offset)
 }
 
-func (s *Segment) loadRaBitQ(_ context.Context) error {
-	s.rq = quantization.NewRaBitQuantizer(int(s.header.Dim))
+func (s *Segment) loadSignNorm(_ context.Context) error {
+	s.rq = quantization.NewSignNormQuantizer(int(s.header.Dim))
 
 	// Calculate size: (Dim/64)*8 + 4 bytes per vector
 	bytesPerVec := uint64(((int(s.header.Dim)+63)/64)*8 + 4)
@@ -1278,25 +1208,9 @@ func (s *Segment) loadRaBitQ(_ context.Context) error {
 
 	if s.data != nil {
 		if offset+size > uint64(len(s.data)) {
-			return errors.New("RaBitQ codes section out of bounds")
+			return errors.New("SignNorm codes section out of bounds")
 		}
 		s.pqCodes = s.data[offset : offset+size]
 	}
-	return nil
-}
-
-// readRaBitQCode reads the RaBitQ code for the given row.
-func (s *Segment) readRaBitQCode(ctx context.Context, rowID uint32, out []byte) error {
-	size := int(((s.header.Dim+63)/64)*8 + 4)
-	if len(out) != size {
-		return errors.New("output buffer size mismatch for RaBitQ")
-	}
-	offset := int64(s.header.BQCodesOffset) + int64(rowID)*int64(size)
-
-	buf, err := s.readBlock(ctx, offset, size, cache.CacheKindColumnBlocks)
-	if err != nil {
-		return err
-	}
-	copy(out, buf)
 	return nil
 }

@@ -12,144 +12,158 @@ TEXT ·dotBatchNeon(SB), NOSPLIT, $0-40
 	MOVD out+32(FP), R4
 
 	WORD $0xf100047f // cmp	x3, #0x1
-	WORD $0x5400046b // b.lt	0x2a8 <dotBatchNeon+0x90>
+	WORD $0x5400046b // b.lt	0x2dc <dotBatchNeon+0x90>
 	WORD $0xf1004049 // subs	x9, x2, #0x10
 	WORD $0xd1001048 // sub	x8, x2, #0x4
-	WORD $0x5400042a // b.ge	0x2ac <dotBatchNeon+0x94>
+	WORD $0x5400042a // b.ge	0x2e0 <dotBatchNeon+0x94>
 	WORD $0xf100105f // cmp	x2, #0x4
-	WORD $0x54000aaa // b.ge	0x384 <dotBatchNeon+0x16c>
+	WORD $0x54000c2a // b.ge	0x3e8 <dotBatchNeon+0x19c>
 	WORD $0x6f00e400 // movi	v0.2d, #0000000000000000
 	WORD $0xf100005f // cmp	x2, #0x0
 	WORD $0x6e20d400 // faddp	v0.4s, v0.4s, v0.4s
 	WORD $0x7e30d800 // faddp	s0, v0.2s
-	WORD $0x540002cd // b.le	0x29c <dotBatchNeon+0x84>
+	WORD $0x540002cd // b.le	0x2d0 <dotBatchNeon+0x84>
 	WORD $0xbd400001 // ldr	s1, [x0]
 	WORD $0xd37ef448 // lsl	x8, x2, #2
 	WORD $0x91002029 // add	x9, x1, #0x8
-	WORD $0x14000005 // b	0x268 <dotBatchNeon+0x50>
+	WORD $0x14000005 // b	0x29c <dotBatchNeon+0x50>
 LBB1_5:
 	WORD $0xf1000463 // subs	x3, x3, #0x1
 	WORD $0x8b080129 // add	x9, x9, x8
 	WORD $0xbc004482 // str	s2, [x4], #0x4
-	WORD $0x54000220 // b.eq	0x2a8 <dotBatchNeon+0x90>
+	WORD $0x54000220 // b.eq	0x2dc <dotBatchNeon+0x90>
 LBB1_6:
 	WORD $0xbc5f8122 // ldur	s2, [x9, #-0x8]
 	WORD $0xf100045f // cmp	x2, #0x1
 	WORD $0x1f020022 // fmadd	s2, s1, s2, s0
-	WORD $0x54ffff20 // b.eq	0x258 <dotBatchNeon+0x40>
+	WORD $0x54ffff20 // b.eq	0x28c <dotBatchNeon+0x40>
 	WORD $0xbd400403 // ldr	s3, [x0, #0x4]
 	WORD $0xbc5fc124 // ldur	s4, [x9, #-0x4]
 	WORD $0xf100085f // cmp	x2, #0x2
 	WORD $0x1f040862 // fmadd	s2, s3, s4, s2
-	WORD $0x54fffe80 // b.eq	0x258 <dotBatchNeon+0x40>
+	WORD $0x54fffe80 // b.eq	0x28c <dotBatchNeon+0x40>
 	WORD $0xbd400803 // ldr	s3, [x0, #0x8]
 	WORD $0xbd400124 // ldr	s4, [x9]
 	WORD $0x1f040862 // fmadd	s2, s3, s4, s2
-	WORD $0x17fffff0 // b	0x258 <dotBatchNeon+0x40>
+	WORD $0x17fffff0 // b	0x28c <dotBatchNeon+0x40>
 LBB1_9:
 	WORD $0xf1000463 // subs	x3, x3, #0x1
 	WORD $0xbc004480 // str	s0, [x4], #0x4
-	WORD $0x54ffffc1 // b.ne	0x29c <dotBatchNeon+0x84>
+	WORD $0x54ffffc1 // b.ne	0x2d0 <dotBatchNeon+0x84>
 LBB1_10:
 	RET
 LBB1_11:
-	WORD $0xd37ef44a // lsl	x10, x2, #2
-	WORD $0xaa1f03eb // mov	x11, xzr
-	WORD $0x14000006 // b	0x2cc <dotBatchNeon+0xb4>
+	WORD $0xd37ef52c // lsl	x12, x9, #2
+	WORD $0x927ced2b // and	x11, x9, #0xfffffffffffffff0
+	WORD $0xd37ef44d // lsl	x13, x2, #2
+	WORD $0xaa1f03ea // mov	x10, xzr
+	WORD $0x9100416b // add	x11, x11, #0x10
+	WORD $0x927ae58e // and	x14, x12, #0xffffffffffffffc0
+	WORD $0x9100800c // add	x12, x0, #0x20
+	WORD $0x910101d0 // add	x16, x14, #0x40
+	WORD $0x9100802e // add	x14, x1, #0x20
+	WORD $0x8b10002f // add	x15, x1, x16
+	WORD $0x8b100010 // add	x16, x0, x16
+	WORD $0x14000008 // b	0x32c <dotBatchNeon+0xe0>
 LBB1_12:
-	WORD $0xbc2b7880 // str	s0, [x4, x11, lsl #2]
-	WORD $0x9100056b // add	x11, x11, #0x1
-	WORD $0x8b0a0021 // add	x1, x1, x10
-	WORD $0xeb03017f // cmp	x11, x3
-	WORD $0x54ffff00 // b.eq	0x2a8 <dotBatchNeon+0x90>
+	WORD $0xbc2a7880 // str	s0, [x4, x10, lsl #2]
+	WORD $0x9100054a // add	x10, x10, #0x1
+	WORD $0x8b0d01ce // add	x14, x14, x13
+	WORD $0xeb03015f // cmp	x10, x3
+	WORD $0x8b0d01ef // add	x15, x15, x13
+	WORD $0x8b0d0021 // add	x1, x1, x13
+	WORD $0x54fffda0 // b.eq	0x2dc <dotBatchNeon+0x90>
 LBB1_13:
 	WORD $0x6f00e400 // movi	v0.2d, #0000000000000000
 	WORD $0x6f00e401 // movi	v1.2d, #0000000000000000
-	WORD $0xaa1f03ec // mov	x12, xzr
+	WORD $0xaa1f03f1 // mov	x17, xzr
 	WORD $0x6f00e402 // movi	v2.2d, #0000000000000000
 	WORD $0x6f00e403 // movi	v3.2d, #0000000000000000
-	WORD $0xaa0103ed // mov	x13, x1
-	WORD $0xaa0003ee // mov	x14, x0
+	WORD $0xaa0e03e5 // mov	x5, x14
+	WORD $0xaa0c03e6 // mov	x6, x12
 LBB1_14:
-	WORD $0xf98081c0 // prfm	pldl1keep, [x14, #0x100]
-	WORD $0xf98081a0 // prfm	pldl1keep, [x13, #0x100]
-	WORD $0x9100418c // add	x12, x12, #0x10
-	WORD $0xad4015c4 // ldp	q4, q5, [x14]
-	WORD $0xeb09019f // cmp	x12, x9
-	WORD $0xad401da6 // ldp	q6, q7, [x13]
-	WORD $0xad4145d0 // ldp	q16, q17, [x14, #0x20]
-	WORD $0x910101ce // add	x14, x14, #0x40
-	WORD $0xad414db2 // ldp	q18, q19, [x13, #0x20]
-	WORD $0x910101ad // add	x13, x13, #0x40
+	WORD $0xad7f14c4 // ldp	q4, q5, [x6, #-0x20]
+	WORD $0x91004231 // add	x17, x17, #0x10
+	WORD $0xad7f1ca6 // ldp	q6, q7, [x5, #-0x20]
+	WORD $0xeb09023f // cmp	x17, x9
+	WORD $0xacc244d0 // ldp	q16, q17, [x6], #0x40
+	WORD $0xacc24cb2 // ldp	q18, q19, [x5], #0x40
 	WORD $0x4e24ccc0 // fmla	v0.4s, v6.4s, v4.4s
 	WORD $0x4e25cce1 // fmla	v1.4s, v7.4s, v5.4s
 	WORD $0x4e30ce42 // fmla	v2.4s, v18.4s, v16.4s
 	WORD $0x4e31ce63 // fmla	v3.4s, v19.4s, v17.4s
-	WORD $0x54fffe4d // b.le	0x2e8 <dotBatchNeon+0xd0>
+	WORD $0x54fffecd // b.le	0x348 <dotBatchNeon+0xfc>
 	WORD $0x4e20d420 // fadd	v0.4s, v1.4s, v0.4s
 	WORD $0x4e22d461 // fadd	v1.4s, v3.4s, v2.4s
-	WORD $0xeb08019f // cmp	x12, x8
+	WORD $0xeb08017f // cmp	x11, x8
 	WORD $0x4e20d420 // fadd	v0.4s, v1.4s, v0.4s
-	WORD $0x5400012c // b.gt	0x358 <dotBatchNeon+0x140>
-	WORD $0xaa1f03ef // mov	x15, xzr
+	WORD $0x5400006d // b.le	0x390 <dotBatchNeon+0x144>
+	WORD $0xaa0b03f1 // mov	x17, x11
+	WORD $0x1400000a // b	0x3b4 <dotBatchNeon+0x168>
 LBB1_17:
-	WORD $0x3cef69c1 // ldr	q1, [x14, x15]
-	WORD $0x3cef69a2 // ldr	q2, [x13, x15]
-	WORD $0x9100118c // add	x12, x12, #0x4
-	WORD $0xeb08019f // cmp	x12, x8
-	WORD $0x910041ef // add	x15, x15, #0x10
-	WORD $0x4e21cc40 // fmla	v0.4s, v2.4s, v1.4s
-	WORD $0x54ffff4d // b.le	0x33c <dotBatchNeon+0x124>
+	WORD $0xaa1003e5 // mov	x5, x16
+	WORD $0xaa0f03e6 // mov	x6, x15
+	WORD $0xaa0b03f1 // mov	x17, x11
 LBB1_18:
-	WORD $0x6e20d400 // faddp	v0.4s, v0.4s, v0.4s
-	WORD $0xeb02019f // cmp	x12, x2
-	WORD $0x7e30d800 // faddp	s0, v0.2s
-	WORD $0x54fffaaa // b.ge	0x2b8 <dotBatchNeon+0xa0>
+	WORD $0x3cc104a1 // ldr	q1, [x5], #0x10
+	WORD $0x91001231 // add	x17, x17, #0x4
+	WORD $0x3cc104c2 // ldr	q2, [x6], #0x10
+	WORD $0xeb08023f // cmp	x17, x8
+	WORD $0x4e21cc40 // fmla	v0.4s, v2.4s, v1.4s
+	WORD $0x54ffff6d // b.le	0x39c <dotBatchNeon+0x150>
 LBB1_19:
-	WORD $0xbc6c7801 // ldr	s1, [x0, x12, lsl #2]
-	WORD $0xbc6c7822 // ldr	s2, [x1, x12, lsl #2]
-	WORD $0x9100058c // add	x12, x12, #0x1
-	WORD $0xeb0c005f // cmp	x2, x12
+	WORD $0x6e20d400 // faddp	v0.4s, v0.4s, v0.4s
+	WORD $0xeb110045 // subs	x5, x2, x17
+	WORD $0x7e30d800 // faddp	s0, v0.2s
+	WORD $0x54fffa8d // b.le	0x310 <dotBatchNeon+0xc4>
+	WORD $0xd37ef626 // lsl	x6, x17, #2
+	WORD $0x8b060031 // add	x17, x1, x6
+	WORD $0x8b060006 // add	x6, x0, x6
+LBB1_21:
+	WORD $0xbc4044c1 // ldr	s1, [x6], #0x4
+	WORD $0xf10004a5 // subs	x5, x5, #0x1
+	WORD $0xbc404622 // ldr	s2, [x17], #0x4
 	WORD $0x1f020020 // fmadd	s0, s1, s2, s0
-	WORD $0x54ffff61 // b.ne	0x368 <dotBatchNeon+0x150>
-	WORD $0x17ffffce // b	0x2b8 <dotBatchNeon+0xa0>
-LBB1_20:
+	WORD $0x54ffff81 // b.ne	0x3d0 <dotBatchNeon+0x184>
+	WORD $0x17ffffcb // b	0x310 <dotBatchNeon+0xc4>
+LBB1_22:
 	WORD $0x927ef50b // and	x11, x8, #0xfffffffffffffffc
 	WORD $0xd37ef44a // lsl	x10, x2, #2
 	WORD $0xaa1f03e9 // mov	x9, xzr
 	WORD $0x9100116b // add	x11, x11, #0x4
-	WORD $0x14000006 // b	0x3ac <dotBatchNeon+0x194>
-LBB1_21:
+	WORD $0x14000006 // b	0x410 <dotBatchNeon+0x1c4>
+LBB1_23:
 	WORD $0xbc297880 // str	s0, [x4, x9, lsl #2]
 	WORD $0x91000529 // add	x9, x9, #0x1
 	WORD $0x8b0a0021 // add	x1, x1, x10
 	WORD $0xeb03013f // cmp	x9, x3
-	WORD $0x54fff800 // b.eq	0x2a8 <dotBatchNeon+0x90>
-LBB1_22:
+	WORD $0x54fff680 // b.eq	0x2dc <dotBatchNeon+0x90>
+LBB1_24:
 	WORD $0x6f00e400 // movi	v0.2d, #0000000000000000
 	WORD $0xaa1f03ec // mov	x12, xzr
 	WORD $0xaa0003ed // mov	x13, x0
 	WORD $0xaa0103ee // mov	x14, x1
-LBB1_23:
+LBB1_25:
 	WORD $0x3cc105a1 // ldr	q1, [x13], #0x10
 	WORD $0x9100118c // add	x12, x12, #0x4
 	WORD $0x3cc105c2 // ldr	q2, [x14], #0x10
 	WORD $0xeb08019f // cmp	x12, x8
 	WORD $0x4e21cc40 // fmla	v0.4s, v2.4s, v1.4s
-	WORD $0x54ffff6d // b.le	0x3bc <dotBatchNeon+0x1a4>
+	WORD $0x54ffff6d // b.le	0x420 <dotBatchNeon+0x1d4>
 	WORD $0x6e20d400 // faddp	v0.4s, v0.4s, v0.4s
 	WORD $0xeb02017f // cmp	x11, x2
 	WORD $0xaa0b03ec // mov	x12, x11
 	WORD $0x7e30d800 // faddp	s0, v0.2s
-	WORD $0x54fffdaa // b.ge	0x398 <dotBatchNeon+0x180>
-LBB1_25:
-	WORD $0xbc6c7801 // ldr	s1, [x0, x12, lsl #2]
-	WORD $0xbc6c7822 // ldr	s2, [x1, x12, lsl #2]
+	WORD $0x54fffdaa // b.ge	0x3fc <dotBatchNeon+0x1b0>
+LBB1_27:
+	WORD $0xd37ef58d // lsl	x13, x12, #2
 	WORD $0x9100058c // add	x12, x12, #0x1
 	WORD $0xeb0c005f // cmp	x2, x12
+	WORD $0xbc6d6801 // ldr	s1, [x0, x13]
+	WORD $0xbc6d6822 // ldr	s2, [x1, x13]
 	WORD $0x1f020020 // fmadd	s0, s1, s2, s0
-	WORD $0x54ffff61 // b.ne	0x3e8 <dotBatchNeon+0x1d0>
-	WORD $0x17ffffe6 // b	0x398 <dotBatchNeon+0x180>
+	WORD $0x54ffff41 // b.ne	0x44c <dotBatchNeon+0x200>
+	WORD $0x17ffffe5 // b	0x3fc <dotBatchNeon+0x1b0>
 
 TEXT ·squaredL2BatchNeon(SB), NOSPLIT, $0-40
 	MOVD query+0(FP), R0
@@ -164,7 +178,7 @@ TEXT ·squaredL2BatchNeon(SB), NOSPLIT, $0-40
 	WORD $0xd1001048 // sub	x8, x2, #0x4
 	WORD $0x5400048a // b.ge	0xa0 <squaredL2BatchNeon+0xa0>
 	WORD $0xf100105f // cmp	x2, #0x4
-	WORD $0x54000bca // b.ge	0x190 <squaredL2BatchNeon+0x190>
+	WORD $0x54000d4a // b.ge	0x1c0 <squaredL2BatchNeon+0x1c0>
 	WORD $0x6f00e400 // movi	v0.2d, #0000000000000000
 	WORD $0xf100005f // cmp	x2, #0x0
 	WORD $0x6e20d400 // faddp	v0.4s, v0.4s, v0.4s
@@ -203,34 +217,41 @@ LBB0_9:
 LBB0_10:
 	RET
 LBB0_11:
-	WORD $0xd37ef44a // lsl	x10, x2, #2
-	WORD $0xaa1f03eb // mov	x11, xzr
-	WORD $0x14000006 // b	0xc0 <squaredL2BatchNeon+0xc0>
+	WORD $0xd37ef52c // lsl	x12, x9, #2
+	WORD $0x927ced2b // and	x11, x9, #0xfffffffffffffff0
+	WORD $0xd37ef44d // lsl	x13, x2, #2
+	WORD $0xaa1f03ea // mov	x10, xzr
+	WORD $0x9100416b // add	x11, x11, #0x10
+	WORD $0x927ae58e // and	x14, x12, #0xffffffffffffffc0
+	WORD $0x9100800c // add	x12, x0, #0x20
+	WORD $0x910101d0 // add	x16, x14, #0x40
+	WORD $0x9100802e // add	x14, x1, #0x20
+	WORD $0x8b10002f // add	x15, x1, x16
+	WORD $0x8b100010 // add	x16, x0, x16
+	WORD $0x14000008 // b	0xec <squaredL2BatchNeon+0xec>
 LBB0_12:
-	WORD $0xbc2b7880 // str	s0, [x4, x11, lsl #2]
-	WORD $0x9100056b // add	x11, x11, #0x1
-	WORD $0x8b0a0021 // add	x1, x1, x10
-	WORD $0xeb03017f // cmp	x11, x3
-	WORD $0x54ffff00 // b.eq	0x9c <squaredL2BatchNeon+0x9c>
+	WORD $0xbc2a7880 // str	s0, [x4, x10, lsl #2]
+	WORD $0x9100054a // add	x10, x10, #0x1
+	WORD $0x8b0d01ce // add	x14, x14, x13
+	WORD $0xeb03015f // cmp	x10, x3
+	WORD $0x8b0d01ef // add	x15, x15, x13
+	WORD $0x8b0d0021 // add	x1, x1, x13
+	WORD $0x54fffda0 // b.eq	0x9c <squaredL2BatchNeon+0x9c>
 LBB0_13:
 	WORD $0x6f00e400 // movi	v0.2d, #0000000000000000
 	WORD $0x6f00e401 // movi	v1.2d, #0000000000000000
-	WORD $0xaa1f03ec // mov	x12, xzr
+	WORD $0xaa1f03f1 // mov	x17, xzr
 	WORD $0x6f00e402 // movi	v2.2d, #0000000000000000
 	WORD $0x6f00e403 // movi	v3.2d, #0000000000000000
-	WORD $0xaa0103ed // mov	x13, x1
-	WORD $0xaa0003ee // mov	x14, x0
+	WORD $0xaa0e03e5 // mov	x5, x14
+	WORD $0xaa0c03e6 // mov	x6, x12
 LBB0_14:
-	WORD $0xf98081c0 // prfm	pldl1keep, [x14, #0x100]
-	WORD $0xf98081a0 // prfm	pldl1keep, [x13, #0x100]
-	WORD $0x9100418c // add	x12, x12, #0x10
-	WORD $0xad4015c4 // ldp	q4, q5, [x14]
-	WORD $0xeb09019f // cmp	x12, x9
-	WORD $0xad401da6 // ldp	q6, q7, [x13]
-	WORD $0xad4145d0 // ldp	q16, q17, [x14, #0x20]
-	WORD $0x910101ce // add	x14, x14, #0x40
-	WORD $0xad414db2 // ldp	q18, q19, [x13, #0x20]
-	WORD $0x910101ad // add	x13, x13, #0x40
+	WORD $0xad7f14c4 // ldp	q4, q5, [x6, #-0x20]
+	WORD $0x91004231 // add	x17, x17, #0x10
+	WORD $0xad7f1ca6 // ldp	q6, q7, [x5, #-0x20]
+	WORD $0xeb09023f // cmp	x17, x9
+	WORD $0xacc244d0 // ldp	q16, q17, [x6], #0x40
+	WORD $0xacc24cb2 // ldp	q18, q19, [x5], #0x40
 	WORD $0x4ea6d484 // fsub	v4.4s, v4.4s, v6.4s
 	WORD $0x4ea7d4a5 // fsub	v5.4s, v5.4s, v7.4s
 	WORD $0x4eb2d606 // fsub	v6.4s, v16.4s, v18.4s
@@ -239,73 +260,80 @@ LBB0_14:
 	WORD $0x4e25cca1 // fmla	v1.4s, v5.4s, v5.4s
 	WORD $0x4e26ccc2 // fmla	v2.4s, v6.4s, v6.4s
 	WORD $0x4e27cce3 // fmla	v3.4s, v7.4s, v7.4s
-	WORD $0x54fffdcd // b.le	0xdc <squaredL2BatchNeon+0xdc>
+	WORD $0x54fffe4d // b.le	0x108 <squaredL2BatchNeon+0x108>
 	WORD $0x4e20d420 // fadd	v0.4s, v1.4s, v0.4s
 	WORD $0x4e22d461 // fadd	v1.4s, v3.4s, v2.4s
-	WORD $0xeb08019f // cmp	x12, x8
+	WORD $0xeb08017f // cmp	x11, x8
 	WORD $0x4e20d420 // fadd	v0.4s, v1.4s, v0.4s
-	WORD $0x5400014c // b.gt	0x160 <squaredL2BatchNeon+0x160>
-	WORD $0xaa1f03ef // mov	x15, xzr
+	WORD $0x5400006d // b.le	0x160 <squaredL2BatchNeon+0x160>
+	WORD $0xaa0b03f1 // mov	x17, x11
+	WORD $0x1400000b // b	0x188 <squaredL2BatchNeon+0x188>
 LBB0_17:
-	WORD $0x3cef69c1 // ldr	q1, [x14, x15]
-	WORD $0x3cef69a2 // ldr	q2, [x13, x15]
-	WORD $0x9100118c // add	x12, x12, #0x4
-	WORD $0xeb08019f // cmp	x12, x8
-	WORD $0x910041ef // add	x15, x15, #0x10
+	WORD $0xaa1003e5 // mov	x5, x16
+	WORD $0xaa0f03e6 // mov	x6, x15
+	WORD $0xaa0b03f1 // mov	x17, x11
+LBB0_18:
+	WORD $0x3cc104a1 // ldr	q1, [x5], #0x10
+	WORD $0x91001231 // add	x17, x17, #0x4
+	WORD $0x3cc104c2 // ldr	q2, [x6], #0x10
+	WORD $0xeb08023f // cmp	x17, x8
 	WORD $0x4ea2d421 // fsub	v1.4s, v1.4s, v2.4s
 	WORD $0x4e21cc20 // fmla	v0.4s, v1.4s, v1.4s
-	WORD $0x54ffff2d // b.le	0x140 <squaredL2BatchNeon+0x140>
-LBB0_18:
-	WORD $0x6e20d400 // faddp	v0.4s, v0.4s, v0.4s
-	WORD $0xeb02019f // cmp	x12, x2
-	WORD $0x7e30d800 // faddp	s0, v0.2s
-	WORD $0x54fffa0a // b.ge	0xac <squaredL2BatchNeon+0xac>
+	WORD $0x54ffff4d // b.le	0x16c <squaredL2BatchNeon+0x16c>
 LBB0_19:
-	WORD $0xbc6c7801 // ldr	s1, [x0, x12, lsl #2]
-	WORD $0xbc6c7822 // ldr	s2, [x1, x12, lsl #2]
-	WORD $0x9100058c // add	x12, x12, #0x1
-	WORD $0xeb0c005f // cmp	x2, x12
+	WORD $0x6e20d400 // faddp	v0.4s, v0.4s, v0.4s
+	WORD $0xeb110045 // subs	x5, x2, x17
+	WORD $0x7e30d800 // faddp	s0, v0.2s
+	WORD $0x54fff9ed // b.le	0xd0 <squaredL2BatchNeon+0xd0>
+	WORD $0xd37ef626 // lsl	x6, x17, #2
+	WORD $0x8b060031 // add	x17, x1, x6
+	WORD $0x8b060006 // add	x6, x0, x6
+LBB0_21:
+	WORD $0xbc4044c1 // ldr	s1, [x6], #0x4
+	WORD $0xf10004a5 // subs	x5, x5, #0x1
+	WORD $0xbc404622 // ldr	s2, [x17], #0x4
 	WORD $0x1e223821 // fsub	s1, s1, s2
 	WORD $0x1f010020 // fmadd	s0, s1, s1, s0
-	WORD $0x54ffff41 // b.ne	0x170 <squaredL2BatchNeon+0x170>
-	WORD $0x17ffffc8 // b	0xac <squaredL2BatchNeon+0xac>
-LBB0_20:
+	WORD $0x54ffff61 // b.ne	0x1a4 <squaredL2BatchNeon+0x1a4>
+	WORD $0x17ffffc5 // b	0xd0 <squaredL2BatchNeon+0xd0>
+LBB0_22:
 	WORD $0x927ef50b // and	x11, x8, #0xfffffffffffffffc
 	WORD $0xd37ef44a // lsl	x10, x2, #2
 	WORD $0xaa1f03e9 // mov	x9, xzr
 	WORD $0x9100116b // add	x11, x11, #0x4
-	WORD $0x14000006 // b	0x1b8 <squaredL2BatchNeon+0x1b8>
-LBB0_21:
+	WORD $0x14000006 // b	0x1e8 <squaredL2BatchNeon+0x1e8>
+LBB0_23:
 	WORD $0xbc297880 // str	s0, [x4, x9, lsl #2]
 	WORD $0x91000529 // add	x9, x9, #0x1
 	WORD $0x8b0a0021 // add	x1, x1, x10
 	WORD $0xeb03013f // cmp	x9, x3
-	WORD $0x54fff740 // b.eq	0x9c <squaredL2BatchNeon+0x9c>
-LBB0_22:
+	WORD $0x54fff5c0 // b.eq	0x9c <squaredL2BatchNeon+0x9c>
+LBB0_24:
 	WORD $0x6f00e400 // movi	v0.2d, #0000000000000000
 	WORD $0xaa1f03ec // mov	x12, xzr
 	WORD $0xaa0003ed // mov	x13, x0
 	WORD $0xaa0103ee // mov	x14, x1
-LBB0_23:
+LBB0_25:
 	WORD $0x3cc105a1 // ldr	q1, [x13], #0x10
 	WORD $0x9100118c // add	x12, x12, #0x4
 	WORD $0x3cc105c2 // ldr	q2, [x14], #0x10
 	WORD $0xeb08019f // cmp	x12, x8
 	WORD $0x4ea2d421 // fsub	v1.4s, v1.4s, v2.4s
 	WORD $0x4e21cc20 // fmla	v0.4s, v1.4s, v1.4s
-	WORD $0x54ffff4d // b.le	0x1c8 <squaredL2BatchNeon+0x1c8>
+	WORD $0x54ffff4d // b.le	0x1f8 <squaredL2BatchNeon+0x1f8>
 	WORD $0x6e20d400 // faddp	v0.4s, v0.4s, v0.4s
 	WORD $0xeb02017f // cmp	x11, x2
 	WORD $0xaa0b03ec // mov	x12, x11
 	WORD $0x7e30d800 // faddp	s0, v0.2s
-	WORD $0x54fffd8a // b.ge	0x1a4 <squaredL2BatchNeon+0x1a4>
-LBB0_25:
-	WORD $0xbc6c7801 // ldr	s1, [x0, x12, lsl #2]
-	WORD $0xbc6c7822 // ldr	s2, [x1, x12, lsl #2]
+	WORD $0x54fffd8a // b.ge	0x1d4 <squaredL2BatchNeon+0x1d4>
+LBB0_27:
+	WORD $0xd37ef58d // lsl	x13, x12, #2
 	WORD $0x9100058c // add	x12, x12, #0x1
 	WORD $0xeb0c005f // cmp	x2, x12
+	WORD $0xbc6d6801 // ldr	s1, [x0, x13]
+	WORD $0xbc6d6822 // ldr	s2, [x1, x13]
 	WORD $0x1e223821 // fsub	s1, s1, s2
 	WORD $0x1f010020 // fmadd	s0, s1, s1, s0
-	WORD $0x54ffff41 // b.ne	0x1f8 <squaredL2BatchNeon+0x1f8>
-	WORD $0x17ffffe4 // b	0x1a4 <squaredL2BatchNeon+0x1a4>
+	WORD $0x54ffff21 // b.ne	0x228 <squaredL2BatchNeon+0x228>
+	WORD $0x17ffffe3 // b	0x1d4 <squaredL2BatchNeon+0x1d4>
 

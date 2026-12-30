@@ -2,14 +2,14 @@ package manifest
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
-
 	"sync"
 	"time"
 
@@ -20,7 +20,7 @@ import (
 const (
 	ManifestFileName = "MANIFEST"
 	CurrentFileName  = "CURRENT"
-	CurrentVersion   = 4
+	CurrentVersion   = 5
 )
 
 // Manifest describes the state of the engine at a specific point in time.
@@ -62,11 +62,6 @@ type SegmentInfo struct {
 	// Used for calculating overlaps in leveled compaction.
 	MinID model.ID `json:"min_id"`
 	MaxID model.ID `json:"max_id"`
-
-	// Stats contains segment-level statistics for query pruning.
-	// Enables skipping entire segments before opening them.
-	// Populated at flush/compaction time. May be nil for legacy segments.
-	Stats *SegmentStats `json:"stats,omitempty"`
 }
 
 // Store manages the manifest file and atomic updates.
@@ -100,8 +95,10 @@ func (s *Store) current(ctx context.Context) (uint64, error) {
 		return 0, ErrInvalidManifest
 	}
 	raw := make([]byte, b.Size())
-	if _, err = b.ReadAt(ctx, raw, 0); err != nil {
+	if n, err := b.ReadAt(ctx, raw, 0); err != nil {
 		return 0, err
+	} else if n != len(raw) {
+		return 0, ErrInvalidManifest
 	}
 	return versionID(string(raw))
 }
@@ -121,7 +118,18 @@ func (s *Store) read(ctx context.Context, id uint64) (*Manifest, error) {
 		return nil, fmt.Errorf("open manifest %d: %w", id, err)
 	}
 	defer b.Close()
-	m, err := ReadBinary(io.NewSectionReader(blobstore.ReaderAt(b), 0, b.Size()))
+	if b.Size() < 16 || b.Size() > maxPayloadSize+16 {
+		return nil, ErrInvalidManifest
+	}
+	raw := make([]byte, b.Size())
+	n, err := b.ReadAt(ctx, raw, 0)
+	if err != nil {
+		return nil, err
+	}
+	if n != len(raw) {
+		return nil, ErrInvalidManifest
+	}
+	m, err := decodeBinary(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -131,8 +139,26 @@ func (s *Store) read(ctx context.Context, id uint64) (*Manifest, error) {
 	return m, nil
 }
 
-func (s *Store) LoadVersion(ctx context.Context, id uint64) (*Manifest, error) {
+// Head refuses to initialize over a lost pointer or an interrupted first publication.
+func (s *Store) Head(ctx context.Context) (uint64, error) {
 	head, err := s.current(ctx)
+	if !errors.Is(err, ErrNotFound) {
+		return head, err
+	}
+	for _, prefix := range []string{ManifestFileName + "-", "segment_"} {
+		names, listErr := s.store.List(ctx, prefix)
+		if listErr != nil {
+			return 0, listErr
+		}
+		if len(names) > 0 {
+			return 0, fmt.Errorf("%w: CURRENT missing alongside %s files", ErrInvalidManifest, prefix)
+		}
+	}
+	return 0, ErrNotFound
+}
+
+func (s *Store) LoadVersion(ctx context.Context, id uint64) (*Manifest, error) {
+	head, err := s.Head(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -142,12 +168,19 @@ func (s *Store) LoadVersion(ctx context.Context, id uint64) (*Manifest, error) {
 	if id > head {
 		return nil, ErrNotFound
 	}
-	return s.read(ctx, id)
+	m, err := s.read(ctx, id)
+	if errors.Is(err, blobstore.ErrNotFound) {
+		if id == head {
+			return nil, fmt.Errorf("%w: CURRENT references missing version %d", ErrInvalidManifest, id)
+		}
+		return nil, ErrNotFound
+	}
+	return m, err
 }
 
 // ListVersions fails closed. Vacuum cannot infer reachability from a partial inventory.
 func (s *Store) ListVersions(ctx context.Context) ([]*Manifest, error) {
-	head, err := s.current(ctx)
+	head, err := s.Head(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -156,10 +189,14 @@ func (s *Store) ListVersions(ctx context.Context) ([]*Manifest, error) {
 		return nil, err
 	}
 	out := make([]*Manifest, 0, len(files))
-	found := false
+	seen := make(map[uint64]bool, len(files))
 	for _, name := range files {
 		id, err := versionID(name)
-		if err != nil || id > head {
+		if err != nil || seen[id] {
+			return nil, fmt.Errorf("%w: unexpected or duplicate manifest %q", ErrInvalidManifest, name)
+		}
+		seen[id] = true
+		if id > head {
 			continue
 		}
 		m, err := s.read(ctx, id)
@@ -167,12 +204,21 @@ func (s *Store) ListVersions(ctx context.Context) ([]*Manifest, error) {
 			return nil, err
 		}
 		out = append(out, m)
-		found = found || id == head
 	}
-	if !found {
+	if !seen[head] {
 		return nil, ErrInvalidManifest
 	}
+	slices.SortFunc(out, func(a, b *Manifest) int { return cmp.Compare(b.ID, a.ID) })
 	return out, nil
+}
+
+// WriteUncertain reports errors that can leave a remote write in flight.
+func WriteUncertain(err error) bool {
+	if err == nil {
+		return false
+	}
+	var timeout interface{ Timeout() bool }
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout())
 }
 
 // Save atomically saves a new manifest.
@@ -194,6 +240,9 @@ func (s *Store) Save(ctx context.Context, m *Manifest) error {
 
 	// Atomic Write of Manifest Blob
 	if err := s.store.Put(ctx, filename, buf.Bytes()); err != nil {
+		if WriteUncertain(err) {
+			return errors.Join(ErrPublicationUnknown, err)
+		}
 		return err
 	}
 
@@ -201,6 +250,10 @@ func (s *Store) Save(ctx context.Context, m *Manifest) error {
 	// S3: Strong consistency on overwrites
 	// Local: Atomic rename in Create/Put
 	if err := s.store.Put(ctx, CurrentFileName, []byte(filename)); err != nil {
+		// A timeout may leave a remote write in flight even if a probe sees the old head.
+		if WriteUncertain(err) {
+			return errors.Join(ErrPublicationUnknown, err)
+		}
 		// A reply can be lost or directory sync can fail after replacement.
 		// Reusing staging names is safe only while the prior head is intact.
 		probe, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -221,6 +274,5 @@ func (s *Store) DeleteVersion(ctx context.Context, versionID uint64) error {
 	defer s.mu.Unlock()
 
 	// Only binary format is written by Save(), so only delete .bin
-	filename := fmt.Sprintf("%s-%06d.bin", ManifestFileName, versionID)
-	return s.store.Delete(ctx, filename)
+	return s.store.Delete(ctx, filename(versionID))
 }

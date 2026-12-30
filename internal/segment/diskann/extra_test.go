@@ -288,15 +288,15 @@ func TestPQ_Integration(t *testing.T) {
 	assert.Greater(t, sc.Heap.Len(), 0)
 }
 
-func TestRaBitQ_Integration(t *testing.T) {
-	f, err := os.CreateTemp("", "diskann_rabitq")
+func TestSignNorm_Integration(t *testing.T) {
+	f, err := os.CreateTemp("", "diskann_signnorm")
 	require.NoError(t, err)
 	defer os.Remove(f.Name())
 
 	opts := Options{
 		R:                4,
 		L:                10,
-		QuantizationType: quantization.TypeRaBitQ,
+		QuantizationType: quantization.TypeSignNorm,
 	}
 	w := NewWriter(f, nil, 123, 4, distance.MetricL2, opts)
 
@@ -322,4 +322,135 @@ func TestRaBitQ_Integration(t *testing.T) {
 	err = s.Search(context.Background(), []float32{0, 0, 0, 0}, 2, nil, model.SearchOptions{}, sc)
 	require.NoError(t, err)
 	assert.Greater(t, sc.Heap.Len(), 0)
+}
+
+func TestRemoteExactWindows(t *testing.T) {
+	ctx := t.Context()
+	out, err := os.CreateTemp(t.TempDir(), "graph")
+	require.NoError(t, err)
+	writer := NewWriter(out, nil, 1<<33, 4, distance.MetricL2, Options{R: 4, L: 12})
+	for i := range 530 {
+		md := metadata.Document{"tag": metadata.Int(int64(i % 2))}
+		if i == 12 {
+			md["body"] = metadata.String(string(make([]byte, 40000)))
+		}
+		require.NoError(t, writer.Add(model.ID(i+1), []float32{float32(i), 2, 3, 4}, md, nil))
+	}
+	require.NoError(t, writer.Write(ctx))
+	require.NoError(t, out.Close())
+	data, err := os.ReadFile(out.Name())
+	require.NoError(t, err)
+	remote, err := Open(ctx, &nonMappableBlob{data: data})
+	require.NoError(t, err)
+	defer remote.Close()
+	local, err := Open(ctx, &memoryBlob{data: data})
+	require.NoError(t, err)
+	defer local.Close()
+	require.Nil(t, remote.FetchVectorDirect(0))
+	dst := make([]float32, 8)
+	_, err = remote.FetchVectorsInto(ctx, []uint32{0, 510}, 4, dst)
+	require.NoError(t, err)
+	require.Equal(t, local.FetchVectorDirect(0), dst[:4])
+	require.Equal(t, local.FetchVectorDirect(510), dst[4:])
+	opts := model.SearchOptions{Filter: metadata.NewFilterSet(metadata.Filter{Key: "tag", Operator: metadata.OpEqual, Value: metadata.Int(0)})}
+	a, b := searcher.Get(), searcher.Get()
+	defer searcher.Put(a)
+	defer searcher.Put(b)
+	q := []float32{5, 1, 1, 1}
+	for _, sc := range []*searcher.Searcher{a, b} {
+		sc.Heap.Reset(false)
+	}
+	require.NoError(t, remote.Search(ctx, q, 530, nil, opts, a))
+	require.NoError(t, local.Search(ctx, q, 530, nil, opts, b))
+	require.Len(t, a.Heap.Candidates, 265)
+	require.Equal(t, b.Heap.Candidates, a.Heap.Candidates)
+	require.Equal(t, model.SegmentID(1<<33), a.Heap.Candidates[0].ToModel().Loc.SegmentID)
+}
+
+func graphPair(t testing.TB, kind quantization.Type) (*Segment, *Segment) {
+	t.Helper()
+	ctx := t.Context()
+	file, err := os.CreateTemp(t.TempDir(), "graph")
+	require.NoError(t, err)
+	writer := NewWriter(file, nil, 49, 32, distance.MetricL2, Options{R: 8, L: 16, QuantizationType: kind, PQCentroids: 16, PQSubvectors: 4})
+	for i := range 320 {
+		v := make([]float32, 32)
+		for j := range v {
+			v[j] = float32(((i + 1) * (j + 3)) % 97)
+		}
+		require.NoError(t, writer.Add(model.ID(i+1), v, nil, nil))
+	}
+	require.NoError(t, writer.Write(ctx))
+	require.NoError(t, file.Close())
+	data, err := os.ReadFile(file.Name())
+	require.NoError(t, err)
+	mapped, err := Open(ctx, &memoryBlob{data: data})
+	require.NoError(t, err)
+	remote, err := Open(ctx, &nonMappableBlob{data: data})
+	require.NoError(t, err)
+	t.Cleanup(func() { mapped.Close(); remote.Close() })
+	return mapped, remote
+}
+
+func TestGraphScratch(t *testing.T) {
+	a, b := searcher.Get(), searcher.Get()
+	defer searcher.Put(a)
+	defer searcher.Put(b)
+	for _, kind := range []quantization.Type{quantization.TypeNone, quantization.TypePQ, quantization.TypeINT4, quantization.TypeSignNorm} {
+		mapped, remote := graphPair(t, kind)
+		for _, row := range []uint32{1, 235, 8, 1} {
+			q := mapped.FetchVectorDirect(row)
+			a.Reset()
+			b.Reset()
+			require.NoError(t, mapped.Search(t.Context(), q, 10, nil, model.SearchOptions{}, a))
+			require.NoError(t, remote.Search(t.Context(), q, 10, nil, model.SearchOptions{}, b))
+			require.Len(t, a.Heap.Candidates, 10)
+			require.Equal(t, a.Heap.Candidates, b.Heap.Candidates)
+		}
+	}
+}
+
+func BenchmarkGraphRange(b *testing.B) {
+	for _, kind := range []quantization.Type{quantization.TypeNone, quantization.TypePQ} {
+		b.Run(kind.String(), func(b *testing.B) {
+			mapped, remote := graphPair(b, kind)
+			sc := searcher.Get()
+			defer searcher.Put(sc)
+			q := mapped.FetchVectorDirect(7)
+			b.ReportAllocs()
+			for b.Loop() {
+				sc.Reset()
+				if err := remote.Search(b.Context(), q, 10, nil, model.SearchOptions{}, sc); err != nil || sc.Heap.Len() != 10 {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+type unavailableRange struct{ *nonMappableBlob }
+
+func (b unavailableRange) ReadAt(context.Context, []byte, int64) (int, error) {
+	return 0, io.ErrClosedPipe
+}
+func TestRemoteIDFailure(t *testing.T) {
+	_, s := graphPair(t, quantization.TypeNone)
+	s.blob = unavailableRange{s.blob.(*nonMappableBlob)}
+	require.ErrorIs(t, s.FetchIDs(t.Context(), []uint32{0}, make([]model.ID, 1)), io.ErrClosedPipe)
+}
+
+func TestDisconnectedGraph(t *testing.T) {
+	// Replace all edges with self loops to model a component smaller than k.
+	mapped, _ := graphPair(t, quantization.TypeNone)
+	for i := range mapped.graph {
+		mapped.graph[i] = uint32(i / int(mapped.header.MaxDegree))
+	}
+	a, b := searcher.Get(), searcher.Get()
+	defer searcher.Put(a)
+	defer searcher.Put(b)
+	q := mapped.FetchVectorDirect(72)
+	require.NoError(t, mapped.Search(t.Context(), q, 10, nil, model.SearchOptions{}, a))
+	require.NoError(t, mapped.Search(t.Context(), q, 10, nil, model.SearchOptions{Exact: true}, b))
+	require.Equal(t, b.Heap.Candidates, a.Heap.Candidates)
+	require.Equal(t, 1, a.FilterGateStats.BruteForceSegments)
 }

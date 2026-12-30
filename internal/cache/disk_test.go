@@ -101,3 +101,21 @@ func TestDiskBlockCache_Path(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, "data", string(got))
 }
+
+func TestDiskCacheWriteLifetime(t *testing.T) {
+	dir := t.TempDir()
+	c, err := NewDiskBlockCache(DiskCacheConfig{RootDir: dir, MaxSizeBytes: 1 << 20})
+	require.NoError(t, err)
+	key := CacheKey{Kind: CacheKindBlob, Path: "retried"}
+	c.Set(t.Context(), key, []byte("old"))
+	c.Invalidate(func(k CacheKey) bool { return k == key })
+	c.Set(t.Context(), key, []byte("new"))
+	require.NoError(t, c.Close())
+	got, ok := c.Get(t.Context(), key)
+	require.True(t, ok)
+	require.Equal(t, "new", string(got))
+	key.Path = "after-close"
+	c.Set(t.Context(), key, []byte("stale"))
+	require.NoError(t, c.Close())
+	require.NoDirExists(t, filepath.Join(dir, key.Path))
+}

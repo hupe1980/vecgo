@@ -2,6 +2,8 @@
 // Build with the noasm tag to exercise the portable implementations.
 package simd
 
+//go:generate go run ./cmd/generator -all .
+
 import "math"
 
 // Sqrt returns the square root of x.

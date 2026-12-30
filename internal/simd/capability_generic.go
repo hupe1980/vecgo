@@ -1,4 +1,4 @@
-//go:build !arm64 && !amd64
+//go:build noasm || (!arm64 && !amd64)
 
 package simd
 
