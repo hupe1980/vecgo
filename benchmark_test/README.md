@@ -30,7 +30,7 @@ To isolate BM25 scoring, run `go test ./lexical/bm25 -run '^$' -bench '^Benchmar
 GOMAXPROCS=2 go test ./benchmark_test -count=1 -v -run '^Test(Replace|SearchIDs)Costs$' -paired-costs
 ```
 
-Run on an idle host. Each pair alternates which arm runs first. Compare the median of five paired p95 ratios and check control stability. Bytes are process allocations per call, including any background work.
+Run on an idle host. Check the two control p95s first. Each pools ten interleaved blocks of 1,000 requests. If they differ by more than 5%, leave latency undecided. Compare the median of five separate paired p95 ratios, alternating which arm runs first. Bytes are process allocations per call, including any background work.
 
 - Replace edits 1,000 distinct records in a 4,096-row flat index. The control applies a successful delete and insert in one ordered batch. `prepare=true` includes batch construction. Repeat with BM25. Publication time is excluded.
 - SearchIDs ranks 256 distinct IDs per query against GetMany plus caller-side top ten. Both arms use the same 1,000 requests on a warm 16,384-row L2 graph with one deletion. Check IDs and scores on every request.

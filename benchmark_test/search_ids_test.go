@@ -17,8 +17,9 @@ import (
 var pairedCosts = flag.Bool("paired-costs", false, "run paired local latency and allocation experiments")
 
 type costSample struct {
-	p95   time.Duration
-	bytes uint64
+	p95       time.Duration
+	bytes     uint64
+	latencies []time.Duration
 }
 
 // Sample the complete call. Keep construction and verification outside timing.
@@ -33,15 +34,53 @@ func sampleCost(n int, fn func(int)) costSample {
 		samples[i] = time.Since(start)
 	}
 	runtime.ReadMemStats(&after)
+	return costSample{p95: percentile95(samples), bytes: (after.TotalAlloc - before.TotalAlloc) / uint64(n), latencies: samples}
+}
+
+func percentile95(samples []time.Duration) time.Duration {
 	slices.Sort(samples)
-	return costSample{samples[(95*n-1)/100], (after.TotalAlloc - before.TotalAlloc) / uint64(n)}
+	return samples[(95*len(samples)-1)/100]
+}
+
+// Interleave independent control blocks. Pool every call before taking
+// each percentile so a slow block keeps its full weight.
+func controlP95(run func(bool) costSample) (a, b time.Duration, blocks [2][10]time.Duration) {
+	var samples [2][]time.Duration
+	for i := range len(blocks[0]) {
+		for j := range 2 {
+			group := (i + j) % 2
+			control := run(false)
+			blocks[group][i] = control.p95
+			samples[group] = append(samples[group], control.latencies...)
+		}
+	}
+	return percentile95(samples[0]), percentile95(samples[1]), blocks
+}
+
+func TestControlP95(t *testing.T) {
+	var calls int
+	a, b, blocks := controlP95(func(candidate bool) costSample {
+		require.False(t, candidate)
+		calls++
+		d := time.Duration(calls)
+		data := slices.Repeat([]time.Duration{d}, 100)
+		if calls == 1 {
+			for i := range 60 {
+				data[i] = 100
+			}
+		}
+		return costSample{p95: percentile95(data), latencies: data}
+	})
+	require.Equal(t, 20, calls)
+	require.Equal(t, time.Duration(100), a)
+	require.Equal(t, time.Duration(19), b)
+	require.Equal(t, [10]time.Duration{2, 3, 6, 7, 10, 11, 14, 15, 18, 19}, blocks[1])
 }
 
 func compareCosts(t *testing.T, label string, run func(bool) costSample) {
-	// Use dedicated control repeats so the stability check never selects
-	// favorable values from the paired samples.
-	a, b := run(false), run(false)
-	t.Logf("%s controls=%dns,%dns spread=%.1f%%", label, a.p95.Nanoseconds(), b.p95.Nanoseconds(), 100*(float64(max(a.p95, b.p95))/float64(min(a.p95, b.p95))-1))
+	a, b, blocks := controlP95(run)
+	t.Logf("%s control blocks=%v", label, blocks)
+	t.Logf("%s controls=%dns,%dns spread=%.2f%%", label, a.Nanoseconds(), b.Nanoseconds(), 100*(float64(max(a, b))/float64(min(a, b))-1))
 	var ratios []float64
 	for pair := range 5 {
 		var control, candidate costSample
